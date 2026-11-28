@@ -149,10 +149,11 @@ docker rm --force mcp-gitea-rs
 ```
 
 Your local `.env` and built image remain. Remove the credential file locally
-when no longer needed. For deployments, pull the published image instead. CI
-publishes `ghcr.io/chrisbennight/mcp-gitea-rs` as `sha-<commit>` and `latest`
-from `main`, and as `vMAJOR.MINOR.PATCH` from version tags. Prefer a SHA tag or
-digest.
+when no longer needed. For deployments, pull the published image instead. When
+a push to `main` changes the image, CI publishes
+`ghcr.io/chrisbennight/mcp-gitea-rs` as `sha-<commit>` and `latest`. A
+`vMAJOR.MINOR.PATCH` tag publishes `sha-<commit>` and the version tag. Prefer a
+SHA tag or digest.
 
 ## Deployment and compatibility
 

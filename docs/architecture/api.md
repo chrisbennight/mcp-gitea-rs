@@ -7,7 +7,9 @@
 
 Operations are not published as individual MCP tools. A caller finds one with
 `catalog.search`, `catalog.describe`, or the `gitea-catalog:/index` resource,
-then runs it with one of four API tools. Operations that Gitea marks deprecated
+then runs it with one of four API tools. The exceptions are Gitea's version
+operation and its three access-token operations: these are served only by the
+hand-written tools below, and the API tools refuse them with the tool to use. Operations that Gitea marks deprecated
 still run by exact name but are hidden from listings and search.
 
 ## Risk classes
@@ -26,10 +28,12 @@ which API tool runs it:
 Calling the wrong tool is refused with the name of the right one. Operation
 names cannot be called as tools directly, so this routing cannot be bypassed.
 
-Every tool also publishes the standard MCP hints (read-only, destructive,
-idempotent, open-world). The exact risk, the administrative flag, the operation
-id, and whether the result is sensitive are published in `_meta` under the
-`org.cacahuate/` prefix.
+Every tool publishes the standard MCP hints (read-only, destructive,
+idempotent, open-world) and, in `_meta` under the `org.cacahuate/` prefix, its
+risk, administrative flag, and whether results can be sensitive. For the four
+API tools these describe the most dangerous operation each can run. The exact
+risk and operation id of a single operation are given by `catalog.describe` and
+in the `_meta` of each call's result.
 
 Routing controls which tool runs an operation, not who may call a tool.
 Per-user authorization belongs in a gateway, which can decide using the tool
@@ -44,16 +48,16 @@ and `result.select` are written in this repository and called directly.
 
 ## Input schemas
 
-- A published tool schema uses only `type`, `properties`, and `required` at its
-  top level, never `oneOf`, `anyOf`, `allOf`, or `not`. Some clients, including
+- A published tool schema never uses `oneOf`, `anyOf`, `allOf`, or `not` at
+  its top level. Unknown fields are refused (`additionalProperties: false`). Some clients, including
   those built on Anthropic's API, silently drop a tool whose schema has one.
   Rules such as "exactly one of `id` or `name`" are checked in code instead.
   These keywords are allowed inside a property.
 - Each API tool call is checked against the operation's generated schema before
   anything is sent to Gitea.
 - `catalog.describe` and the API tools also accept `name`, `operation`, or
-  `tool` for `operation_id`, and `args` for `arguments`. These alternate names
-  are not in the published schemas.
+  `tool` for `operation_id`. The API tools also accept `args` for `arguments`.
+  These alternate names are not in the published schemas.
 
 ## Rejected arguments
 

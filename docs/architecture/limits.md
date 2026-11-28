@@ -34,9 +34,11 @@ of the original result.
   `files/authorizeDownload` for a short-lived download link, so a large file
   does not pass through the model.
 - Stored results belong to the authenticated caller, not to the MCP session.
-  They last until they expire, are evicted, or the process restarts. Without a
-  gateway there is one operator identity. With a gateway, signed
-  `X-MCP-Identity` headers identify the caller by issuer and subject.
+  They last until they expire, are evicted, or the process restarts. By default
+  every caller is the one operator identity and shares stored results. Callers
+  are kept apart only when identity verification is configured (the
+  `GITEA_MCP_IDENTITY_*` settings); each request must then carry a signed
+  `X-MCP-Identity` header, and the caller is identified by issuer and subject.
 - The store limits each item and the total. Per-caller bookkeeping is limited
   separately. Stored data is freed only after its last reader finishes. File
   transfers limit concurrency and streaming time.

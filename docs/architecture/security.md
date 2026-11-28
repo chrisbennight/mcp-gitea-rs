@@ -24,8 +24,9 @@
 ## Never in output
 
 - Credentials and new token values never appear in logs or errors.
-- Error messages describe what is wrong without quoting submitted values; see
-  [rejected arguments](api.md#rejected-arguments).
+- Argument errors describe what is wrong without quoting submitted values; see
+  [rejected arguments](api.md#rejected-arguments). An unrecognized operation or
+  tool name is still repeated in its error, up to 128 characters.
 - Production logs contain only this service's own diagnostics. Logging from
   dependencies cannot be turned on, because the MCP library can log complete
   requests and results. Tests check this after dependency updates.
