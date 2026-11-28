@@ -2686,10 +2686,12 @@ mod tests {
                 }
                 assert!(minimum <= maximum, "{place} accepts no value");
                 let description = field["description"].as_str().unwrap_or_default();
-                assert!(
-                    description.contains(&maximum.to_string()),
-                    "{place} must state its maximum in its description"
-                );
+                for (bound, name) in [(minimum, "minimum"), (maximum, "maximum")] {
+                    assert!(
+                        description.contains(&bound.to_string()),
+                        "{place} must state its {name} in its description"
+                    );
+                }
                 checked += 1;
             }
         }
