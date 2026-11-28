@@ -108,9 +108,10 @@ whole result. Text mode accepts a UTF-8 byte offset and a byte limit. Search mod
 finds the next literal match with bounded surrounding lines; `next_offset`
 continues after that match, so repeated calls make progress even when context
 overlaps. JSON mode accepts an RFC 6901 pointer, an array row offset, and exact
-object field names. It supports JSON payloads up to 2 MiB. Explicit positive
-limits and nonnegative context-line counts have no request ceiling; response
-byte budgets can shorten the selection. Text and search inspect at most the retained object limit. No query
+object field names. It supports JSON payloads up to 2 MiB. Offsets, limits and
+context-line counts accept values up to 16,777,216, the size limit for a stored
+result; no stored payload is longer. Response byte budgets can shorten the
+selection. Text and search inspect at most the retained object limit. No query
 language or regular expression interpreter is available.
 
 Selections include the requested limit, source size, selected range and units, continuation,

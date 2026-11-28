@@ -11,7 +11,8 @@ const MAX_CREDENTIAL_CHARACTERS: usize = 4_096;
 const MAX_NAME_CHARACTERS: usize = 255;
 const MAX_SCOPE_CHARACTERS: usize = 64;
 const MAX_TOKEN_CHARACTERS: usize = 512;
-const MAX_TOKEN_RESULTS: u32 = 100;
+/// Most access tokens one list call may ask for.
+pub const MAX_TOKEN_RESULTS: u32 = 100;
 const MAX_RESPONSE_BYTES: usize = 256 * 1024;
 const TOKEN_SCOPE_DOMAINS: [&str; 9] = [
     "activitypub",

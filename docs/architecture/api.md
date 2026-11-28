@@ -54,11 +54,73 @@ and `result.select` are written in this repository and called directly.
   those built on Anthropic's API, silently drop a tool whose schema has one.
   Rules such as "exactly one of `id` or `name`" are checked in code instead.
   These keywords are allowed inside a property.
+- Every whole-number field has both a `minimum` and a `maximum`, and the
+  description repeats the range. A test checks every published input schema
+  for this. See [Number ranges](#number-ranges).
 - Each API tool call is checked against the operation's generated schema before
   anything is sent to Gitea.
 - `catalog.describe` and the API tools also accept `name`, `operation`, or
   `tool` for `operation_id`. The API tools also accept `args` for `arguments`.
   These alternate names are not in the published schemas.
+
+## Number ranges
+
+A published range must match what the server accepts. Otherwise a client's own
+check passes a value the server then refuses, and the server can only say that
+the arguments do not match, without naming the field. The [MCP tools
+specification](https://modelcontextprotocol.io/specification/2025-11-25/server/tools)
+treats `inputSchema` as the description of a tool's arguments, requires servers
+to validate all tool inputs, and gives "value out of range" as an example of an
+input error. `minimum` and `maximum` are inclusive ([JSON Schema 2020-12
+Validation, section 6.2](https://json-schema.org/draft/2020-12/json-schema-validation#section-6.2);
+[overview](https://json-schema.org/understanding-json-schema/reference/numeric)).
+
+No bound is larger than 9,007,199,254,740,991 (2^53 - 1), and no bound is taken
+from a Rust type's limit:
+
+- [RFC 7493, section 2.2](https://www.rfc-editor.org/rfc/rfc7493#section-2.2)
+  says a receiver cannot be expected to treat an integer outside
+  +/-(2^53 - 1) as exact, and JavaScript clients cannot.
+  [RFC 8259, section 6](https://www.rfc-editor.org/rfc/rfc8259#section-6)
+  describes the same limit.
+- Large numbers in a schema have broken real clients. The Anthropic Messages
+  API refuses the whole tool list when one schema holds an integer beyond the
+  signed 64-bit range ([report](https://community.revenuecat.com/dashboard-tools-52/mcp-tool-schema-has-an-out-of-range-integer-anthropic-api-rejects-the-whole-tools-payload-400-int-too-big-to-convert-7727),
+  [anthropics/claude-code#47951](https://github.com/anthropics/claude-code/issues/47951)).
+  Even 2^53 - 1 has been refused by one Anthropic endpoint and by Bedrock
+  ([anthropics/claude-code#48332](https://github.com/anthropics/claude-code/issues/48332),
+  [tailcallhq/forgecode#3308](https://github.com/tailcallhq/forgecode/pull/3308)).
+  The Codex backend failed on a `maximum` of 2^64 - 1
+  ([router-for-me/CLIProxyAPI#6579](https://github.com/router-for-me/CLIProxyAPI/issues/6579)).
+- Some clients remove `minimum` and `maximum` before the model sees a schema
+  ([Anthropic structured outputs](https://platform.claude.com/docs/en/build-with-claude/structured-outputs),
+  [vercel/ai#25517](https://github.com/vercel/ai/issues/25517)), so each
+  description also states the range.
+
+Each bound comes from what the field means:
+
+| Tool | Field | Range | Reason |
+| --- | --- | --- | --- |
+| `result.select` | `offset`, `context_lines` | 0 to 16,777,216 | The size limit for a stored result. No stored payload has more bytes, rows or lines. |
+| `result.select` | `limit` | 1 to 16,777,216 | Same. |
+| `catalog.search` | `offset` | 0 to 100,000 | The catalog holds a few hundred operations. |
+| `catalog.search` | `limit` | 1 to 100,000 | Same. |
+| `access_token.list` | `page` | 1 to 2,147,483,647 | The largest signed 32-bit number, the smallest integer limit seen among model APIs. |
+| `access_token.list` | `limit` | 1 to 100 | The page size the server allows. |
+| `access_token.revoke` | `id` | 1 to 2^53 - 1 | Gitea IDs are 64-bit, but no JSON client can send a larger one exactly. |
+| `repository.bootstrap` | `branch_protections[].priority`, `branch_protections[].required_approvals` | -(2^53 - 1) to 2^53 - 1 | Gitea declares 64-bit integers with no narrower range. |
+
+These ranges refuse nothing that could have worked: an offset past the end of a
+payload was already refused, and a larger limit was already cut to the
+payload's size. Before this rule, `result.select` and `catalog.search` had no
+maximum at all.
+
+Most hand-written tools read arguments into Rust types before the schema is
+consulted, and the Rust types allow larger values, so each maximum is also
+checked in code. A value above it is refused the same way as a schema
+violation, for example ``at /page: violates `maximum` ``. `repository.bootstrap`
+checks its arguments against its schema first, so its ranges need no separate
+check.
 
 ## Rejected arguments
 
