@@ -916,11 +916,9 @@ fn published_schema_violation(tool: &str, instance: &Value) -> Option<String> {
 /// types, required and unexpected property names, and the violated keyword are
 /// reported; the offending value is not, because it may be sensitive.
 pub(crate) fn describe_schema_error(error: &jsonschema::ValidationError<'_>) -> String {
-    let path = error.instance_path().as_str();
-    let mut message = if path.is_empty() {
-        String::new()
-    } else {
-        format!(" at {path}")
+    let mut message = match schema_named_location(error) {
+        Some(location) if !location.is_empty() => format!(" at {location}"),
+        _ => String::new(),
     };
     match error.kind() {
         jsonschema::error::ValidationErrorKind::Type { kind } => {
@@ -980,6 +978,68 @@ pub(crate) fn describe_schema_error(error: &jsonschema::ValidationError<'_>) -> 
         }
     }
     message
+}
+
+/// The failing location with every caller-chosen key replaced by `*`.
+///
+/// A property name the schema does not declare (a map key admitted by
+/// `additionalProperties` or `patternProperties`) is caller data and may be a
+/// misplaced credential. Each step of the evaluation path that descends into
+/// the instance is classified, and the instance path is rendered against those
+/// steps: declared names and array indexes are kept, caller keys are masked.
+/// Returns `None` when the two paths cannot be aligned, so that a location is
+/// omitted rather than risked.
+fn schema_named_location(error: &jsonschema::ValidationError<'_>) -> Option<String> {
+    let schema: Vec<String> = error
+        .evaluation_path()
+        .iter()
+        .map(|segment| segment.to_string())
+        .collect();
+    // The final segment is the failing keyword itself, evaluated at the
+    // instance location rather than descending below it.
+    let schema = schema.split_last().map_or(&[][..], |(_, rest)| rest);
+    let mut declared = Vec::new();
+    let mut position = 0;
+    while position < schema.len() {
+        // A declared property name is skipped so that a name spelled like a
+        // keyword is not read as one. Any other schema text that resembles a
+        // keyword can only add a step, which fails the length check below.
+        match schema[position].as_str() {
+            "properties" => {
+                declared.push(true);
+                position += 1;
+            }
+            "items" | "prefixItems" | "additionalItems" | "unevaluatedItems" | "contains" => {
+                declared.push(true);
+            }
+            "additionalProperties" | "unevaluatedProperties" | "patternProperties" => {
+                declared.push(false);
+            }
+            _ => {}
+        }
+        position += 1;
+    }
+    let instance: Vec<String> = error
+        .instance_path()
+        .iter()
+        .map(|segment| segment.to_string())
+        .collect();
+    if instance.len() != declared.len() {
+        return None;
+    }
+    Some(
+        instance
+            .iter()
+            .zip(declared)
+            .map(|(segment, declared)| {
+                if declared {
+                    format!("/{segment}")
+                } else {
+                    "/*".to_string()
+                }
+            })
+            .collect(),
+    )
 }
 
 /// Say whether a string that should have been an object or array holds JSON.
@@ -2462,6 +2522,80 @@ mod tests {
             error.message,
             "arguments do not match the tool schema: 1 property is not in the schema"
         );
+    }
+
+    #[test]
+    fn schema_error_locations_mask_caller_chosen_keys() {
+        let schema = json!({
+            "type": "object",
+            "properties": {"hooks": {"type": "array", "items": {"$ref": "#/definitions/hook"}}},
+            "definitions": {"hook": {
+                "type": "object",
+                "properties": {"config": {
+                    "type": "object",
+                    "additionalProperties": {"type": "string"}
+                }}
+            }}
+        });
+        let validator = jsonschema::validator_for(&schema).expect("schema");
+        let instance = json!({"hooks": [{"config": {"hunter2-SENSITIVE": 5}}]});
+        let error = validator.iter_errors(&instance).next().expect("violation");
+        assert_eq!(
+            describe_schema_error(&error),
+            " at /hooks/0/config/*: expected string, received number"
+        );
+
+        let instance = json!({"hooks": [{"config": "SENSITIVE-CONFIG"}]});
+        let error = validator.iter_errors(&instance).next().expect("violation");
+        assert_eq!(
+            describe_schema_error(&error),
+            " at /hooks/0/config: expected object, received string; the string is not valid \
+             JSON either (expected value at line 1 column 1)"
+        );
+    }
+
+    #[test]
+    fn schema_error_locations_follow_each_descent_keyword() {
+        let cases = [
+            // A declared property named like a keyword, holding a pattern map.
+            (
+                json!({"properties": {"items": {"type": "object",
+                    "patternProperties": {"^x": {"type": "string"}}}}}),
+                json!({"items": {"xSENSITIVE": 1}}),
+                " at /items/*: expected string, received number",
+            ),
+            // A draft 4 tuple position followed by a caller map.
+            (
+                json!({"$schema": "http://json-schema.org/draft-04/schema#",
+                "properties": {"pair": {"type": "array", "items": [
+                    {"type": "string"},
+                    {"type": "object", "additionalProperties": {"type": "string"}}
+                ]}}}),
+                json!({"pair": ["a", {"SENSITIVE": 1}]}),
+                " at /pair/1/*: expected string, received number",
+            ),
+            // A definition named like a keyword, reached through `$ref`.
+            (
+                json!({"properties": {"a": {"$ref": "#/definitions/properties"}},
+                    "definitions": {"properties": {"type": "object",
+                        "additionalProperties": {"type": "string"}}}}),
+                json!({"a": {"SENSITIVE": 1}}),
+                " at /a/*: expected string, received number",
+            ),
+            // A draft 2020-12 tuple position.
+            (
+                json!({"properties": {"t": {"prefixItems": [
+                    {"type": "object", "additionalProperties": {"type": "string"}}
+                ]}}}),
+                json!({"t": [{"SENSITIVE": 1}]}),
+                " at /t/0/*: expected string, received number",
+            ),
+        ];
+        for (schema, instance, expected) in cases {
+            let validator = jsonschema::validator_for(&schema).expect("schema");
+            let error = validator.iter_errors(&instance).next().expect("violation");
+            assert_eq!(describe_schema_error(&error), expected, "{schema}");
+        }
     }
 
     #[test]
