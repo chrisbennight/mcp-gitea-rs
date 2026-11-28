@@ -36,13 +36,14 @@
 `repository.secret.set_from_file` sets a repository secret without the value
 passing through the model:
 
-1. The client gets a single-use upload link, valid for 60 seconds and up to
-   64 KiB, and uploads the value directly.
+1. The client gets a single-use upload grant: a URL plus a credential header,
+   valid for 60 seconds and up to 64 KiB. It uploads the value directly.
 2. The tool receives a single-use reference to the upload, not the value.
 3. The server checks the optional size and SHA-256, keeps the value only in
    memory, uses the reference once, and never returns the value.
 
-The upload link is checked in constant time and is never a tool argument. The
+The upload credential is compared in constant time and is never a tool
+argument. The
 number of pending uploads is limited. Repository and secret names are checked
 before the reference is used. Gitea's own secret operation, which takes the
 value inline, remains available through the API tools for completeness.

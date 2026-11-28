@@ -7,8 +7,9 @@
   MCP session uses the tool-call limit.
 - A tool call keeps its slot until the Gitea call and its result are complete,
   even if the client cancels.
-- When a limit is full, new work is refused at once and MCP calls report that
-  nothing was sent. Nothing waits in a queue.
+- When a limit is full, new MCP work is refused at once and reports that
+  nothing was sent. File uploads are the exception: they wait for a slot up to
+  their timeout, then are refused.
 - Reading a request body has its own time limit. Connection counts and slow
   clients are left to a reverse proxy.
 - The MCP transport uses the operator's configured request size limit.
