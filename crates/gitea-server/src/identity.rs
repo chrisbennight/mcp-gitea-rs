@@ -604,8 +604,12 @@ mod tests {
                 // protocol error.
                 let refused = reply.get("error").is_some() || reply["result"]["isError"] == true;
                 assert_eq!(refused, !owns, "{method}: {reply}");
-                if method == "tools/call" && !owns {
-                    assert_eq!(reply["result"]["isError"], true, "{reply}");
+                if !owns {
+                    if method == "tools/call" {
+                        assert_eq!(reply["result"]["isError"], true, "{reply}");
+                    } else {
+                        assert!(reply.get("error").is_some(), "{method}: {reply}");
+                    }
                 }
             }
             let (_, listed) = rpc
