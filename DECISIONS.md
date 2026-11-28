@@ -290,3 +290,18 @@ The smaller final candidate preserves task success and improves measured local
 search/describe latency and peak memory, but does not establish a model-token or
 tool-error improvement. Its publication rests on internal caching and the
 directly tested discovery defects, not a claim of a cheaper replacement surface.
+
+## Argument errors describe shape, never values
+
+A rejected call names where its arguments fail and how: the expected and
+received JSON types, a missing required property, an unexpected property name,
+or the violated schema keyword. Hand-written tools derive this from their
+published input schema when deserialization fails, and catalog operations from
+their generated schema. Deserializer and validator messages are not surfaced,
+because they quote the offending value, which may be a credential or a whole
+comment body.
+
+A string sent where an object or array is expected is still rejected, even when
+it decodes cleanly. Decoding it would hide client encoding bugs and create a
+second accepted spelling of every request. The error instead says whether the
+string holds JSON, so a caller can tell double encoding from malformed JSON.
