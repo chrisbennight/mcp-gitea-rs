@@ -238,10 +238,36 @@ fn repository_settings_schema() -> Value {
 fn branch_protection_schema() -> Value {
     let mut schema = operation_property_schema("repoCreateBranchProtection", "body");
     schema["required"] = json!(["rule_name"]);
-    schema["properties"]
+    let properties = schema["properties"]
         .as_object_mut()
-        .expect("branch protection schema properties")
-        .remove("branch_name");
+        .expect("branch protection schema properties");
+    properties.remove("branch_name");
+    // Gitea declares these as 64-bit integers with no narrower range, so the
+    // published range is every integer a JSON client can send exactly.
+    for (field, description) in [
+        (
+            "priority",
+            "Order of this rule among the repository's branch protection rules.",
+        ),
+        (
+            "required_approvals",
+            "Approving reviews a pull request needs before it can be merged.",
+        ),
+    ] {
+        let declared = properties
+            .get(field)
+            .and_then(|declared| declared.get("type"))
+            .cloned();
+        assert_eq!(
+            declared,
+            Some(json!("integer")),
+            "Gitea's branch protection schema declares {field} as an integer"
+        );
+        properties.insert(
+            field.to_string(),
+            crate::IntegerRange::EXACT_JSON.schema(description),
+        );
+    }
     schema
 }
 
@@ -1527,6 +1553,39 @@ mod tests {
             schema["properties"]["deploy_keys"]["items"]["properties"]["key"]["maxLength"],
             16_384
         );
+    }
+
+    #[test]
+    fn branch_protection_numbers_outside_the_exact_json_range_are_refused() {
+        let limit = crate::MAX_EXACT_JSON_INTEGER;
+        let arguments = |field: &str, value: i64| {
+            json!({
+                "owner": "acme",
+                "owner_kind": "organization",
+                "repository": {"name": "widget"},
+                "branch_protections": [{"rule_name": "main", field: value}]
+            })
+            .as_object()
+            .expect("arguments")
+            .clone()
+        };
+        for field in ["priority", "required_approvals"] {
+            for (value, rule) in [(limit + 1, "maximum"), (-limit - 1, "minimum")] {
+                assert_eq!(
+                    validate_input(&arguments(field, value)),
+                    Err(format!(
+                        "arguments do not match the repository bootstrap schema at /branch_protections/0/{field}: violates `{rule}`"
+                    ))
+                );
+            }
+            for value in [limit, -limit] {
+                assert_eq!(
+                    validate_input(&arguments(field, value)),
+                    Ok(()),
+                    "{field} = {value}"
+                );
+            }
+        }
     }
 
     #[test]

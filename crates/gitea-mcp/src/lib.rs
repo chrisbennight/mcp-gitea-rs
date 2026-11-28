@@ -121,6 +121,14 @@ const RESOURCE_PREVIEW_BYTES: usize = 2 * 1024;
 /// quietly violated.
 pub const MINIMUM_CONTEXT_CEILING_BYTES: usize = 4 * 1024;
 
+/// Largest single result the server stores for later reading, by default.
+///
+/// `result.select` publishes this as the maximum of its offsets and counts. A
+/// library caller may configure a larger per-result limit; `result.select`
+/// then reaches the first part of a larger payload, and the whole payload stays
+/// available through `resources/read` and downloads.
+pub const DEFAULT_MAX_STORED_RESULT_BYTES: usize = 16 * 1024 * 1024;
+
 /// How oversized payloads are bounded and retained.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LargeContentPolicy {
@@ -135,7 +143,7 @@ impl Default for LargeContentPolicy {
         Self {
             context_ceiling_bytes: DEFAULT_CONTEXT_CEILING_BYTES,
             limits: resources::ResourceLimits {
-                max_object_bytes: 16 * 1024 * 1024,
+                max_object_bytes: DEFAULT_MAX_STORED_RESULT_BYTES,
                 max_total_bytes: 64 * 1024 * 1024,
                 time_to_live: std::time::Duration::from_mins(15),
             },
@@ -588,8 +596,7 @@ impl GiteaMcp {
             return self.bound_value(ACCESS_TOKEN_CREATE_TOOL, &token, true);
         }
         if params.name == ACCESS_TOKEN_LIST_TOOL {
-            let arguments =
-                parse_arguments::<ListTokenArguments>(ACCESS_TOKEN_LIST_TOOL, params.arguments)?;
+            let arguments = ListTokenArguments::parse(params.arguments)?;
             let tokens = match self
                 .token_client()?
                 .list_page(arguments.page, arguments.limit)
@@ -828,6 +835,17 @@ struct ListTokenArguments {
     limit: Option<u32>,
 }
 
+impl ListTokenArguments {
+    /// Read the arguments and refuse a page or limit above its published
+    /// maximum.
+    fn parse(arguments: Option<Map<String, Value>>) -> Result<Self, McpError> {
+        let arguments = parse_arguments::<Self>(ACCESS_TOKEN_LIST_TOOL, arguments)?;
+        TOKEN_PAGE_RANGE.reject_above_maximum("page", arguments.page)?;
+        TOKEN_LIMIT_RANGE.reject_above_maximum("limit", arguments.limit)?;
+        Ok(arguments)
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RevokeTokenArguments {
@@ -854,6 +872,7 @@ impl RevokeTokenArguments {
     }
 
     fn into_selector(self) -> Result<AccessTokenSelector, McpError> {
+        TOKEN_ID_RANGE.reject_above_maximum("id", self.id)?;
         match (self.id, self.name) {
             (Some(id), None) => Ok(AccessTokenSelector::Id(id)),
             (None, Some(name)) => Ok(AccessTokenSelector::Name(name)),
@@ -1769,8 +1788,8 @@ fn access_token_list_tool() -> Tool {
         Cow::Borrowed("List access-token metadata without returning token values."),
         Arc::new(json_object_schema(
             json!({
-                "page": {"type": "integer", "minimum": 1},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 100}
+                "page": TOKEN_PAGE_RANGE.schema("Page number, starting at 1."),
+                "limit": TOKEN_LIMIT_RANGE.schema("Tokens per page.")
             }),
             &[],
         )),
@@ -1823,7 +1842,7 @@ fn access_token_revoke_tool() -> Tool {
     // accepted, but that would rename the arguments callers already use.
     let input_schema = json_object_schema(
         json!({
-            "id": {"type": "integer", "minimum": 1},
+            "id": TOKEN_ID_RANGE.schema("Gitea's numeric ID of the token."),
             "name": {
                 "type": "string",
                 "minLength": 1,
@@ -1864,6 +1883,97 @@ pub(crate) fn json_object_schema(properties: Value, required: &[&str]) -> Map<St
     }
     schema
 }
+
+/// The largest integer that every JSON client can send and read exactly:
+/// 2^53 - 1.
+///
+/// RFC 7493 (I-JSON), section 2.2, says a receiver cannot be expected to treat
+/// an integer outside this range as exact, and JavaScript clients cannot. Some
+/// model APIs also refuse a whole tool list when one schema holds a larger
+/// number, so no published bound may exceed this one.
+pub(crate) const MAX_EXACT_JSON_INTEGER: i64 = (1 << 53) - 1;
+
+/// The allowed range of one whole-number argument of a hand-written tool.
+///
+/// The same value builds the published schema and the check in code, so the
+/// two cannot drift apart. The check is needed because arguments are read into
+/// Rust types before anything consults the schema, and these maximums are
+/// lower than the Rust types allow.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct IntegerRange {
+    pub(crate) minimum: i64,
+    pub(crate) maximum: i64,
+}
+
+impl IntegerRange {
+    /// A range. Either end beyond [`MAX_EXACT_JSON_INTEGER`] in size fails to
+    /// compile when the range is a constant.
+    pub(crate) const fn new(minimum: i64, maximum: i64) -> Self {
+        assert!(
+            -MAX_EXACT_JSON_INTEGER <= minimum
+                && minimum <= maximum
+                && maximum <= MAX_EXACT_JSON_INTEGER
+        );
+        Self { minimum, maximum }
+    }
+
+    /// Every integer a JSON client can send exactly, for a field with no
+    /// narrower meaningful limit.
+    pub(crate) const EXACT_JSON: Self = Self::new(-MAX_EXACT_JSON_INTEGER, MAX_EXACT_JSON_INTEGER);
+
+    /// The JSON Schema for this field. The range is also written in the
+    /// description, because some clients remove `minimum` and `maximum` before
+    /// the model sees the schema.
+    pub(crate) fn schema(self, description: &str) -> Value {
+        let range = format!("A whole number from {} to {}.", self.minimum, self.maximum);
+        let description = if description.is_empty() {
+            range
+        } else {
+            format!("{description} {range}")
+        };
+        json!({
+            "type": "integer",
+            "minimum": self.minimum,
+            "maximum": self.maximum,
+            "description": description
+        })
+    }
+
+    /// Refuse a value above the maximum, worded like a published-schema
+    /// violation. The value itself is never quoted.
+    pub(crate) fn reject_above_maximum<T: TryInto<i128>>(
+        self,
+        field: &str,
+        value: Option<T>,
+    ) -> Result<(), McpError> {
+        // Every integer type in use fits in i128; one that did not would be
+        // above any maximum.
+        let above = |value: T| {
+            value
+                .try_into()
+                .map_or(true, |value| value > i128::from(self.maximum))
+        };
+        if value.is_some_and(above) {
+            return Err(McpError::invalid_params(
+                format!("arguments do not match the tool schema at /{field}: violates `maximum`"),
+                None,
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Allowed `page` for `access_token.list`: up to the largest signed 32-bit
+/// number, the smallest integer limit seen among model APIs. Gitea never has
+/// that many pages of tokens.
+const TOKEN_PAGE_RANGE: IntegerRange = IntegerRange::new(1, i32::MAX as i64);
+
+/// Allowed `limit` for `access_token.list`, matching the client's page cap.
+const TOKEN_LIMIT_RANGE: IntegerRange = IntegerRange::new(1, gitea_api::MAX_TOKEN_RESULTS as i64);
+
+/// Allowed `id` for `access_token.revoke`. Gitea stores IDs as signed 64-bit
+/// numbers, but no JSON client can send one above 2^53 - 1 exactly.
+const TOKEN_ID_RANGE: IntegerRange = IntegerRange::new(1, MAX_EXACT_JSON_INTEGER);
 
 /// A hand-written tool's output schema, admitting a displaced reply.
 ///
@@ -2520,6 +2630,141 @@ mod tests {
             .await
             .expect_err("unknown arguments must fail");
         assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+    }
+
+    /// Every integer schema below `schema`, with its JSON Pointer.
+    fn integer_schemas<'a>(schema: &'a Value, at: &str, found: &mut Vec<(String, &'a Value)>) {
+        match schema {
+            Value::Object(object) => {
+                let declares_integer = match object.get("type") {
+                    Some(Value::String(kind)) => kind == "integer",
+                    Some(Value::Array(kinds)) => kinds.contains(&json!("integer")),
+                    _ => false,
+                };
+                if declares_integer {
+                    found.push((at.to_string(), schema));
+                }
+                for (key, child) in object {
+                    integer_schemas(child, &format!("{at}/{key}"), found);
+                }
+            }
+            Value::Array(items) => {
+                for (index, child) in items.iter().enumerate() {
+                    integer_schemas(child, &format!("{at}/{index}"), found);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn every_published_integer_argument_has_both_bounds() {
+        let mut checked = 0;
+        for tool in GiteaMcp::list_tools_payload().tools {
+            let schema = Value::Object(tool.input_schema.as_ref().clone());
+            let mut found = Vec::new();
+            integer_schemas(&schema, "", &mut found);
+            for (at, field) in found {
+                let place = format!("{} input schema at {at}", tool.name);
+                let minimum = field["minimum"]
+                    .as_i64()
+                    .unwrap_or_else(|| panic!("{place} has no minimum"));
+                let maximum = field["maximum"]
+                    .as_i64()
+                    .unwrap_or_else(|| panic!("{place} has no maximum"));
+                for bound in [minimum, maximum] {
+                    assert!(
+                        (-MAX_EXACT_JSON_INTEGER..=MAX_EXACT_JSON_INTEGER).contains(&bound),
+                        "{place} has a bound beyond 2^53 - 1, which some clients cannot read"
+                    );
+                }
+                assert!(minimum <= maximum, "{place} accepts no value");
+                let description = field["description"].as_str().unwrap_or_default();
+                assert!(
+                    description.contains(&format!("A whole number from {minimum} to {maximum}.")),
+                    "{place} must state both bounds in its description"
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked >= 8, "the walk found only {checked} integer fields");
+    }
+
+    #[tokio::test]
+    async fn one_above_each_maximum_is_refused_with_its_location() {
+        let client = Arc::new(
+            GiteaClient::new(
+                "https://gitea.example.test",
+                "test-token",
+                Duration::from_secs(1),
+            )
+            .expect("client"),
+        );
+        let mcp = test_mcp(client);
+        let tools = GiteaMcp::list_tools_payload().tools;
+        let select = json!({"uri": "gitea-response:/missing", "mode": "text"});
+        let search = json!({"uri": "gitea-response:/missing", "mode": "search", "text": "x"});
+        let cases = [
+            (ACCESS_TOKEN_LIST_TOOL, "page", json!({})),
+            (ACCESS_TOKEN_LIST_TOOL, "limit", json!({})),
+            (ACCESS_TOKEN_REVOKE_TOOL, "id", json!({})),
+            (selection::TOOL, "offset", select.clone()),
+            (selection::TOOL, "limit", select),
+            (selection::TOOL, "context_lines", search),
+            (discovery::SEARCH_TOOL, "limit", json!({})),
+            (discovery::SEARCH_TOOL, "offset", json!({})),
+        ];
+        for (name, field, base) in cases {
+            let tool = tools.iter().find(|tool| tool.name == name).expect("tool");
+            let maximum = tool.input_schema["properties"][field]["maximum"]
+                .as_u64()
+                .expect("published maximum");
+            let expected =
+                format!("arguments do not match the tool schema at /{field}: violates `maximum`");
+            // Just above the maximum, which the Rust type can hold, and far
+            // above anything the Rust type can hold.
+            for value in [json!(maximum + 1), json!(1e30)] {
+                let mut arguments = base.as_object().expect("object").clone();
+                arguments.insert(field.to_string(), value.clone());
+                let error = mcp
+                    .invoke_tool(CallToolRequestParams::new(name).with_arguments(arguments))
+                    .await
+                    .expect_err("a value above the maximum must be refused");
+                assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+                assert_eq!(error.message, expected, "{name} {field} = {value}");
+            }
+            // The maximum itself is accepted. The token tools would go on to
+            // call Gitea, so they are checked where their arguments are read;
+            // the others run to a known result with no network access.
+            let mut arguments = base.as_object().expect("object").clone();
+            arguments.insert(field.to_string(), json!(maximum));
+            match name {
+                ACCESS_TOKEN_LIST_TOOL => {
+                    ListTokenArguments::parse(Some(arguments)).expect("maximum accepted");
+                }
+                ACCESS_TOKEN_REVOKE_TOOL => {
+                    let parsed: RevokeTokenArguments =
+                        parse_arguments(name, Some(arguments)).expect("arguments read");
+                    parsed.into_selector().expect("maximum accepted");
+                }
+                selection::TOOL => {
+                    let error = mcp
+                        .invoke_tool(CallToolRequestParams::new(name).with_arguments(arguments))
+                        .await
+                        .expect_err("the payload does not exist");
+                    assert_eq!(
+                        error.code,
+                        rmcp::model::ErrorCode::RESOURCE_NOT_FOUND,
+                        "{field} at its maximum reaches the payload lookup"
+                    );
+                }
+                _ => {
+                    mcp.invoke_tool(CallToolRequestParams::new(name).with_arguments(arguments))
+                        .await
+                        .expect("maximum accepted");
+                }
+            }
+        }
     }
 
     #[tokio::test]

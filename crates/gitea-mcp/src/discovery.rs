@@ -93,6 +93,12 @@ pub(crate) const MAX_NAME_CHARS: usize = 128;
 const MAX_QUERY_CHARS: usize = 256;
 const MAX_DOMAIN_CHARS: usize = 64;
 
+/// Largest `limit` and `offset` for `catalog.search`. The catalog holds a few
+/// hundred operations, so this leaves ample room while staying a small number.
+const MAX_SEARCH_COUNT: i64 = 100_000;
+const SEARCH_LIMIT_RANGE: crate::IntegerRange = crate::IntegerRange::new(1, MAX_SEARCH_COUNT);
+const SEARCH_OFFSET_RANGE: crate::IntegerRange = crate::IntegerRange::new(0, MAX_SEARCH_COUNT);
+
 /// Whether `value` exceeds `max` characters, without scanning an oversized
 /// value: a UTF-8 character is at most four bytes, so the byte length alone
 /// convicts anything past four times the bound.
@@ -252,6 +258,8 @@ fn validated_limit(arguments: &SearchArguments) -> Result<usize, McpError> {
     if limit == 0 {
         return Err(McpError::invalid_params("limit must be positive", None));
     }
+    SEARCH_LIMIT_RANGE.reject_above_maximum("limit", Some(limit))?;
+    SEARCH_OFFSET_RANGE.reject_above_maximum("offset", arguments.offset)?;
     if let Some(risk) = arguments.risk.as_deref()
         && !matches!(risk, "read" | "mutation" | "destructive")
     {
@@ -650,8 +658,8 @@ fn search_tool() -> Tool {
                 },
                 "risk": {"type": "string", "enum": ["read", "mutation", "destructive"]},
                 "administrative": {"type": "boolean"},
-                "limit": {"type": "integer", "minimum": 1},
-                "offset": {"type": "integer", "minimum": 0}
+                "limit": SEARCH_LIMIT_RANGE.schema("Matches per page."),
+                "offset": SEARCH_OFFSET_RANGE.schema("Matches to skip before this page.")
             }),
             &[],
         )),
@@ -942,7 +950,7 @@ mod tests {
     }
 
     #[test]
-    fn zero_limit_is_rejected_and_explicit_limits_are_honored() {
+    fn limits_outside_the_published_range_are_rejected_and_others_honored() {
         let entries = index_entries();
         let error = search(
             &SearchArguments {
@@ -953,7 +961,7 @@ mod tests {
         )
         .expect_err("zero limit");
         assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
-        for limit in [1000, usize::MAX] {
+        for limit in [1000, usize::try_from(MAX_SEARCH_COUNT).unwrap()] {
             let value = search(
                 &SearchArguments {
                     limit: Some(limit),
@@ -963,6 +971,20 @@ mod tests {
             )
             .unwrap();
             assert_eq!(value["matches"].as_array().unwrap().len(), entries.len());
+        }
+        for limit in [usize::try_from(MAX_SEARCH_COUNT).unwrap() + 1, usize::MAX] {
+            let error = search(
+                &SearchArguments {
+                    limit: Some(limit),
+                    ..SearchArguments::default()
+                },
+                entries,
+            )
+            .expect_err("limit above the published maximum");
+            assert_eq!(
+                error.message,
+                "arguments do not match the tool schema at /limit: violates `maximum`"
+            );
         }
     }
 

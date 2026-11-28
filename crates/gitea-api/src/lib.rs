@@ -14,7 +14,7 @@ pub use execute::{OperationResponse, validate_path_segment};
 pub use pagination::Pagination;
 pub use token::{
     AccessTokenCreated, AccessTokenMetadata, AccessTokenPage, AccessTokenSelector,
-    CreateAccessToken, TokenLifecycleClient, validate_create_access_token,
+    CreateAccessToken, MAX_TOKEN_RESULTS, TokenLifecycleClient, validate_create_access_token,
 };
 
 const API_PREFIX: &str = "api/v1/";
