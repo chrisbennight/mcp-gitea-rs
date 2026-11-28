@@ -25,7 +25,7 @@ use gitea_api::catalog::{
     OperationRisk, OperationSpec, exposed_operation, exposed_operation_by_id, operation_catalog,
 };
 use rmcp::ErrorData as McpError;
-use rmcp::model::{Meta, Tool, ToolAnnotations};
+use rmcp::model::{MetaObject, Tool, ToolAnnotations};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
@@ -235,7 +235,7 @@ pub fn identity_error_data(operation: &OperationSpec, data: Option<Value>) -> Va
 
 /// The executed operation's identity, merged into a lane result's metadata so
 /// audit and policy see the true operation behind the shared lane name.
-pub fn identity_meta(operation: &OperationSpec, meta: Option<Meta>) -> Meta {
+pub fn identity_meta(operation: &OperationSpec, meta: Option<MetaObject>) -> MetaObject {
     let mut fields = meta.map(|meta| meta.0).unwrap_or_default();
     fields.insert(
         "org.cacahuate/operationId".to_string(),
@@ -256,7 +256,7 @@ pub fn identity_meta(operation: &OperationSpec, meta: Option<Meta>) -> Meta {
         "org.cacahuate/administrative".to_string(),
         Value::Bool(operation.administrative),
     );
-    Meta(fields)
+    MetaObject(fields)
 }
 
 pub fn tools() -> [Tool; 4] {
@@ -345,7 +345,7 @@ fn lane_tool(lane: Lane, description: &'static str) -> Tool {
     // The metadata channel carries the lane's worst case; the per-call result
     // metadata carries the executed operation's exact identity and the
     // per-result sensitivity marker stays authoritative for handling.
-    tool.meta = Some(Meta(Map::from_iter([
+    tool.meta = Some(MetaObject(Map::from_iter([
         (
             "org.cacahuate/risk".to_string(),
             Value::String(risk_name.to_string()),

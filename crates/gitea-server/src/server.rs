@@ -95,7 +95,10 @@ pub fn router(
         Arc::new(LocalSessionManager::default()),
         StreamableHttpServerConfig::default()
             .with_cancellation_token(cancellation.child_token())
-            .with_allowed_hosts(settings.allowed_hosts.clone()),
+            .with_allowed_hosts(settings.allowed_hosts.clone())
+            // The ingress layer already enforces the operator's limit; the
+            // transport's own default must not impose a smaller one.
+            .with_max_request_body_bytes(settings.max_request_bytes),
     );
     let health = Health {
         status: "ok",
@@ -668,6 +671,49 @@ mod tests {
             .expect("response");
 
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn mcp_accepts_requests_up_to_the_configured_limit() {
+        // Larger than the MCP transport's built-in default, so only the
+        // configured limit can admit it.
+        const BODY_BYTES: usize = 5 * 1024 * 1024;
+        let mut settings = test_settings(None);
+        settings.max_request_bytes = 6 * 1024 * 1024;
+        let app = test_app(&settings);
+        let mut body = serde_json::to_vec(&serde_json::json!({"jsonrpc":"2.0", "id":1, "method":"initialize", "params":{"protocolVersion":"2025-11-25", "capabilities":{}, "clientInfo":{"name":"runtime-test", "version":"1"}}})).unwrap();
+        body.resize(BODY_BYTES, b' ');
+        let mut request = rpc_request(&serde_json::json!({}), None);
+        *request.body_mut() = Body::from(body);
+        let response = app.oneshot(request).await.expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn sessionless_protocol_versions_are_refused() {
+        // The server is verified only against protocol versions that open
+        // with `initialize`; a later revision must be refused, not served.
+        let settings = test_settings(None);
+        let app = test_app(&settings);
+        let mut request = rpc_request(
+            &serde_json::json!({"jsonrpc":"2.0", "id":1, "method":"tools/list", "params":{"_meta":{
+                "io.modelcontextprotocol/protocolVersion":"2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities":{},
+            }}}),
+            None,
+        );
+        let headers = request.headers_mut();
+        headers.insert("mcp-protocol-version", "2026-07-28".parse().unwrap());
+        headers.insert("mcp-method", "tools/list".parse().unwrap());
+        let response = app.oneshot(request).await.expect("response");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"]["message"], "Unsupported protocol version");
+        assert_eq!(
+            body["error"]["data"]["supported"],
+            serde_json::json!(["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"])
+        );
     }
 
     #[tokio::test]
