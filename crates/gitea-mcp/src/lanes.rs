@@ -9,8 +9,8 @@
 //!
 //! Lane routing is an enforced invariant, not advice. An administrative
 //! operation executes only through `api.admin`; everything else only through
-//! the lane matching its generated risk class. A mismatch is a structured
-//! invalid-params error naming the correct lane, never a silent redirect, so
+//! the lane matching its generated risk class. A mismatch is refused as an
+//! argument error naming the correct lane, never a silent redirect, so
 //! neither a caller nor an audit line can launder a destructive call through
 //! a read lane.
 //!

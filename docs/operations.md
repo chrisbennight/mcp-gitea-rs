@@ -62,9 +62,10 @@ search vocabulary, and example inputs for progressive tool discovery.
 Nested objects reject unknown fields unless the upstream schema explicitly
 declares a map. Successful results contain `status`, `content_type`, declared
 response `headers`, and normalized `data`; declared binary responses are
-Base64-encoded explicitly. HTTP failures remain structured tool results, while
-request-construction, transport, decoding, and hard-bound failures become
-normalized MCP errors.
+Base64-encoded explicitly. HTTP failures are structured tool results marked as
+errors. Rejected arguments and failed requests to Gitea are also tool results
+marked as errors, with an explanation in their text; see
+[how failures are reported](architecture/api.md#how-failures-are-reported).
 
 Successful paginated operations and `access_token.list` also return a
 `pagination` object with `next_page`, `total_count`, and `complete`. A null

@@ -25,8 +25,10 @@ There are two limits:
   was dropped. It is still reported as a success, so a caller does not repeat a
   change that already happened.
 
-The reply limit applies to the successful results of every tool. An error
-returned by Gitea is bounded only by the transport limit. Stored results keep
+The reply limit applies to the successful results of every tool, and to the
+explanation in a rejected or failed call, which is shortened if it would not
+fit. An error response returned by Gitea is bounded only by the transport
+limit. Stored results keep
 the sensitivity flag of the original result.
 
 ## Stored results

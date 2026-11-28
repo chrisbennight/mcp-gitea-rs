@@ -599,7 +599,18 @@ mod tests {
                 let (_, reply) = rpc
                     .call(identity, PREVIOUS, Some(&second), method, params)
                     .await;
-                assert_eq!(reply.get("error").is_none(), owns, "{method}");
+                // A tool call reports another owner's result as missing with a
+                // tool result marked as an error; other methods with a
+                // protocol error.
+                let refused = reply.get("error").is_some() || reply["result"]["isError"] == true;
+                assert_eq!(refused, !owns, "{method}: {reply}");
+                if !owns {
+                    if method == "tools/call" {
+                        assert_eq!(reply["result"]["isError"], true, "{reply}");
+                    } else {
+                        assert!(reply.get("error").is_some(), "{method}: {reply}");
+                    }
+                }
             }
             let (_, listed) = rpc
                 .call(
