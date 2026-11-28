@@ -1557,19 +1557,9 @@ mod tests {
 
     #[test]
     fn branch_protection_numbers_outside_the_exact_json_range_are_refused() {
-        for (field, value, rule) in [
-            (
-                "required_approvals",
-                json!(crate::MAX_EXACT_JSON_INTEGER + 1),
-                "maximum",
-            ),
-            (
-                "priority",
-                json!(-crate::MAX_EXACT_JSON_INTEGER - 1),
-                "minimum",
-            ),
-        ] {
-            let out_of_range = json!({
+        let limit = crate::MAX_EXACT_JSON_INTEGER;
+        let arguments = |field: &str, value: i64| {
+            json!({
                 "owner": "acme",
                 "owner_kind": "organization",
                 "repository": {"name": "widget"},
@@ -1577,13 +1567,24 @@ mod tests {
             })
             .as_object()
             .expect("arguments")
-            .clone();
-            assert_eq!(
-                validate_input(&out_of_range),
-                Err(format!(
-                    "arguments do not match the repository bootstrap schema at /branch_protections/0/{field}: violates `{rule}`"
-                ))
-            );
+            .clone()
+        };
+        for field in ["priority", "required_approvals"] {
+            for (value, rule) in [(limit + 1, "maximum"), (-limit - 1, "minimum")] {
+                assert_eq!(
+                    validate_input(&arguments(field, value)),
+                    Err(format!(
+                        "arguments do not match the repository bootstrap schema at /branch_protections/0/{field}: violates `{rule}`"
+                    ))
+                );
+            }
+            for value in [limit, -limit] {
+                assert_eq!(
+                    validate_input(&arguments(field, value)),
+                    Ok(()),
+                    "{field} = {value}"
+                );
+            }
         }
     }
 

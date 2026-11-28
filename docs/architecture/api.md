@@ -110,10 +110,13 @@ Each bound comes from what the field means:
 | `access_token.revoke` | `id` | 1 to 2^53 - 1 | Gitea IDs are 64-bit, but no JSON client can send a larger one exactly. |
 | `repository.bootstrap` | `branch_protections[].priority`, `branch_protections[].required_approvals` | -(2^53 - 1) to 2^53 - 1 | Gitea declares 64-bit integers with no narrower range. |
 
-These ranges refuse nothing that could have worked: an offset past the end of a
-payload was already refused, and a larger limit was already cut to the
-payload's size. Before this rule, `result.select` and `catalog.search` had no
-maximum at all.
+These ranges refuse no request that could have returned data. A
+`result.select` offset past the end of a payload was already refused, and a
+larger limit was already cut to the payload's size; the server also lowers any
+configured per-result storage limit to the published maximum. A
+`catalog.search` offset above 100,000 used to return an empty page and is now
+refused. Before this rule, `result.select` and `catalog.search` had no maximum
+at all.
 
 Most hand-written tools read arguments into Rust types before the schema is
 consulted, and the Rust types allow larger values, so each maximum is also

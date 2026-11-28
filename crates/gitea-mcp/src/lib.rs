@@ -121,11 +121,13 @@ const RESOURCE_PREVIEW_BYTES: usize = 2 * 1024;
 /// quietly violated.
 pub const MINIMUM_CONTEXT_CEILING_BYTES: usize = 4 * 1024;
 
-/// Largest single result the server stores for later reading, by default.
+/// Largest single result the server stores for later reading.
 ///
 /// `result.select` publishes this as the maximum of its offsets and counts: no
-/// stored payload is longer, so a larger value can never select more.
-pub const DEFAULT_MAX_STORED_RESULT_BYTES: usize = 16 * 1024 * 1024;
+/// stored payload is longer, so a larger value can never select more. A policy
+/// asking for a larger per-result limit is lowered to this one, so the
+/// published maximum always holds.
+pub const MAX_STORED_RESULT_BYTES: usize = 16 * 1024 * 1024;
 
 /// How oversized payloads are bounded and retained.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,6 +135,8 @@ pub struct LargeContentPolicy {
     /// Raised to [`MINIMUM_CONTEXT_CEILING_BYTES`] when a smaller value is
     /// configured, since a smaller one cannot be honoured.
     pub context_ceiling_bytes: usize,
+    /// `max_object_bytes` is lowered to [`MAX_STORED_RESULT_BYTES`] when a
+    /// larger value is configured.
     pub limits: resources::ResourceLimits,
 }
 
@@ -141,7 +145,7 @@ impl Default for LargeContentPolicy {
         Self {
             context_ceiling_bytes: DEFAULT_CONTEXT_CEILING_BYTES,
             limits: resources::ResourceLimits {
-                max_object_bytes: DEFAULT_MAX_STORED_RESULT_BYTES,
+                max_object_bytes: MAX_STORED_RESULT_BYTES,
                 max_total_bytes: 64 * 1024 * 1024,
                 time_to_live: std::time::Duration::from_mins(15),
             },
@@ -209,12 +213,17 @@ impl GiteaMcp {
         policy: LargeContentPolicy,
     ) -> Self {
         // A ceiling below the floor cannot be honoured, so it is raised here
-        // rather than quietly violated on every displaced reply.
+        // rather than quietly violated on every displaced reply. A stored
+        // result longer than `result.select` publishes could not be read to
+        // its end, so the per-result limit is lowered to that maximum.
         let policy = LargeContentPolicy {
             context_ceiling_bytes: policy
                 .context_ceiling_bytes
                 .max(MINIMUM_CONTEXT_CEILING_BYTES),
-            ..policy
+            limits: resources::ResourceLimits {
+                max_object_bytes: policy.limits.max_object_bytes.min(MAX_STORED_RESULT_BYTES),
+                ..policy.limits
+            },
         };
         let budget = Arc::new(resources::ResourceBudget::new(
             policy.limits.max_total_bytes,
@@ -2669,10 +2678,13 @@ mod tests {
                 let maximum = field["maximum"]
                     .as_i64()
                     .unwrap_or_else(|| panic!("{place} has no maximum"));
-                assert!(
-                    minimum >= -MAX_EXACT_JSON_INTEGER && maximum <= MAX_EXACT_JSON_INTEGER,
-                    "{place} has a bound beyond 2^53 - 1, which some clients cannot read"
-                );
+                for bound in [minimum, maximum] {
+                    assert!(
+                        (-MAX_EXACT_JSON_INTEGER..=MAX_EXACT_JSON_INTEGER).contains(&bound),
+                        "{place} has a bound beyond 2^53 - 1, which some clients cannot read"
+                    );
+                }
+                assert!(minimum <= maximum, "{place} accepts no value");
                 let description = field["description"].as_str().unwrap_or_default();
                 assert!(
                     description.contains(&maximum.to_string()),
@@ -2682,6 +2694,23 @@ mod tests {
             }
         }
         assert!(checked >= 8, "the walk found only {checked} integer fields");
+    }
+
+    #[test]
+    fn a_larger_stored_result_limit_is_lowered_to_the_published_maximum() {
+        let client = Arc::new(
+            GiteaClient::new(
+                "https://gitea.example.test",
+                "test-token",
+                Duration::from_secs(1),
+            )
+            .expect("client"),
+        );
+        let mut policy = LargeContentPolicy::default();
+        policy.limits.max_object_bytes = MAX_STORED_RESULT_BYTES * 4;
+        let mcp = GiteaMcp::with_large_content_policy(client, None, policy);
+        assert_eq!(mcp.policy.limits.max_object_bytes, MAX_STORED_RESULT_BYTES);
+        assert_eq!(mcp.store.limits().max_object_bytes, MAX_STORED_RESULT_BYTES);
     }
 
     #[tokio::test]
@@ -2727,15 +2756,36 @@ mod tests {
                 assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
                 assert_eq!(error.message, expected, "{name} {field} = {value}");
             }
-            // The maximum itself passes the range check. The call may still
-            // fail later, for an unrelated reason such as the missing payload.
+            // The maximum itself is accepted. The token tools would go on to
+            // call Gitea, so they are checked where their arguments are read;
+            // the others run to a known result with no network access.
             let mut arguments = base.as_object().expect("object").clone();
             arguments.insert(field.to_string(), json!(maximum));
-            if let Err(error) = mcp
-                .invoke_tool(CallToolRequestParams::new(name).with_arguments(arguments))
-                .await
-            {
-                assert_ne!(error.message, expected, "{name} {field} at its maximum");
+            match name {
+                ACCESS_TOKEN_LIST_TOOL => {
+                    ListTokenArguments::parse(Some(arguments)).expect("maximum accepted");
+                }
+                ACCESS_TOKEN_REVOKE_TOOL => {
+                    let parsed: RevokeTokenArguments =
+                        parse_arguments(name, Some(arguments)).expect("arguments read");
+                    parsed.into_selector().expect("maximum accepted");
+                }
+                selection::TOOL => {
+                    let error = mcp
+                        .invoke_tool(CallToolRequestParams::new(name).with_arguments(arguments))
+                        .await
+                        .expect_err("the payload does not exist");
+                    assert_eq!(
+                        error.code,
+                        rmcp::model::ErrorCode::RESOURCE_NOT_FOUND,
+                        "{field} at its maximum reaches the payload lookup"
+                    );
+                }
+                _ => {
+                    mcp.invoke_tool(CallToolRequestParams::new(name).with_arguments(arguments))
+                        .await
+                        .expect("maximum accepted");
+                }
             }
         }
     }
