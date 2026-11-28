@@ -291,6 +291,18 @@ search/describe latency and peak memory, but does not establish a model-token or
 tool-error improvement. Its publication rests on internal caching and the
 directly tested discovery defects, not a claim of a cheaper replacement surface.
 
+## Protocol revisions are adopted deliberately
+
+The server negotiates only MCP protocol revisions that open with `initialize`,
+even when its SDK supports later ones. A later revision changes the request
+model, including per-request protocol metadata and sessionless serving, so
+serving it is a protocol change that needs its own verification and client
+compatibility evidence, not a side effect of an SDK upgrade. Requests that name
+an unsupported revision are refused with the supported list.
+
+The MCP transport's request body limit follows the operator-configured ingress
+limit, so the configured value remains the single bound on request size.
+
 ## Argument errors describe shape, never values
 
 A rejected call names where its arguments fail and how: the expected and

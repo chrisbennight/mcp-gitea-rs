@@ -38,7 +38,7 @@ fn invalid(message: &'static str) -> McpError {
 }
 
 pub fn tool() -> rmcp::model::Tool {
-    use rmcp::model::{Meta, Tool, ToolAnnotations};
+    use rmcp::model::{MetaObject, Tool, ToolAnnotations};
     use std::{borrow::Cow, sync::Arc};
     let mut tool = Tool::new(
         Cow::Borrowed(TOOL),
@@ -66,7 +66,7 @@ pub fn tool() -> rmcp::model::Tool {
             .idempotent(true)
             .open_world(false),
     );
-    tool.meta = Some(Meta(Map::from_iter([
+    tool.meta = Some(MetaObject(Map::from_iter([
         ("org.cacahuate/administrative".into(), json!(false)),
         (crate::SENSITIVE_RESULT_META.into(), json!(true)),
     ])));

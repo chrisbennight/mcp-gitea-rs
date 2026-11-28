@@ -13,9 +13,9 @@ use gitea_api::{
 use rmcp::{
     ErrorData as McpError, RoleServer, ServerHandler,
     model::{
-        CallToolRequestParams, CallToolResult, ContentBlock, Implementation, ListToolsResult, Meta,
-        PaginatedRequestParams, ProtocolVersion, ServerCapabilities, ServerInfo, Tool,
-        ToolAnnotations,
+        CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
+        ListToolsResult, MetaObject, PaginatedRequestParams, ProtocolVersion, ReadResourceResponse,
+        ResultType, ServerCapabilities, ServerConfig, Tool, ToolAnnotations,
     },
     service::RequestContext,
 };
@@ -282,7 +282,7 @@ impl GiteaMcp {
     fn bound_response(
         &self,
         response: &gitea_api::OperationResponse,
-        meta: Option<&Meta>,
+        meta: Option<&MetaObject>,
         declared: Option<&str>,
     ) -> Result<CallToolResult, McpError> {
         let encode_failed = || McpError::internal_error("failed to encode Gitea result", None);
@@ -405,7 +405,7 @@ impl GiteaMcp {
         let mut inline = CallToolResult::structured(value.clone());
         inline.is_error = Some(false);
         if sensitive {
-            inline.meta = Some(Meta(Map::from_iter([(
+            inline.meta = Some(MetaObject(Map::from_iter([(
                 SENSITIVE_RESULT_META.to_string(),
                 Value::Bool(true),
             )])));
@@ -489,7 +489,7 @@ impl GiteaMcp {
                 .with_description(format!("payload from {}", stored.operation_id))
                 .with_mime_type(stored.content_type);
             if stored.sensitive {
-                resource.meta = Some(Meta(Map::from_iter([(
+                resource.meta = Some(MetaObject(Map::from_iter([(
                     SENSITIVE_RESULT_META.to_string(),
                     Value::Bool(true),
                 )])));
@@ -497,9 +497,12 @@ impl GiteaMcp {
             resource
         }));
         rmcp::model::ListResourcesResult {
+            result_type: Some(ResultType::COMPLETE),
             resources,
             next_cursor,
             meta: None,
+            ttl_ms: None,
+            cache_scope: None,
         }
     }
 
@@ -523,11 +526,7 @@ impl GiteaMcp {
                 .into_iter()
                 .map(schema_portability::normalize_tool)
                 .collect();
-            ListToolsResult {
-                tools,
-                next_cursor: None,
-                meta: None,
-            }
+            ListToolsResult::with_all_items(tools)
         });
         TOOLS.clone()
     }
@@ -1150,7 +1149,7 @@ fn upstream_failure(error: &ApiError) -> Result<CallToolResult, McpError> {
         retry_guidance(outcome)
     ))]);
     result.is_error = Some(true);
-    result.meta = Some(Meta(Map::from_iter([(
+    result.meta = Some(MetaObject(Map::from_iter([(
         OUTCOME_META.to_string(),
         outcome_data(outcome),
     )])));
@@ -1256,22 +1255,22 @@ fn text_preview(data: &Value, payload: &[u8]) -> Option<String> {
 /// is sensitive, plus the executed operation's identity when the call arrived
 /// through a lane. Built before any measurement so nothing rides outside the
 /// ceiling.
-fn result_meta(sensitive: bool, identity: Option<&OperationSpec>) -> Option<Meta> {
+fn result_meta(sensitive: bool, identity: Option<&OperationSpec>) -> Option<MetaObject> {
     let mut fields = Map::new();
     if sensitive {
         fields.insert(SENSITIVE_RESULT_META.to_string(), Value::Bool(true));
     }
     if let Some(operation) = identity {
-        return Some(lanes::identity_meta(operation, Some(Meta(fields))));
+        return Some(lanes::identity_meta(operation, Some(MetaObject(fields))));
     }
     if fields.is_empty() {
         return None;
     }
-    Some(Meta(fields))
+    Some(MetaObject(fields))
 }
 
 /// Whether metadata carries the sensitivity marker.
-fn meta_is_sensitive(meta: Option<&Meta>) -> bool {
+fn meta_is_sensitive(meta: Option<&MetaObject>) -> bool {
     meta.and_then(|meta| meta.0.get(SENSITIVE_RESULT_META))
         .and_then(Value::as_bool)
         .unwrap_or(false)
@@ -1314,7 +1313,7 @@ fn fit_reply_to_ceiling(
     mut summary: Value,
     link: Option<&rmcp::model::Resource>,
     preview: Option<String>,
-    meta: Option<&Meta>,
+    meta: Option<&MetaObject>,
     ceiling: usize,
 ) -> CallToolResult {
     // Every field the caller will actually receive is present before anything is
@@ -1598,7 +1597,7 @@ fn missing_resource_message(uri: &str) -> String {
 
 fn resource_contents(stored: resources::StoredResource) -> rmcp::model::ResourceContents {
     let meta = stored.sensitive.then(|| {
-        Meta(Map::from_iter([(
+        MetaObject(Map::from_iter([(
             SENSITIVE_RESULT_META.to_string(),
             Value::Bool(true),
         )]))
@@ -1932,8 +1931,8 @@ fn displaced_payload_schema() -> Value {
     })
 }
 
-fn tool_meta(operation_id: &str, risk: &str, sensitive: bool) -> Meta {
-    Meta(Map::from_iter([
+fn tool_meta(operation_id: &str, risk: &str, sensitive: bool) -> MetaObject {
+    MetaObject(Map::from_iter([
         (
             "org.cacahuate/operationId".to_string(),
             Value::String(operation_id.to_string()),
@@ -1992,7 +1991,7 @@ fn server_version_tool() -> Tool {
     tool.output_schema = Some(Arc::new(output_schema));
     // The upstream operation this tool replaces, so discovery resolves the
     // ledger's `getVersion` mapping to it like every other replacement.
-    tool.meta = Some(Meta(Map::from_iter([
+    tool.meta = Some(MetaObject(Map::from_iter([
         (
             "org.cacahuate/operationId".to_string(),
             Value::String("getVersion".to_string()),
@@ -2144,8 +2143,8 @@ fn operation_validator(
 }
 
 impl ServerHandler for GiteaMcp {
-    fn get_info(&self) -> ServerInfo {
-        ServerInfo::new(
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(
             ServerCapabilities::builder()
                 .enable_tools()
                 .enable_resources()
@@ -2157,6 +2156,24 @@ impl ServerHandler for GiteaMcp {
             env!("CARGO_PKG_VERSION"),
         ))
         .with_instructions(SERVER_INSTRUCTIONS)
+    }
+
+    /// Only protocol versions that open with `initialize`.
+    ///
+    /// Later revisions drop the handshake and change the request model: every
+    /// request carries its own protocol metadata and is served without a
+    /// session. The server and its documented client compatibility are verified
+    /// against the handshake revisions only, so serving a later revision is a
+    /// deliberate protocol change rather than a side effect of the SDK version.
+    fn supported_protocol_versions(&self) -> std::borrow::Cow<'static, [ProtocolVersion]> {
+        static VERSIONS: LazyLock<Vec<ProtocolVersion>> = LazyLock::new(|| {
+            ProtocolVersion::KNOWN_VERSIONS
+                .iter()
+                .filter(|version| version.has_initialize())
+                .cloned()
+                .collect()
+        });
+        std::borrow::Cow::Borrowed(VERSIONS.as_slice())
     }
 
     async fn list_tools(
@@ -2183,16 +2200,21 @@ impl ServerHandler for GiteaMcp {
         &self,
         params: rmcp::model::ReadResourceRequestParams,
         ctx: RequestContext<RoleServer>,
-    ) -> Result<rmcp::model::ReadResourceResult, McpError> {
-        self.for_request(&ctx)?.read_resource_uri(&params.uri)
+    ) -> Result<ReadResourceResponse, McpError> {
+        self.for_request(&ctx)?
+            .read_resource_uri(&params.uri)
+            .map(ReadResourceResponse::from)
     }
 
     async fn call_tool(
         &self,
         params: CallToolRequestParams,
         ctx: RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, McpError> {
-        self.for_request(&ctx)?.invoke_tool(params).await
+    ) -> Result<CallToolResponse, McpError> {
+        self.for_request(&ctx)?
+            .invoke_tool(params)
+            .await
+            .map(CallToolResponse::from)
     }
 
     async fn on_custom_request(
@@ -4655,7 +4677,7 @@ mod tests {
         assert!(stored.sensitive, "classification travels with the payload");
     }
 
-    fn resource_meta(contents: &rmcp::model::ResourceContents) -> Option<Meta> {
+    fn resource_meta(contents: &rmcp::model::ResourceContents) -> Option<MetaObject> {
         match contents {
             rmcp::model::ResourceContents::TextResourceContents { meta, .. }
             | rmcp::model::ResourceContents::BlobResourceContents { meta, .. } => meta.clone(),
