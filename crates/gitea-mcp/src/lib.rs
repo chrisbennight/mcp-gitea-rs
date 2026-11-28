@@ -3041,7 +3041,17 @@ mod tests {
                 "operation_id",
             ),
         ];
+        let schemas = GiteaMcp::list_tools_payload().tools;
         for (tool, field, value, published) in cases {
+            let schema = &schemas
+                .iter()
+                .find(|candidate| candidate.name == tool)
+                .expect("published tool")
+                .input_schema;
+            assert!(
+                schema["properties"].get(field).is_none(),
+                "{tool} must not publish {field}"
+            );
             let mut arguments = Map::from_iter([(field.to_string(), value)]);
             if field == "args" {
                 arguments.insert("operation_id".to_string(), json!("repository.get"));
@@ -3060,8 +3070,19 @@ mod tests {
                 "{tool} {field}"
             );
         }
+    }
 
-        // Sending the published name alongside a misnamed one is still refused.
+    #[tokio::test]
+    async fn a_misnamed_field_is_refused_beside_the_published_one() {
+        let client = Arc::new(
+            GiteaClient::new(
+                "https://gitea.example.test",
+                "test-token",
+                Duration::from_secs(1),
+            )
+            .expect("client"),
+        );
+        let mcp = test_mcp(client);
         let error = mcp
             .invoke_tool(
                 CallToolRequestParams::new(discovery::DESCRIBE_TOOL).with_arguments(

@@ -58,8 +58,8 @@ and `result.select` are written in this repository and called directly.
   anything is sent to Gitea.
 - `catalog.describe` and the API tools accept exactly the fields their
   published schemas list. A call that uses `name`, `operation`, or `tool` in
-  place of `operation_id`, or `args` in place of `arguments`, is refused with
-  the field to use instead.
+  place of `operation_id` is refused with the field to use instead, and so is
+  a call to an API tool that uses `args` in place of `arguments`.
 
 ## Rejected arguments
 
