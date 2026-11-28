@@ -89,8 +89,8 @@ model, while they only may show protocol errors (JSON-RPC error responses).
 
 A rejected call, or a request to Gitea that got no usable response, is
 reported with its explanation in the text content and no `structuredContent`,
-because each tool's output schema describes a successful result. For a failed
-request to Gitea, `_meta` says whether it was sent
+because each tool's output schema describes a successful result. For a
+request to Gitea that got no usable response, `_meta` says whether it was sent
 (`org.cacahuate/callOutcome`: `not_sent`, `sent_outcome_unknown`, or
 `completed`, with `safe_to_retry`), and a catalog call also names the
 operation, its risk, and whether it is administrative. A change whose outcome
@@ -100,8 +100,9 @@ a rejection, such as the error code of a refused upload reference, is in
 
 Two failures keep a structured result that matches the tool's output schema.
 An error response from Gitea to a catalog call carries its HTTP status and body
-like a successful call. A `repository.bootstrap` that stops partway returns its
-step report, which says for each step whether it ran.
+like a successful call; the status shows that the call completed, and
+`org.cacahuate/callOutcome` is not added. A `repository.bootstrap` that stops
+partway returns its step report, which says for each step whether it ran.
 
 This server defines only how failures are delivered. How a client or anything
 in front of the server logs, audits, or displays them is outside its scope.
