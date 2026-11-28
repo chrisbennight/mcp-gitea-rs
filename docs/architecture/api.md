@@ -68,6 +68,12 @@ and `result.select` are written in this repository and called directly.
 - It never quotes a submitted value, which could be a password or a whole
   comment, or the name of an unexpected field. Keys the caller chose appear as
   `*` in the location.
+- An operation or tool name, filter value, or stored-result URI that matches
+  nothing is not repeated either. An unknown name gets the nearest registered
+  names instead, an unknown `catalog.search` domain gets the list of domains,
+  and an unknown or expired stored-result URI gets an explanation that stored
+  results expire. A name that did match, such as an operation called as if it
+  were a tool, is reported by its registered spelling.
 - A string sent where an object or array is expected is rejected even if it
   contains valid JSON. The error says whether it does, so the caller can tell a
   value that was encoded twice from broken JSON.

@@ -748,6 +748,20 @@ mod tests {
         let body = rpc_json(response).await;
         assert!(body.get("result").is_none(), "{body}");
         assert_eq!(body["error"]["code"], -32601, "{body}");
+
+        // Arguments that are not an object do not match the MCP call shape. The
+        // MCP library chooses the error code; the contract is only that this is
+        // a protocol error, not a tool result.
+        let malformed = serde_json::json!({"jsonrpc":"2.0", "id":4, "method":"tools/call",
+            "params":{"name":"server.version", "arguments":"not-an-object"}});
+        let response = app
+            .clone()
+            .oneshot(rpc_request(&malformed, Some(&session)))
+            .await
+            .unwrap();
+        let body = rpc_json(response).await;
+        assert!(body.get("result").is_none(), "{body}");
+        assert!(body["error"]["code"].is_i64(), "{body}");
     }
 
     #[tokio::test]
