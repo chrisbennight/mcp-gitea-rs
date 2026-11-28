@@ -5,7 +5,7 @@ use gitea_api::{
     OperationResponse, TokenLifecycleClient, catalog::exposed_operation_by_id,
     validate_create_access_token, validate_path_segment,
 };
-use rmcp::model::{Meta, Tool, ToolAnnotations};
+use rmcp::model::{MetaObject, Tool, ToolAnnotations};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -141,7 +141,7 @@ pub fn tool() -> Tool {
             .open_world(true),
     );
     tool.output_schema = Some(Arc::new(output_schema()));
-    tool.meta = Some(Meta(Map::from_iter([
+    tool.meta = Some(MetaObject(Map::from_iter([
         (
             "org.cacahuate/operationId".to_string(),
             Value::String("repositoryBootstrap".to_string()),

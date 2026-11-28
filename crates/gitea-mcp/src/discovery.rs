@@ -27,7 +27,7 @@ use gitea_api::catalog::{
     operation_catalog,
 };
 use rmcp::ErrorData as McpError;
-use rmcp::model::{Meta, Tool, ToolAnnotations};
+use rmcp::model::{MetaObject, Tool, ToolAnnotations};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
@@ -608,8 +608,8 @@ fn edit_distance(left: &str, right: &str) -> usize {
 /// Published even though every value is the quiet default, so a caller that
 /// classifies the surface through this channel sees one uniform vocabulary
 /// instead of a gap on exactly these tools.
-fn discovery_meta() -> Meta {
-    Meta(Map::from_iter([
+fn discovery_meta() -> MetaObject {
+    MetaObject(Map::from_iter([
         (
             "org.cacahuate/risk".to_string(),
             Value::String("read".to_string()),
