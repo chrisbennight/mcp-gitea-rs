@@ -302,3 +302,21 @@ an unsupported revision are refused with the supported list.
 
 The MCP transport's request body limit follows the operator-configured ingress
 limit, so the configured value remains the single bound on request size.
+
+## Argument errors describe shape, never values
+
+A rejected call names where its arguments fail and how: the expected and
+received JSON types, a missing required property, how many properties are not in
+the schema, or the violated schema keyword. Hand-written tools derive this from
+their published input schema when deserialization fails, and catalog operations
+from their generated schema. Deserializer and validator messages are not
+surfaced, because they quote the offending value, which may be a credential or a
+whole comment body. Unexpected property names are counted rather than quoted for
+the same reason: a misplaced credential can arrive as a property name. Locations
+keep declared property names and array indexes but show `*` for any key the
+schema admits without declaring, and are omitted when that cannot be determined.
+
+A string sent where an object or array is expected is still rejected, even when
+it decodes cleanly. Decoding it would hide client encoding bugs and create a
+second accepted spelling of every request. The error instead says whether the
+string holds JSON, so a caller can tell double encoding from malformed JSON.

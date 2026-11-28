@@ -568,7 +568,10 @@ impl GiteaMcp {
             );
         }
         if params.name == ACCESS_TOKEN_CREATE_TOOL {
-            let arguments = parse_arguments::<CreateTokenArguments>(params.arguments)?;
+            let arguments = parse_arguments::<CreateTokenArguments>(
+                ACCESS_TOKEN_CREATE_TOOL,
+                params.arguments,
+            )?;
             let token = match self
                 .token_client()?
                 .create(&CreateAccessToken {
@@ -585,7 +588,8 @@ impl GiteaMcp {
             return self.bound_value(ACCESS_TOKEN_CREATE_TOOL, &token, true);
         }
         if params.name == ACCESS_TOKEN_LIST_TOOL {
-            let arguments = parse_arguments::<ListTokenArguments>(params.arguments)?;
+            let arguments =
+                parse_arguments::<ListTokenArguments>(ACCESS_TOKEN_LIST_TOOL, params.arguments)?;
             let tokens = match self
                 .token_client()?
                 .list_page(arguments.page, arguments.limit)
@@ -598,7 +602,10 @@ impl GiteaMcp {
         }
         if params.name == ACCESS_TOKEN_REVOKE_TOOL {
             RevokeTokenArguments::reject_null_selectors(params.arguments.as_ref())?;
-            let arguments = parse_arguments::<RevokeTokenArguments>(params.arguments)?;
+            let arguments = parse_arguments::<RevokeTokenArguments>(
+                ACCESS_TOKEN_REVOKE_TOOL,
+                params.arguments,
+            )?;
             let selector = arguments.into_selector()?;
             if let Err(error) = self.token_client()?.revoke(&selector).await {
                 return upstream_failure(&error);
@@ -679,7 +686,10 @@ impl GiteaMcp {
         &self,
         raw_arguments: Option<Map<String, Value>>,
     ) -> Result<CallToolResult, McpError> {
-        let arguments = parse_arguments::<repository_secret::Arguments>(raw_arguments)?;
+        let arguments = parse_arguments::<repository_secret::Arguments>(
+            repository_secret::TOOL_NAME,
+            raw_arguments,
+        )?;
         arguments
             .validate_target()
             .map_err(|message| McpError::invalid_params(message, None))?;
@@ -738,7 +748,7 @@ impl GiteaMcp {
         lane: lanes::Lane,
         params: CallToolRequestParams,
     ) -> Result<CallToolResult, McpError> {
-        let arguments = parse_arguments::<lanes::LaneArguments>(params.arguments)?;
+        let arguments = parse_arguments::<lanes::LaneArguments>(&params.name, params.arguments)?;
         let operation = lanes::resolve(lane, &arguments)?;
         validate_arguments(operation, &arguments.arguments)?;
         let response = self
@@ -775,7 +785,7 @@ impl GiteaMcp {
                 None,
             ));
         }
-        let arguments = parse_arguments::<selection::Arguments>(arguments)?;
+        let arguments = parse_arguments::<selection::Arguments>(selection::TOOL, arguments)?;
         arguments.validate()?;
         let resource = self.store.read(&arguments.uri).ok_or_else(|| {
             McpError::resource_not_found(missing_resource_message(&arguments.uri), None)
@@ -787,11 +797,17 @@ impl GiteaMcp {
     /// every other reply.
     fn discovery_result(&self, params: CallToolRequestParams) -> Result<CallToolResult, McpError> {
         if params.name == discovery::SEARCH_TOOL {
-            let arguments = parse_arguments::<discovery::SearchArguments>(params.arguments)?;
+            let arguments = parse_arguments::<discovery::SearchArguments>(
+                discovery::SEARCH_TOOL,
+                params.arguments,
+            )?;
             let value = discovery::search(&arguments, index_entries())?;
             return self.bound_value(discovery::SEARCH_TOOL, &value, false);
         }
-        let arguments = parse_arguments::<discovery::DescribeArguments>(params.arguments)?;
+        let arguments = parse_arguments::<discovery::DescribeArguments>(
+            discovery::DESCRIBE_TOOL,
+            params.arguments,
+        )?;
         let value = discovery::describe(&arguments, &Self::list_tools_payload().tools)?;
         self.bound_value(discovery::DESCRIBE_TOOL, &value, false)
     }
@@ -848,12 +864,217 @@ impl RevokeTokenArguments {
     }
 }
 
-fn parse_arguments<T>(arguments: Option<Map<String, Value>>) -> Result<T, McpError>
+/// Deserialize a hand-written tool's arguments.
+///
+/// A deserializer's own message quotes the offending value, which may be a
+/// credential or a whole comment body, so it is never surfaced. On failure the
+/// arguments are checked against the tool's published input schema instead,
+/// and the first violation is described by location and kind alone.
+fn parse_arguments<T>(tool: &str, arguments: Option<Map<String, Value>>) -> Result<T, McpError>
 where
     T: for<'de> Deserialize<'de>,
 {
-    serde_json::from_value(Value::Object(arguments.unwrap_or_default()))
-        .map_err(|_| McpError::invalid_params("arguments do not match the tool schema", None))
+    let instance = Value::Object(arguments.unwrap_or_default());
+    T::deserialize(&instance).map_err(|_| {
+        let reason = published_schema_violation(tool, &instance).unwrap_or_default();
+        McpError::invalid_params(
+            format!("arguments do not match the tool schema{reason}"),
+            None,
+        )
+    })
+}
+
+/// Describe the first way `instance` violates `tool`'s published input schema.
+///
+/// Returns `None` when the tool is not published or the arguments satisfy its
+/// schema; the deserializer can be stricter than the schema, and in that case
+/// there is nothing more specific to say than the generic rejection.
+fn published_schema_violation(tool: &str, instance: &Value) -> Option<String> {
+    // Published schemas are immutable per build, so each compiles once.
+    static VALIDATORS: LazyLock<std::collections::HashMap<String, jsonschema::Validator>> =
+        LazyLock::new(|| {
+            GiteaMcp::list_tools_payload()
+                .tools
+                .iter()
+                .filter_map(|published| {
+                    let schema = Value::Object(published.input_schema.as_ref().clone());
+                    jsonschema::validator_for(&schema)
+                        .ok()
+                        .map(|validator| (published.name.to_string(), validator))
+                })
+                .collect()
+        });
+    let error = VALIDATORS.get(tool)?.iter_errors(instance).next()?;
+    Some(describe_schema_error(&error))
+}
+
+/// Explain a schema violation by its location and kind, never by its value.
+///
+/// The result is a suffix for a sentence that already says the arguments do not
+/// match: an empty location yields no `at` clause. Expected and received JSON
+/// types, required and unexpected property names, and the violated keyword are
+/// reported; the offending value is not, because it may be sensitive.
+pub(crate) fn describe_schema_error(error: &jsonschema::ValidationError<'_>) -> String {
+    let mut message = match schema_named_location(error) {
+        Some(location) if !location.is_empty() => format!(" at {location}"),
+        _ => String::new(),
+    };
+    match error.kind() {
+        jsonschema::error::ValidationErrorKind::Type { kind } => {
+            let expected: Vec<jsonschema::JsonType> = match kind {
+                jsonschema::error::TypeKind::Single(single) => vec![*single],
+                jsonschema::error::TypeKind::Multiple(set) => set.iter().collect(),
+            };
+            let expected_names: Vec<&str> = expected.iter().map(|kind| kind.as_str()).collect();
+            let received = error.instance();
+            let _ = write!(
+                message,
+                ": expected {}, received {}",
+                expected_names.join(" or "),
+                json_type_name(received)
+            );
+            let wants_container = expected.iter().any(|kind| {
+                matches!(
+                    kind,
+                    jsonschema::JsonType::Object | jsonschema::JsonType::Array
+                )
+            });
+            if let (true, Value::String(text)) = (wants_container, received.as_ref()) {
+                message.push_str(&describe_encoded_string(text, &expected));
+            }
+        }
+        jsonschema::error::ValidationErrorKind::Required { property } => {
+            if let Value::String(property) = property {
+                let _ = write!(message, ": missing required property `{property}`");
+            } else {
+                message.push_str(": missing a required property");
+            }
+        }
+        jsonschema::error::ValidationErrorKind::AdditionalProperties { unexpected } => {
+            // A property name is caller data and may itself be a misplaced
+            // credential, so only the count is reported.
+            let _ = write!(
+                message,
+                ": {} {} not in the schema",
+                unexpected.len(),
+                if unexpected.len() == 1 {
+                    "property is"
+                } else {
+                    "properties are"
+                }
+            );
+        }
+        _ => {
+            if let Some(keyword) = error
+                .schema_path()
+                .as_str()
+                .rsplit('/')
+                .next()
+                .filter(|keyword| !keyword.is_empty())
+            {
+                let _ = write!(message, ": violates `{keyword}`");
+            }
+        }
+    }
+    message
+}
+
+/// The failing location with every caller-chosen key replaced by `*`.
+///
+/// A property name the schema does not declare (a map key admitted by
+/// `additionalProperties` or `patternProperties`) is caller data and may be a
+/// misplaced credential. Each step of the evaluation path that descends into
+/// the instance is classified, and the instance path is rendered against those
+/// steps: declared names and array indexes are kept, caller keys are masked.
+/// Returns `None` when the two paths cannot be aligned, so that a location is
+/// omitted rather than risked.
+fn schema_named_location(error: &jsonschema::ValidationError<'_>) -> Option<String> {
+    let schema: Vec<String> = error
+        .evaluation_path()
+        .iter()
+        .map(|segment| segment.to_string())
+        .collect();
+    // The final segment is the failing keyword itself, evaluated at the
+    // instance location rather than descending below it.
+    let schema = schema.split_last().map_or(&[][..], |(_, rest)| rest);
+    let mut declared = Vec::new();
+    let mut position = 0;
+    while position < schema.len() {
+        // A declared property name is skipped so that a name spelled like a
+        // keyword is not read as one. Any other schema text that resembles a
+        // keyword can only add a step, which fails the length check below.
+        match schema[position].as_str() {
+            "properties" => {
+                declared.push(true);
+                position += 1;
+            }
+            "items" | "prefixItems" | "additionalItems" | "unevaluatedItems" | "contains" => {
+                declared.push(true);
+            }
+            "additionalProperties" | "unevaluatedProperties" | "patternProperties" => {
+                declared.push(false);
+            }
+            _ => {}
+        }
+        position += 1;
+    }
+    let instance: Vec<String> = error
+        .instance_path()
+        .iter()
+        .map(|segment| segment.to_string())
+        .collect();
+    if instance.len() != declared.len() {
+        return None;
+    }
+    Some(
+        instance
+            .iter()
+            .zip(declared)
+            .map(|(segment, declared)| {
+                if declared {
+                    format!("/{segment}")
+                } else {
+                    "/*".to_string()
+                }
+            })
+            .collect(),
+    )
+}
+
+/// Say whether a string that should have been an object or array holds JSON.
+///
+/// This separates a client that JSON-encoded a valid value twice from one that
+/// produced malformed JSON. A parser error names only the failure and its
+/// position, so it is safe to repeat.
+fn describe_encoded_string(text: &str, expected: &[jsonschema::JsonType]) -> String {
+    match serde_json::from_str::<Value>(text) {
+        Ok(decoded) => {
+            let decoded_type = json_type_name(&decoded);
+            let acceptable = expected.iter().any(|kind| kind.as_str() == decoded_type);
+            if acceptable {
+                format!(
+                    "; the string contains a JSON-encoded {decoded_type}, so send that \
+                     {decoded_type} itself instead of a string"
+                )
+            } else {
+                format!(
+                    "; the string contains a JSON-encoded {decoded_type}, which is not accepted either"
+                )
+            }
+        }
+        Err(error) => format!("; the string is not valid JSON either ({error})"),
+    }
+}
+
+fn json_type_name(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
 }
 
 /// Report a failed generated operation with what is known about its outcome.
@@ -1885,13 +2106,11 @@ fn validate_arguments(
     let validator = operation_validator(operation)?;
     let instance = Value::Object(arguments.clone());
     validator.validate(&instance).map_err(|error| {
-        let path = error.instance_path().as_str();
         McpError::invalid_params(
-            if path.is_empty() {
-                "arguments do not match the generated Gitea schema".to_string()
-            } else {
-                format!("arguments do not match the generated Gitea schema at {path}")
-            },
+            format!(
+                "arguments do not match the generated Gitea schema{}",
+                describe_schema_error(&error)
+            ),
             None,
         )
     })
@@ -2303,6 +2522,135 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn hand_written_tool_names_an_unexpected_property() {
+        let client = Arc::new(
+            GiteaClient::new(
+                "https://gitea.example.test",
+                "test-token",
+                Duration::from_secs(1),
+            )
+            .expect("client"),
+        );
+        let request =
+            CallToolRequestParams::new(discovery::SEARCH_TOOL).with_arguments(Map::from_iter([
+                ("query".to_string(), json!("repository")),
+                ("ignored".to_string(), json!(true)),
+            ]));
+        let error = test_mcp(client)
+            .invoke_tool(request)
+            .await
+            .expect_err("unknown arguments must fail");
+        assert_eq!(
+            error.message,
+            "arguments do not match the tool schema: 1 property is not in the schema"
+        );
+    }
+
+    #[test]
+    fn schema_error_locations_mask_caller_chosen_keys() {
+        let schema = json!({
+            "type": "object",
+            "properties": {"hooks": {"type": "array", "items": {"$ref": "#/definitions/hook"}}},
+            "definitions": {"hook": {
+                "type": "object",
+                "properties": {"config": {
+                    "type": "object",
+                    "additionalProperties": {"type": "string"}
+                }}
+            }}
+        });
+        let validator = jsonschema::validator_for(&schema).expect("schema");
+        let instance = json!({"hooks": [{"config": {"hunter2-SENSITIVE": 5}}]});
+        let error = validator.iter_errors(&instance).next().expect("violation");
+        assert_eq!(
+            describe_schema_error(&error),
+            " at /hooks/0/config/*: expected string, received number"
+        );
+
+        let instance = json!({"hooks": [{"config": "SENSITIVE-CONFIG"}]});
+        let error = validator.iter_errors(&instance).next().expect("violation");
+        assert_eq!(
+            describe_schema_error(&error),
+            " at /hooks/0/config: expected object, received string; the string is not valid \
+             JSON either (expected value at line 1 column 1)"
+        );
+    }
+
+    #[test]
+    fn schema_error_locations_follow_each_descent_keyword() {
+        let cases = [
+            // A declared property named like a keyword, holding a pattern map.
+            (
+                json!({"properties": {"items": {"type": "object",
+                    "patternProperties": {"^x": {"type": "string"}}}}}),
+                json!({"items": {"xSENSITIVE": 1}}),
+                " at /items/*: expected string, received number",
+            ),
+            // A draft 4 tuple position followed by a caller map.
+            (
+                json!({"$schema": "http://json-schema.org/draft-04/schema#",
+                "properties": {"pair": {"type": "array", "items": [
+                    {"type": "string"},
+                    {"type": "object", "additionalProperties": {"type": "string"}}
+                ]}}}),
+                json!({"pair": ["a", {"SENSITIVE": 1}]}),
+                " at /pair/1/*: expected string, received number",
+            ),
+            // A definition named like a keyword, reached through `$ref`.
+            (
+                json!({"properties": {"a": {"$ref": "#/definitions/properties"}},
+                    "definitions": {"properties": {"type": "object",
+                        "additionalProperties": {"type": "string"}}}}),
+                json!({"a": {"SENSITIVE": 1}}),
+                " at /a/*: expected string, received number",
+            ),
+            // A draft 2020-12 tuple position.
+            (
+                json!({"properties": {"t": {"prefixItems": [
+                    {"type": "object", "additionalProperties": {"type": "string"}}
+                ]}}}),
+                json!({"t": [{"SENSITIVE": 1}]}),
+                " at /t/0/*: expected string, received number",
+            ),
+        ];
+        for (schema, instance, expected) in cases {
+            let validator = jsonschema::validator_for(&schema).expect("schema");
+            let error = validator.iter_errors(&instance).next().expect("violation");
+            assert_eq!(describe_schema_error(&error), expected, "{schema}");
+        }
+    }
+
+    #[test]
+    fn schema_errors_never_quote_caller_property_names() {
+        let schema = json!({
+            "type": "object",
+            "properties": {"title": {"type": "string", "maxLength": 3}},
+            "additionalProperties": false,
+        });
+        let validator = jsonschema::validator_for(&schema).expect("schema");
+        // A credential pasted where a property name belongs.
+        let instance = json!({"hunter2-SENSITIVE": 1, "b": 2});
+        let error = validator.iter_errors(&instance).next().expect("violation");
+        assert_eq!(
+            describe_schema_error(&error),
+            ": 2 properties are not in the schema"
+        );
+        let instance = json!({"hunter2-SENSITIVE": 1});
+        let error = validator.iter_errors(&instance).next().expect("violation");
+        assert_eq!(
+            describe_schema_error(&error),
+            ": 1 property is not in the schema"
+        );
+
+        let instance = json!({"title": "SENSITIVE-TITLE"});
+        let error = validator.iter_errors(&instance).next().expect("violation");
+        assert_eq!(
+            describe_schema_error(&error),
+            " at /title: violates `maxLength`"
+        );
+    }
+
+    #[tokio::test]
     async fn version_tool_returns_structured_upstream_version() {
         let (upstream_url, upstream) = loopback_json(
             "GET /api/v1/version HTTP/1.1\r\n",
@@ -2662,6 +3010,134 @@ mod tests {
             .await
             .expect_err("missing path parameters must fail before any request");
         assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+        assert!(
+            error.message.contains(": missing required property `"),
+            "{}",
+            error.message
+        );
+    }
+
+    /// Call the mutate lane with `arguments` sent as a string, as a client does
+    /// when it cannot parse the object it was given and forwards it raw.
+    async fn mutate_lane_with_string_arguments(arguments: &str) -> McpError {
+        let client = Arc::new(
+            GiteaClient::new(
+                "https://gitea.example.test",
+                "test-token",
+                Duration::from_secs(1),
+            )
+            .expect("client"),
+        );
+        test_mcp(client)
+            .invoke_tool(
+                CallToolRequestParams::new(lanes::MUTATE_TOOL).with_arguments(Map::from_iter([
+                    ("operation_id".to_string(), json!("issueCreateComment")),
+                    ("arguments".to_string(), json!(arguments)),
+                ])),
+            )
+            .await
+            .expect_err("string arguments must fail before any request")
+    }
+
+    #[tokio::test]
+    async fn lane_string_arguments_name_the_type_and_report_malformed_json() {
+        // The trailing extra brace is the malformed ending seen in practice.
+        let error = mutate_lane_with_string_arguments(
+            r#"{"owner": "o", "repo": "r", "index": 1, "body": {"body": "SENSITIVE-BODY-MARKER"}}}"#,
+        )
+        .await;
+        assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+        assert!(
+            error
+                .message
+                .contains("at /arguments: expected object, received string"),
+            "{}",
+            error.message
+        );
+        assert!(
+            error
+                .message
+                .contains("the string is not valid JSON either"),
+            "{}",
+            error.message
+        );
+        assert!(!error.message.contains("SENSITIVE-BODY-MARKER"));
+        assert!(error.data.is_none());
+    }
+
+    #[tokio::test]
+    async fn lane_string_arguments_identify_double_encoded_objects() {
+        let error = mutate_lane_with_string_arguments(
+            r#"{"owner": "o", "repo": "r", "index": 1, "body": {"body": "SENSITIVE-BODY-MARKER"}}"#,
+        )
+        .await;
+        assert!(
+            error
+                .message
+                .contains("at /arguments: expected object, received string"),
+            "{}",
+            error.message
+        );
+        assert!(
+            error
+                .message
+                .contains("the string contains a JSON-encoded object"),
+            "{}",
+            error.message
+        );
+        assert!(!error.message.contains("SENSITIVE-BODY-MARKER"));
+    }
+
+    #[tokio::test]
+    async fn lane_string_arguments_do_not_suggest_a_rejected_decoded_type() {
+        let error = mutate_lane_with_string_arguments(r#"["SENSITIVE-BODY-MARKER"]"#).await;
+        assert!(
+            error
+                .message
+                .contains("the string contains a JSON-encoded array, which is not accepted either"),
+            "{}",
+            error.message
+        );
+        assert!(!error.message.contains("send that"), "{}", error.message);
+        assert!(!error.message.contains("SENSITIVE-BODY-MARKER"));
+    }
+
+    #[tokio::test]
+    async fn generated_schema_errors_name_the_type_without_the_value() {
+        let client = Arc::new(
+            GiteaClient::new(
+                "https://gitea.example.test",
+                "test-token",
+                Duration::from_secs(1),
+            )
+            .expect("client"),
+        );
+        let error = test_mcp(client)
+            .invoke_tool(
+                CallToolRequestParams::new(lanes::MUTATE_TOOL).with_arguments(Map::from_iter([
+                    ("operation_id".to_string(), json!("issueCreateComment")),
+                    (
+                        "arguments".to_string(),
+                        json!({
+                            "owner": "o",
+                            "repo": "r",
+                            "index": 1,
+                            "body": "SENSITIVE-BODY-MARKER",
+                        }),
+                    ),
+                ])),
+            )
+            .await
+            .expect_err("a string body must fail before any request");
+        assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+        assert!(
+            error
+                .message
+                .contains("generated Gitea schema at /body: expected object, received string"),
+            "{}",
+            error.message
+        );
+        assert!(!error.message.contains("SENSITIVE-BODY-MARKER"));
     }
 
     #[tokio::test]
