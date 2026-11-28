@@ -149,9 +149,12 @@ docker rm --force mcp-gitea-rs
 ```
 
 Your local `.env` and built image remain. Remove the credential file locally
-when no longer needed. For deployments, an authenticated Docker client can
-instead pull `ghcr.io/chrisbennight/mcp-gitea-rs:sha-<commit>` after CI publishes
-it. Prefer a SHA tag or digest. See [container releases](docs/releases.md).
+when no longer needed. For deployments, pull the published image instead. When
+a push to `main` changes the image, CI publishes
+`ghcr.io/chrisbennight/mcp-gitea-rs` as `sha-<commit>` and `latest`. A
+`vMAJOR.MINOR.PATCH` tag that matches the version in `Cargo.toml` publishes
+`sha-<commit>` and the version tag. Prefer a
+SHA tag or digest.
 
 ## Deployment and compatibility
 
@@ -181,10 +184,9 @@ or private repository data. Report vulnerabilities through [Security](SECURITY.m
 
 Maintained by [Chris Bennight](https://github.com/chrisbennight).
 Documentation fixes, bug reports, and focused contributions are welcome.
-[Contributing](CONTRIBUTING.md) covers development, tests, and review; no access
-to the maintainer's lab or paid evaluation service is needed. The
-[preparation plan](PLAN.md) records remaining public-release work, and
-[architectural decisions](DECISIONS.md) explain the implementation constraints.
+[Contributing](CONTRIBUTING.md) covers development and tests, and the
+[architecture documents](docs/architecture/README.md) explain how the server
+works.
 
 ## License
 
