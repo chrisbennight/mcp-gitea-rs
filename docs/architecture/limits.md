@@ -20,19 +20,22 @@ There are two limits:
 - A transport limit on every Gitea response, sized to protect the process.
 - A smaller reply limit, sized for what a model can read. A successful result
   above it is stored on the server and the reply carries a reference to it. If
-  the store is full, the reply says what was dropped. It is still reported as a
-  success, so a caller does not repeat a change that already happened.
+  the result is too large to store, or the store is full, the reply says what
+  was dropped. It is still reported as a success, so a caller does not repeat a
+  change that already happened.
 
-The reply limit applies to every tool. Stored results keep the sensitivity flag
-of the original result.
+The reply limit applies to the successful results of every tool. An error
+returned by Gitea is bounded only by the transport limit. Stored results keep
+the sensitivity flag of the original result.
 
 ## Stored results
 
 - `result.select` returns part of a stored result: a byte range, a text search,
   or JSON fields, up to the reply limit or 8 KiB, whichever is smaller.
-- `resources/read` still returns a whole stored result. A client can instead ask
-  `files/authorizeDownload` for a short-lived download link, so a large file
-  does not pass through the model.
+- `resources/read` still returns a whole stored result. When file transfers are
+  configured, a client can instead ask `files/authorizeDownload` for a
+  short-lived download: a URL plus a credential header that must be sent with
+  it. A large file then does not pass through the model.
 - Stored results belong to the authenticated caller, not to the MCP session.
   They last until they expire, are evicted, or the process restarts. By default
   every caller is the one operator identity and shares stored results. Callers

@@ -29,8 +29,9 @@ Calling the wrong tool is refused with the name of the right one. Operation
 names cannot be called as tools directly, so this routing cannot be bypassed.
 
 Every tool publishes the standard MCP hints (read-only, destructive,
-idempotent, open-world) and, in `_meta` under the `org.cacahuate/` prefix, its
-risk, administrative flag, and whether results can be sensitive. For the four
+idempotent, open-world). Tools that call Gitea also publish, in `_meta` under
+the `org.cacahuate/` prefix, their risk, administrative flag, and whether
+results can be sensitive. For the four
 API tools these describe the most dangerous operation each can run. The exact
 risk and operation id of a single operation are given by `catalog.describe` and
 in the `_meta` of each call's result.

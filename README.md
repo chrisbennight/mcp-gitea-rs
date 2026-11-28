@@ -152,7 +152,8 @@ Your local `.env` and built image remain. Remove the credential file locally
 when no longer needed. For deployments, pull the published image instead. When
 a push to `main` changes the image, CI publishes
 `ghcr.io/chrisbennight/mcp-gitea-rs` as `sha-<commit>` and `latest`. A
-`vMAJOR.MINOR.PATCH` tag publishes `sha-<commit>` and the version tag. Prefer a
+`vMAJOR.MINOR.PATCH` tag that matches the version in `Cargo.toml` publishes
+`sha-<commit>` and the version tag. Prefer a
 SHA tag or digest.
 
 ## Deployment and compatibility
