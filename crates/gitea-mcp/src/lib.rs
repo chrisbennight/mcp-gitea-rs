@@ -869,10 +869,11 @@ impl RevokeTokenArguments {
     }
 }
 
-/// Refuse a commonly misnamed field and name the published field to use.
+/// Refuse commonly misnamed fields and name the published field for each.
 ///
-/// Only names from `misnamed` are reported, so the message repeats the
-/// server's own vocabulary and never a key the caller invented.
+/// Every misnamed field present is reported at once, so one corrected call
+/// succeeds. Only names from `misnamed` are reported, so the message repeats
+/// the server's own vocabulary and never a key the caller invented.
 fn refuse_misnamed_fields(
     arguments: Option<&Map<String, Value>>,
     misnamed: &[(&str, &str)],
@@ -880,19 +881,21 @@ fn refuse_misnamed_fields(
     let Some(arguments) = arguments else {
         return Ok(());
     };
-    match misnamed
+    let corrections: Vec<String> = misnamed
         .iter()
-        .find(|(field, _)| arguments.contains_key(*field))
-    {
-        Some((field, published)) => Err(McpError::invalid_params(
-            format!(
-                "arguments do not match the tool schema: `{field}` is not a field; \
-                 use `{published}`"
-            ),
-            None,
-        )),
-        None => Ok(()),
+        .filter(|(field, _)| arguments.contains_key(*field))
+        .map(|(field, published)| format!("`{field}` is not a field; use `{published}`"))
+        .collect();
+    if corrections.is_empty() {
+        return Ok(());
     }
+    Err(McpError::invalid_params(
+        format!(
+            "arguments do not match the tool schema: {}",
+            corrections.join("; ")
+        ),
+        None,
+    ))
 }
 
 /// Deserialize a hand-written tool's arguments.
@@ -3095,6 +3098,22 @@ mod tests {
             .await
             .expect_err("a misnamed field must be refused beside the published one");
         assert!(error.message.ends_with("use `operation_id`"));
+
+        // Every misnamed field is reported at once, so one corrected call works.
+        let error = mcp
+            .invoke_tool(CallToolRequestParams::new(lanes::READ_TOOL).with_arguments(
+                Map::from_iter([
+                    ("tool".to_string(), json!("repository.get")),
+                    ("args".to_string(), json!({})),
+                ]),
+            ))
+            .await
+            .expect_err("misnamed fields must be refused");
+        assert_eq!(
+            error.message,
+            "arguments do not match the tool schema: `tool` is not a field; \
+             use `operation_id`; `args` is not a field; use `arguments`"
+        );
 
         let described = mcp
             .invoke_tool(
