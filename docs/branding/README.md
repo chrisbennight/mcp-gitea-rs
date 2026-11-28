@@ -10,15 +10,8 @@ and a client of Gitea's HTTP API. Do not describe Gitea as the MCP client or
 imply that this project is a chat application. Keep that distinction in prose;
 the short description introduces the user's task.
 
-## Selected reference
-
-The maintainer selected the tea direction on 2026-09-23 and requested the
-corrected connection wording. The [updated concept board](reference/tea-concept.png)
-and [generation prompts](reference/prompts.json) record that direction. The
-board was created using OpenAI's built-in image generation tool. It is a
-visual reference, not a product screenshot or an exact specification of
-lettering, color, or geometry. The editable [exporter](export.py) defines the
-production assets; this guide defines their use.
+The [exporter](export.py) produces the image assets; this guide defines their
+use.
 
 ## Color and typography
 

@@ -1,0 +1,56 @@
+# Limits
+
+## Concurrency
+
+- HTTP requests and MCP tool calls have separate process-wide limits, because a
+  streamed HTTP response can start before its tool call finishes. Creating an
+  MCP session uses the tool-call limit.
+- A tool call keeps its slot until the Gitea call and its result are complete,
+  even if the client cancels.
+- When a limit is full, new work is refused at once and MCP calls report that
+  nothing was sent. Nothing waits in a queue.
+- Reading a request body has its own time limit. Connection counts and slow
+  clients are left to a reverse proxy.
+- The MCP transport uses the operator's configured request size limit.
+
+## Response size
+
+There are two limits:
+
+- A transport limit on every Gitea response, sized to protect the process.
+- A smaller reply limit, sized for what a model can read. A successful result
+  above it is stored on the server and the reply carries a reference to it. If
+  the store is full, the reply says what was dropped. It is still reported as a
+  success, so a caller does not repeat a change that already happened.
+
+The reply limit applies to every tool. Stored results keep the sensitivity flag
+of the original result.
+
+## Stored results
+
+- `result.select` returns part of a stored result: a byte range, a text search,
+  or JSON fields, up to the reply limit or 8 KiB, whichever is smaller.
+- `resources/read` still returns a whole stored result. A client can instead ask
+  `files/authorizeDownload` for a short-lived download link, so a large file
+  does not pass through the model.
+- Stored results belong to the authenticated caller, not to the MCP session.
+  They last until they expire, are evicted, or the process restarts. Without a
+  gateway there is one operator identity. With a gateway, signed
+  `X-MCP-Identity` headers identify the caller by issuer and subject.
+- The store limits each item and the total. Per-caller bookkeeping is limited
+  separately. Stored data is freed only after its last reader finishes. File
+  transfers limit concurrency and streaming time.
+
+## Pagination
+
+- Page numbers come only from `Link` headers that point at the same server and
+  endpoint. Links never decide where a request is sent. An unknown total stays
+  unknown, even for a short page.
+- Bootstrap's token lookup reads pages until it finds a match or an empty page.
+  An incomplete list never allows a new token to be created.
+
+## Caches
+
+Shared caches hold only fixed data built from the catalog: schemas, lookup
+tables, descriptions, and compiled validators. Request arguments, results,
+stored data, and credentials never enter a shared cache.

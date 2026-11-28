@@ -28,9 +28,8 @@ seven hand-written tools, including `result.select`. A lane runs any catalog ope
 or upstream operation id, validated against that operation's generated schema
 before anything is sent, with lane routing enforced and the executed
 operation's identity in the result metadata. Catalog operations are not
-published individually — that surface was retired on the replicated
-measurement recorded in `scripts/eval/baselines/` and DECISIONS.md — and an
-operation name handed to `tools/call` is refused with the lane that runs it.
+published individually, and an operation name handed to `tools/call` is refused
+with the lane that runs it.
 
 Search and describe return `execution_tool`, the actual callable MCP tool.
 Generated operations also carry their canonical `operation_id`; pass that ID and
@@ -50,8 +49,7 @@ Exact identifiers still rank first, and pagination remains deterministic.
 
 Use `catalog.describe` for the complete input contract. Search keeps its existing
 summary view and page limits. Complete bootstrap settings remain in the published
-tool and its full description. A schema-rich search experiment was evaluated and
-not promoted; see the [discovery measurements](measurements/discovery-2026-09-25.md).
+tool and its full description.
 
 Published normalized schemas, lookup maps, search text, catalog index, generated
 descriptions, and lazily compiled validators are process-wide immutable state.
