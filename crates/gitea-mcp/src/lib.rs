@@ -3157,7 +3157,13 @@ mod tests {
             ))
             .await
             .expect_err("a ledger-replaced operation is not catalog-executed");
-        assert!(error.message.contains("server.version"));
+        assert!(
+            error
+                .message
+                .starts_with("getVersion is served by the hand-written tool server.version"),
+            "{}",
+            error.message
+        );
     }
 
     #[tokio::test]
@@ -3303,17 +3309,17 @@ mod tests {
             (
                 lanes::READ_TOOL,
                 json!({"operation_id": MARKER}),
-                Some("repository.get"),
+                Some("nearest: "),
             ),
             (
                 discovery::DESCRIBE_TOOL,
                 json!({"operation_id": MARKER}),
-                Some("repository.get"),
+                Some("nearest: "),
             ),
             (
                 discovery::SEARCH_TOOL,
                 json!({"domain": "markerdomain7f3a"}),
-                Some("repository"),
+                Some("domains: "),
             ),
             (selection::TOOL, json!({"uri": uri, "mode": "text"}), None),
         ];
@@ -3340,12 +3346,29 @@ mod tests {
                 .expect_err("an unrecognized identifier is refused");
             assert_clean(&error, "MARKER7f3a", tool);
             assert_clean(&error, "markerdomain7f3a", tool);
-            if let Some(nearest) = nearest {
-                assert!(
-                    error.message.contains(nearest),
-                    "{tool} must still suggest registered names: {}",
-                    error.message
-                );
+            if let Some(label) = nearest {
+                // Every suggestion must be something the server registered.
+                let (_, list) = error
+                    .message
+                    .split_once(label)
+                    .unwrap_or_else(|| panic!("{tool} must still suggest: {}", error.message));
+                let suggestions: Vec<&str> = list.split(", ").collect();
+                assert!(!suggestions.is_empty() && !suggestions[0].is_empty());
+                for name in suggestions {
+                    let registered = if label == "domains: " {
+                        index_entries()
+                            .iter()
+                            .any(|entry| entry.domain.eq_ignore_ascii_case(name))
+                    } else {
+                        exposed_operation(name).is_some()
+                            || gitea_api::catalog::exposed_operation_by_id(name).is_some()
+                            || GiteaMcp::list_tools_payload()
+                                .tools
+                                .iter()
+                                .any(|tool| tool.name == name)
+                    };
+                    assert!(registered, "{tool} suggested an unregistered name: {name}");
+                }
             }
         }
 

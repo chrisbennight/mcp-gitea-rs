@@ -126,23 +126,34 @@ pub fn resolve(lane: Lane, arguments: &LaneArguments) -> Result<&'static Operati
         // reasonably hand its name to a lane, and pointing home is the
         // actionable answer.
         let non_generated = crate::GiteaMcp::list_tools_payload();
+        let operation_id_of = |tool: &Tool| {
+            tool.meta
+                .as_ref()
+                .and_then(|meta| meta.0.get("org.cacahuate/operationId"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        };
         if let Some(tool) = non_generated.tools.iter().find(|tool| {
             tool.name == arguments.operation_id
-                || tool
-                    .meta
-                    .as_ref()
-                    .and_then(|meta| meta.0.get("org.cacahuate/operationId"))
-                    .and_then(Value::as_str)
-                    == Some(arguments.operation_id.as_str())
+                || operation_id_of(tool).as_deref() == Some(arguments.operation_id.as_str())
         }) {
-            return Err(McpError::invalid_params(
+            // Name the registered spelling that matched: the tool's own name,
+            // or the upstream operation id it serves.
+            let message = if tool.name == arguments.operation_id {
                 format!(
                     "{} is a hand-written tool, not a catalog operation; call it directly in \
                      any mode",
                     tool.name
-                ),
-                None,
-            ));
+                )
+            } else {
+                format!(
+                    "{} is served by the hand-written tool {}, not a catalog operation; call \
+                     it directly in any mode",
+                    operation_id_of(tool).unwrap_or_default(),
+                    tool.name
+                )
+            };
+            return Err(McpError::invalid_params(message, None));
         }
         // A ledger-replaced operation is served by a hand-written tool, not
         // the catalog; pointing at the replacement is the actionable answer,
