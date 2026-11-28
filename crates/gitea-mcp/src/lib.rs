@@ -2425,15 +2425,20 @@ mod tests {
         }
     }
 
-    /// A server whose Gitea address never resolves.
+    /// A local address with nothing listening, so a request is refused before
+    /// anything is sent, without depending on name resolution.
+    fn closed_local_url() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
+        let port = listener.local_addr().expect("address").port();
+        drop(listener);
+        format!("http://127.0.0.1:{port}")
+    }
+
+    /// A server whose Gitea address refuses every connection.
     fn offline_mcp() -> GiteaMcp {
         test_mcp(Arc::new(
-            GiteaClient::new(
-                "https://gitea.invalid.example.test",
-                "test-token",
-                Duration::from_secs(1),
-            )
-            .expect("client"),
+            GiteaClient::new(&closed_local_url(), "test-token", Duration::from_secs(1))
+                .expect("client"),
         ))
     }
 
@@ -3337,9 +3342,10 @@ mod tests {
 
     #[tokio::test]
     async fn an_unreachable_gitea_on_a_token_tool_is_a_tool_result() {
+        let unreachable = closed_local_url();
         let token_client = Arc::new(
             TokenLifecycleClient::new(
-                "https://gitea.invalid.example.test",
+                &unreachable,
                 "token-user",
                 "token-password",
                 Duration::from_secs(1),
@@ -3347,12 +3353,7 @@ mod tests {
             .expect("token client"),
         );
         let client = Arc::new(
-            GiteaClient::new(
-                "https://gitea.invalid.example.test",
-                "test-token",
-                Duration::from_secs(1),
-            )
-            .expect("client"),
+            GiteaClient::new(&unreachable, "test-token", Duration::from_secs(1)).expect("client"),
         );
         let outcome = GiteaMcp::new(client, token_client)
             .invoke_tool(CallToolRequestParams::new(ACCESS_TOKEN_LIST_TOOL))
@@ -3387,6 +3388,25 @@ mod tests {
             .expect_err("a server setting the caller cannot change");
         assert_eq!(error.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
         assert!(error.message.contains("not configured"), "{error:?}");
+    }
+
+    #[test]
+    fn an_unanswered_change_is_a_tool_result_that_forbids_a_retry() {
+        // The request went out and no usable response came back, so Gitea may
+        // have applied it. The tool result must say so in both the text and
+        // `_meta`, and must name the operation that may have run.
+        let operation = exposed_operation("repository.create_branch").expect("spec");
+        let result = gitea_failure(&offline_mcp(), &ApiError::ResponseTooLarge, Some(operation))
+            .expect("a transport failure is a tool result");
+        let meta = result.meta.clone().expect("failure metadata");
+        let text = rejection_text(Ok(result), "an unanswered change");
+        assert!(text.contains("may repeat a side effect"), "{text}");
+        assert_eq!(
+            meta.0[OUTCOME_META]["outcome"],
+            json!("sent_outcome_unknown")
+        );
+        assert_eq!(meta.0[OUTCOME_META]["safe_to_retry"], json!(false));
+        assert_eq!(meta.0["org.cacahuate/risk"], json!("mutation"));
     }
 
     #[test]
