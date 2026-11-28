@@ -563,6 +563,7 @@ impl GiteaMcp {
             Ok(result) => Ok(result),
             Err(error) if is_caller_rejection(&error) => Ok(self.failure_result(
                 &error.message,
+                "",
                 error.data.map(|data| {
                     MetaObject(Map::from_iter([(ERROR_DETAIL_META.to_string(), data)]))
                 }),
@@ -669,9 +670,17 @@ impl GiteaMcp {
     ///
     /// It carries no `structuredContent`, because each tool's declared output
     /// schema describes a successful result and a failure is not one. The
-    /// explanation is held to the reply limit like every other result.
-    fn failure_result(&self, message: &str, meta: Option<MetaObject>) -> CallToolResult {
-        let mut result = CallToolResult::error(vec![ContentBlock::text(message)]);
+    /// explanation is held to the reply limit like every other result: only
+    /// `message` is shortened, so `guidance`, which says whether the call may be
+    /// reissued, always survives.
+    fn failure_result(
+        &self,
+        message: &str,
+        guidance: &str,
+        meta: Option<MetaObject>,
+    ) -> CallToolResult {
+        let mut result =
+            CallToolResult::error(vec![ContentBlock::text(format!("{message}{guidance}"))]);
         result.meta = meta;
         let excess = measured_len(&result).saturating_sub(self.policy.context_ceiling_bytes);
         if excess > 0 {
@@ -682,7 +691,7 @@ impl GiteaMcp {
                 keep -= 1;
             }
             result.content = vec![ContentBlock::text(format!(
-                "{}{TRUNCATION_MARKER}",
+                "{}{TRUNCATION_MARKER}{guidance}",
                 &message[..keep]
             ))];
         }
@@ -1178,7 +1187,11 @@ fn gitea_failure(
         Some(operation) => lanes::identity_meta(operation, Some(MetaObject(fields))),
         None => MetaObject(fields),
     };
-    Ok(mcp.failure_result(&format!("{error}; {}", retry_guidance(outcome)), Some(meta)))
+    Ok(mcp.failure_result(
+        &error.to_string(),
+        &format!("; {}", retry_guidance(outcome)),
+        Some(meta),
+    ))
 }
 
 /// Report a failed generated operation with what is known about its outcome.
@@ -3393,12 +3406,25 @@ mod tests {
                 ..LargeContentPolicy::default()
             },
         );
-        let result = mcp.failure_result(&"é".repeat(MINIMUM_CONTEXT_CEILING_BYTES), None);
+        let result = mcp.failure_result(&"é".repeat(MINIMUM_CONTEXT_CEILING_BYTES), "", None);
         assert!(measured_len(&result) <= MINIMUM_CONTEXT_CEILING_BYTES);
         let text = rejection_text(Ok(result), "an oversized explanation");
         assert!(text.ends_with(TRUNCATION_MARKER), "{text}");
 
-        let short = mcp.failure_result("arguments do not match", None);
+        // A long Gitea refusal is shortened, but the retry guidance after it
+        // is what keeps a completed change from being sent again.
+        let guidance = format!(
+            "; {}",
+            retry_guidance(CallOutcome::Completed { status: 422 })
+        );
+        let result =
+            mcp.failure_result(&"é".repeat(MINIMUM_CONTEXT_CEILING_BYTES), &guidance, None);
+        assert!(measured_len(&result) <= MINIMUM_CONTEXT_CEILING_BYTES);
+        let text = rejection_text(Ok(result), "an oversized refusal");
+        assert!(text.ends_with(&guidance), "{text}");
+        assert!(text.contains(TRUNCATION_MARKER), "{text}");
+
+        let short = mcp.failure_result("arguments do not match", "", None);
         assert_eq!(
             rejection_text(Ok(short), "a short explanation"),
             "arguments do not match"

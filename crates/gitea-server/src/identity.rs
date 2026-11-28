@@ -602,12 +602,11 @@ mod tests {
                 // A tool call reports another owner's result as missing with a
                 // tool result marked as an error; other methods with a
                 // protocol error.
-                let refused = if method == "tools/call" {
-                    reply["result"]["isError"] == true
-                } else {
-                    reply.get("error").is_some()
-                };
+                let refused = reply.get("error").is_some() || reply["result"]["isError"] == true;
                 assert_eq!(refused, !owns, "{method}: {reply}");
+                if method == "tools/call" && !owns {
+                    assert_eq!(reply["result"]["isError"], true, "{reply}");
+                }
             }
             let (_, listed) = rpc
                 .call(
