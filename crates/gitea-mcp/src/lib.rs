@@ -40,6 +40,13 @@ pub const SENSITIVE_RESULT_META: &str = "org.cacahuate/sensitiveResult";
 /// Metadata key carrying how far a failed call got.
 pub const OUTCOME_META: &str = "org.cacahuate/callOutcome";
 
+/// Metadata key carrying the machine-readable detail of a rejected call, such
+/// as the error code of a refused upload reference.
+pub const ERROR_DETAIL_META: &str = "org.cacahuate/errorDetail";
+
+/// Appended to a failure explanation cut short to fit the reply limit.
+const TRUNCATION_MARKER: &str = " [explanation truncated to fit the reply limit]";
+
 pub const SERVER_VERSION_TOOL: &str = "server.version";
 pub const ACCESS_TOKEN_CREATE_TOOL: &str = "access_token.create";
 pub const ACCESS_TOKEN_LIST_TOOL: &str = "access_token.list";
@@ -70,8 +77,9 @@ that marker as authoritative for handling. Oversized successful payloads are \
 not inlined: they become `gitea-response:` handles. Use `result.select` for \
 bounded text, literal search, or JSON evidence. `resources/read` preserves whole \
 payload compatibility; capable hosts can use `files/authorizeDownload` to save \
-the original outside model context. A failed generated call reports how far it got in its \
-`outcome` data — only `not_sent` is safe to reissue unchanged. \
+the original outside model context. A failed call to Gitea is a tool result \
+marked as an error whose `_meta` `org.cacahuate/callOutcome` says how far it \
+got — only `not_sent` is safe to reissue unchanged. \
 `resources/list` also carries `gitea-catalog:/index`, the line-per-operation \
 index behind `catalog.search`.\n\n\
 `repository.secret.set_from_file` is the governed credential-input path: pass \
@@ -533,15 +541,41 @@ impl GiteaMcp {
 
     /// Dispatch one registered tool.
     ///
+    /// A failure the caller can correct is a tool result marked `is_error`,
+    /// because MCP clients should show those to the model, while they only may
+    /// show protocol errors. That covers rejected arguments and failed calls to
+    /// Gitea. Only an unknown tool, a busy server, and a fault in the server's
+    /// own configuration remain protocol errors.
+    ///
     /// # Errors
     ///
-    /// Returns an MCP error for an unknown tool, invalid arguments, or failed
-    /// upstream operation.
+    /// Returns an MCP error for an unknown tool, a busy server, or a server
+    /// fault the caller cannot correct.
     pub async fn invoke_tool(
         &self,
         params: CallToolRequestParams,
     ) -> Result<CallToolResult, McpError> {
         let _permit = self.execution_permit()?;
+        if !is_published_tool(&params.name) {
+            return Err(unknown_tool(&params.name));
+        }
+        match self.run_tool(params).await {
+            Ok(result) => Ok(result),
+            Err(error) if is_caller_rejection(&error) => Ok(self.failure_result(
+                &error.message,
+                error.data.map(|data| {
+                    MetaObject(Map::from_iter([(ERROR_DETAIL_META.to_string(), data)]))
+                }),
+            )),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Run a published tool. An error with code `INVALID_PARAMS` or
+    /// `RESOURCE_NOT_FOUND` means the caller's arguments were refused, and is
+    /// delivered as a tool result by [`Self::invoke_tool`]; a server fault must
+    /// use another code.
+    async fn run_tool(&self, params: CallToolRequestParams) -> Result<CallToolResult, McpError> {
         if params.name == selection::TOOL {
             return self.selection_result(params.arguments);
         }
@@ -559,7 +593,7 @@ impl GiteaMcp {
             let result = self.client.version().await;
             let result = match result {
                 Ok(version) => version,
-                Err(error) => return upstream_failure(&error),
+                Err(error) => return upstream_failure(self, &error),
             };
             return self.bound_value(
                 SERVER_VERSION_TOOL,
@@ -581,7 +615,7 @@ impl GiteaMcp {
                 .await
             {
                 Ok(token) => token,
-                Err(error) => return upstream_failure(&error),
+                Err(error) => return upstream_failure(self, &error),
             };
             let token = serde_json::to_value(token)
                 .map_err(|_| McpError::internal_error("failed to encode token result", None))?;
@@ -596,7 +630,7 @@ impl GiteaMcp {
                 .await
             {
                 Ok(tokens) => tokens,
-                Err(error) => return upstream_failure(&error),
+                Err(error) => return upstream_failure(self, &error),
             };
             return self.bound_value(ACCESS_TOKEN_LIST_TOOL, &json!(tokens), false);
         }
@@ -608,7 +642,7 @@ impl GiteaMcp {
             )?;
             let selector = arguments.into_selector()?;
             if let Err(error) = self.token_client()?.revoke(&selector).await {
-                return upstream_failure(&error);
+                return upstream_failure(self, &error);
             }
             return self.bound_value(ACCESS_TOKEN_REVOKE_TOOL, &json!({ "revoked": true }), false);
         }
@@ -625,27 +659,34 @@ impl GiteaMcp {
         if let Some(lane) = lanes::Lane::from_tool_name(&params.name) {
             return self.lane_result(lane, params).await;
         }
+        Err(McpError::internal_error(
+            "published tool has no handler; no upstream request was sent",
+            None,
+        ))
+    }
 
-        // A catalog operation is executed through its lane, never as a tool of
-        // its own. Accepting the operation name here as well would leave lane
-        // routing bypassable, so the name is refused — but it is refused with
-        // the lane to call, because a caller holding a name from an older
-        // surface deserves the one-line migration rather than a bare miss.
-        if let Some(operation) = exposed_operation(&params.name) {
-            let lane = lanes::lane_of(operation);
-            return Err(McpError::invalid_params(
-                format!(
-                    "{} is a catalog operation, not a tool; call {} with operation_id {}",
-                    params.name,
-                    lane.tool_name(),
-                    operation.tool_name
-                ),
-                None,
-            ));
+    /// A failed call delivered as a tool result the model can read.
+    ///
+    /// It carries no `structuredContent`, because each tool's declared output
+    /// schema describes a successful result and a failure is not one. The
+    /// explanation is held to the reply limit like every other result.
+    fn failure_result(&self, message: &str, meta: Option<MetaObject>) -> CallToolResult {
+        let mut result = CallToolResult::error(vec![ContentBlock::text(message)]);
+        result.meta = meta;
+        let excess = measured_len(&result).saturating_sub(self.policy.context_ceiling_bytes);
+        if excess > 0 {
+            let mut keep = message
+                .len()
+                .saturating_sub(excess + TRUNCATION_MARKER.len());
+            while !message.is_char_boundary(keep) {
+                keep -= 1;
+            }
+            result.content = vec![ContentBlock::text(format!(
+                "{}{TRUNCATION_MARKER}",
+                &message[..keep]
+            ))];
         }
-        Err(McpError::method_not_found::<
-            rmcp::model::CallToolRequestMethod,
-        >())
+        result
     }
 
     fn token_client(&self) -> Result<&TokenLifecycleClient, McpError> {
@@ -720,20 +761,19 @@ impl GiteaMcp {
         // while keeping the credential out of validation errors.
         validate_arguments(operation, &operation_arguments)?;
         let files = self.files.as_ref().ok_or_else(|| {
-            McpError::invalid_params("repository secret file uploads are not configured", None)
+            McpError::internal_error("repository secret file uploads are not configured", None)
         })?;
         let secret = files.take_secret(&arguments.data_file).map_err(|error| {
             McpError::invalid_params(error.to_string(), Some(json!({"code": error.code()})))
         })?;
-        let mut response = self
+        let response = self
             .client
             .execute_repository_secret(operation, operation_arguments, secret)
-            .await
-            .map_err(|error| {
-                let mut mapped = map_operation_error(&error);
-                mapped.data = Some(lanes::identity_error_data(operation, mapped.data.take()));
-                mapped
-            })?;
+            .await;
+        let mut response = match response {
+            Ok(response) => response,
+            Err(error) => return gitea_failure(self, &error, Some(operation)),
+        };
         // The workflow contract is status-only. Even an unexpected successful
         // upstream echo must not turn a credential input into output.
         response.data = Value::Null;
@@ -754,16 +794,11 @@ impl GiteaMcp {
         let response = self
             .client
             .execute_operation(operation, arguments.arguments)
-            .await
-            .map_err(|error| {
-                // A failed lane call has no result to carry metadata, so the
-                // resolved identity rides in the error data instead — an
-                // outcome of sent_outcome_unknown or completed names an
-                // operation that may have run.
-                let mut mapped = map_operation_error(&error);
-                mapped.data = Some(lanes::identity_error_data(operation, mapped.data.take()));
-                mapped
-            })?;
+            .await;
+        let response = match response {
+            Ok(response) => response,
+            Err(error) => return gitea_failure(self, &error, Some(operation)),
+        };
         self.operation_result(
             response,
             operation.secret_result,
@@ -1077,6 +1112,75 @@ fn json_type_name(value: &Value) -> &'static str {
     }
 }
 
+/// Whether `name` is one of the tools this server publishes.
+fn is_published_tool(name: &str) -> bool {
+    static NAMES: LazyLock<std::collections::HashSet<String>> = LazyLock::new(|| {
+        GiteaMcp::list_tools_payload()
+            .tools
+            .into_iter()
+            .map(|tool| tool.name.into_owned())
+            .collect()
+    });
+    NAMES.contains(name)
+}
+
+/// Refuse a tool name this server does not publish.
+///
+/// An unknown tool stays a protocol error, as MCP requires. A catalog operation
+/// is executed through its lane, never as a tool of its own; accepting the
+/// operation name here as well would leave lane routing bypassable. It is
+/// refused with the lane to call, because a caller holding a name from an older
+/// surface deserves the one-line migration rather than a bare miss.
+fn unknown_tool(name: &str) -> McpError {
+    if let Some(operation) = exposed_operation(name) {
+        let lane = lanes::lane_of(operation);
+        return McpError::invalid_params(
+            format!(
+                "{name} is a catalog operation, not a tool; call {} with operation_id {}",
+                lane.tool_name(),
+                operation.tool_name
+            ),
+            None,
+        );
+    }
+    McpError::method_not_found::<rmcp::model::CallToolRequestMethod>()
+}
+
+/// Whether a published tool's error refuses the caller's arguments rather than
+/// reporting a server fault.
+fn is_caller_rejection(error: &McpError) -> bool {
+    error.code == rmcp::model::ErrorCode::INVALID_PARAMS
+        || error.code == rmcp::model::ErrorCode::RESOURCE_NOT_FOUND
+}
+
+/// Report a failed Gitea call as a tool result, or as a protocol error when it
+/// is a fault in the server's own configuration that the caller cannot fix.
+///
+/// The text leads with whether the operation happened. The same fact is in
+/// `_meta` under [`OUTCOME_META`], beside the operation's identity when there
+/// is one, so a caller can tell a safe retry from a dangerous one without
+/// parsing prose.
+fn gitea_failure(
+    mcp: &GiteaMcp,
+    error: &ApiError,
+    operation: Option<&OperationSpec>,
+) -> Result<CallToolResult, McpError> {
+    if error.is_server_fault() {
+        let mut mapped = map_operation_error(error);
+        if let Some(operation) = operation {
+            mapped.data = Some(lanes::identity_error_data(operation, mapped.data.take()));
+        }
+        return Err(mapped);
+    }
+    let outcome = error.call_outcome();
+    let fields = Map::from_iter([(OUTCOME_META.to_string(), outcome_data(outcome))]);
+    let meta = match operation {
+        Some(operation) => lanes::identity_meta(operation, Some(MetaObject(fields))),
+        None => MetaObject(fields),
+    };
+    Ok(mcp.failure_result(&format!("{error}; {}", retry_guidance(outcome)), Some(meta)))
+}
+
 /// Report a failed generated operation with what is known about its outcome.
 ///
 /// A bare failure is an instruction to try again, and for a mutation that is the
@@ -1125,35 +1229,14 @@ fn outcome_data(outcome: CallOutcome) -> Value {
 /// Report a failed hand-written call.
 ///
 /// Gitea refusing a call is not this server malfunctioning, so a refusal is a
-/// tool result marked `is_error` — the same shape the generated lane produces —
-/// rather than a protocol error. A protocol error says the request could not be
-/// processed at all, which sends a caller looking for a fault in the wrong
-/// place and hides a status that was perfectly well delivered.
-///
-/// Bad input stays a protocol error: the call was never valid to make.
-///
-/// The result carries no `structuredContent`, because the tool's declared
-/// output schema describes a token or a token list and a refusal is neither.
-fn upstream_failure(error: &ApiError) -> Result<CallToolResult, McpError> {
+/// tool result marked `is_error`, the same form the generated lanes produce.
+/// Invalid token input is refused as an argument error, which
+/// [`GiteaMcp::invoke_tool`] also delivers as a tool result.
+fn upstream_failure(mcp: &GiteaMcp, error: &ApiError) -> Result<CallToolResult, McpError> {
     if let ApiError::InvalidAccessTokenInput(message) = error {
         return Err(McpError::invalid_params((*message).to_string(), None));
     }
-    let outcome = error.call_outcome();
-    if outcome == CallOutcome::NotSent && !matches!(error, ApiError::Upstream { .. }) {
-        // Nothing reached Gitea and nothing is wrong upstream: a configuration
-        // or construction fault the caller cannot act on as a tool result.
-        return Err(map_operation_error(error));
-    }
-    let mut result = CallToolResult::error(vec![ContentBlock::text(format!(
-        "{error}; {}",
-        retry_guidance(outcome)
-    ))]);
-    result.is_error = Some(true);
-    result.meta = Some(MetaObject(Map::from_iter([(
-        OUTCOME_META.to_string(),
-        outcome_data(outcome),
-    )])));
-    Ok(result)
+    gitea_failure(mcp, error, None)
 }
 
 /// The payload an oversized response would have inlined, plus its media type.
@@ -2329,6 +2412,49 @@ mod tests {
         }
     }
 
+    /// A server whose Gitea address never resolves.
+    fn offline_mcp() -> GiteaMcp {
+        test_mcp(Arc::new(
+            GiteaClient::new(
+                "https://gitea.invalid.example.test",
+                "test-token",
+                Duration::from_secs(1),
+            )
+            .expect("client"),
+        ))
+    }
+
+    /// The explanation in a failed call delivered as a tool result.
+    ///
+    /// Asserts the delivery form: a tool result marked `is_error`, not a
+    /// protocol error, with no `structuredContent` that a tool's declared output
+    /// schema would have to describe.
+    trait ExpectRejection {
+        fn expect_rejection(self, context: &str) -> String;
+    }
+
+    impl ExpectRejection for Result<CallToolResult, McpError> {
+        fn expect_rejection(self, context: &str) -> String {
+            rejection_text(self, context)
+        }
+    }
+
+    fn rejection_text(outcome: Result<CallToolResult, McpError>, context: &str) -> String {
+        let result = outcome.unwrap_or_else(|error| {
+            panic!("{context}: expected a tool result, got a protocol error: {error:?}")
+        });
+        assert_eq!(result.is_error, Some(true), "{result:?}");
+        assert!(result.structured_content.is_none(), "{result:?}");
+        match result.content.as_slice() {
+            [block] => block
+                .as_text()
+                .expect("the explanation is text")
+                .text
+                .clone(),
+            other => panic!("expected one text block, got {other:?}"),
+        }
+    }
+
     fn test_mcp(client: Arc<GiteaClient>) -> GiteaMcp {
         let token_client = Arc::new(
             TokenLifecycleClient::new(
@@ -2517,8 +2643,8 @@ mod tests {
         let error = test_mcp(client)
             .invoke_tool(request)
             .await
-            .expect_err("unknown arguments must fail");
-        assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+            .expect_rejection("unknown arguments must fail");
+        assert_eq!(error, "server.version does not accept arguments");
     }
 
     #[tokio::test]
@@ -2539,9 +2665,9 @@ mod tests {
         let error = test_mcp(client)
             .invoke_tool(request)
             .await
-            .expect_err("unknown arguments must fail");
+            .expect_rejection("unknown arguments must fail");
         assert_eq!(
-            error.message,
+            error,
             "arguments do not match the tool schema: 1 property is not in the schema"
         );
     }
@@ -2725,12 +2851,10 @@ mod tests {
                 json!({}),
             ))
             .await
-            .expect_err("missing path parameters must fail validation");
-        assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+            .expect_rejection("missing path parameters must fail validation");
         assert!(
-            error.message.contains("generated Gitea schema"),
-            "must fail schema validation, not routing: {}",
-            error.message
+            error.contains("generated Gitea schema"),
+            "must fail schema validation, not routing: {error}"
         );
     }
 
@@ -2822,9 +2946,8 @@ mod tests {
                 ),
             )
             .await
-            .expect_err("invalid target");
-
-        assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+            .expect_rejection("invalid target");
+        assert!(!error.contains("fixture-value-never-production"), "{error}");
         let secret = files
             .take_secret(&authorized.file.uri)
             .expect("validation leaves the file available");
@@ -2977,9 +3100,8 @@ mod tests {
                 Map::from_iter([("name".to_string(), json!("repository.delete"))]),
             ))
             .await
-            .expect_err("a destructive operation must not run on the read lane");
-        assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
-        assert!(error.message.contains("api.destroy"));
+            .expect_rejection("a destructive operation must not run on the read lane");
+        assert!(error.contains("api.destroy"));
 
         let error = mcp
             .invoke_tool(
@@ -2989,8 +3111,8 @@ mod tests {
                 )])),
             )
             .await
-            .expect_err("an administrative operation must not run on the mutate lane");
-        assert!(error.message.contains("api.admin"));
+            .expect_rejection("an administrative operation must not run on the mutate lane");
+        assert!(error.contains("api.admin"));
     }
 
     #[tokio::test]
@@ -3008,18 +3130,13 @@ mod tests {
                 Map::from_iter([("operation_id".to_string(), json!("repository.get"))]),
             ))
             .await
-            .expect_err("missing path parameters must fail before any request");
-        assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
-        assert!(
-            error.message.contains(": missing required property `"),
-            "{}",
-            error.message
-        );
+            .expect_rejection("missing path parameters must fail before any request");
+        assert!(error.contains(": missing required property `"), "{}", error);
     }
 
     /// Call the mutate lane with `arguments` sent as a string, as a client does
     /// when it cannot parse the object it was given and forwards it raw.
-    async fn mutate_lane_with_string_arguments(arguments: &str) -> McpError {
+    async fn mutate_lane_with_string_arguments(arguments: &str) -> String {
         let client = Arc::new(
             GiteaClient::new(
                 "https://gitea.example.test",
@@ -3036,7 +3153,7 @@ mod tests {
                 ])),
             )
             .await
-            .expect_err("string arguments must fail before any request")
+            .expect_rejection("string arguments must fail before any request")
     }
 
     #[tokio::test]
@@ -3046,23 +3163,15 @@ mod tests {
             r#"{"owner": "o", "repo": "r", "index": 1, "body": {"body": "SENSITIVE-BODY-MARKER"}}}"#,
         )
         .await;
-        assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
         assert!(
-            error
-                .message
-                .contains("at /arguments: expected object, received string"),
-            "{}",
-            error.message
+            error.contains("at /arguments: expected object, received string"),
+            "{error}"
         );
         assert!(
-            error
-                .message
-                .contains("the string is not valid JSON either"),
-            "{}",
-            error.message
+            error.contains("the string is not valid JSON either"),
+            "{error}"
         );
-        assert!(!error.message.contains("SENSITIVE-BODY-MARKER"));
-        assert!(error.data.is_none());
+        assert!(!error.contains("SENSITIVE-BODY-MARKER"));
     }
 
     #[tokio::test]
@@ -3072,20 +3181,14 @@ mod tests {
         )
         .await;
         assert!(
-            error
-                .message
-                .contains("at /arguments: expected object, received string"),
-            "{}",
-            error.message
+            error.contains("at /arguments: expected object, received string"),
+            "{error}"
         );
         assert!(
-            error
-                .message
-                .contains("the string contains a JSON-encoded object"),
-            "{}",
-            error.message
+            error.contains("the string contains a JSON-encoded object"),
+            "{error}"
         );
-        assert!(!error.message.contains("SENSITIVE-BODY-MARKER"));
+        assert!(!error.contains("SENSITIVE-BODY-MARKER"));
     }
 
     #[tokio::test]
@@ -3093,13 +3196,12 @@ mod tests {
         let error = mutate_lane_with_string_arguments(r#"["SENSITIVE-BODY-MARKER"]"#).await;
         assert!(
             error
-                .message
                 .contains("the string contains a JSON-encoded array, which is not accepted either"),
             "{}",
-            error.message
+            error
         );
-        assert!(!error.message.contains("send that"), "{}", error.message);
-        assert!(!error.message.contains("SENSITIVE-BODY-MARKER"));
+        assert!(!error.contains("send that"), "{}", error);
+        assert!(!error.contains("SENSITIVE-BODY-MARKER"));
     }
 
     #[tokio::test]
@@ -3128,16 +3230,12 @@ mod tests {
                 ])),
             )
             .await
-            .expect_err("a string body must fail before any request");
-        assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+            .expect_rejection("a string body must fail before any request");
         assert!(
-            error
-                .message
-                .contains("generated Gitea schema at /body: expected object, received string"),
-            "{}",
-            error.message
+            error.contains("generated Gitea schema at /body: expected object, received string"),
+            "{error}"
         );
-        assert!(!error.message.contains("SENSITIVE-BODY-MARKER"));
+        assert!(!error.contains("SENSITIVE-BODY-MARKER"));
     }
 
     #[tokio::test]
@@ -3155,8 +3253,8 @@ mod tests {
                 Map::from_iter([("operation_id".to_string(), json!("getVersion"))]),
             ))
             .await
-            .expect_err("a ledger-replaced operation is not catalog-executed");
-        assert!(error.message.contains("server.version"));
+            .expect_rejection("a ledger-replaced operation is not catalog-executed");
+        assert!(error.contains("server.version"));
     }
 
     #[tokio::test]
@@ -3177,28 +3275,20 @@ mod tests {
                 )])),
             )
             .await
-            .expect_err("unknown identifier");
+            .expect_rejection("unknown identifier");
         assert!(
-            !error.message.contains("deprecated"),
-            "suggestions leak a deprecated name: {}",
-            error.message
+            !error.contains("deprecated"),
+            "suggestions leak a deprecated name: {error}"
         );
     }
 
     #[tokio::test]
-    async fn a_failed_lane_call_carries_the_resolved_identity_in_its_error() {
+    async fn a_failed_lane_call_is_a_tool_result_with_identity_and_outcome() {
         // An unreachable upstream fails the executor after resolution, which
-        // exercises the enrichment in the real dispatch path rather than the
-        // helper alone.
-        let client = Arc::new(
-            GiteaClient::new(
-                "https://gitea.invalid.example.test",
-                "test-token",
-                Duration::from_secs(1),
-            )
-            .expect("client"),
-        );
-        let error = test_mcp(client)
+        // exercises the real dispatch path rather than the helper alone. The
+        // failure reaches the model as a tool result, and `_meta` still says
+        // which operation it was and whether it could have run.
+        let outcome = offline_mcp()
             .invoke_tool(CallToolRequestParams::new(lanes::READ_TOOL).with_arguments(
                 Map::from_iter([
                     ("operation_id".to_string(), json!("repository.get")),
@@ -3208,15 +3298,110 @@ mod tests {
                     ),
                 ]),
             ))
+            .await;
+        let meta = outcome
+            .as_ref()
+            .ok()
+            .and_then(|result| result.meta.clone())
+            .expect("failure metadata");
+        let text = rejection_text(outcome, "the upstream is unreachable");
+        assert!(text.contains("never sent"), "{text}");
+        assert_eq!(meta.0["org.cacahuate/operationId"], json!("repoGet"));
+        assert_eq!(meta.0["org.cacahuate/risk"], json!("read"));
+        assert_eq!(meta.0["org.cacahuate/administrative"], json!(false));
+        assert_eq!(meta.0[OUTCOME_META]["outcome"], json!("not_sent"));
+        assert_eq!(meta.0[OUTCOME_META]["safe_to_retry"], json!(true));
+    }
+
+    #[tokio::test]
+    async fn an_unknown_tool_stays_a_protocol_error() {
+        let error = offline_mcp()
+            .invoke_tool(CallToolRequestParams::new("no.such.tool"))
             .await
-            .expect_err("the upstream is unreachable");
-        let data = error.data.expect("error data");
-        assert_eq!(data["operation_id"], json!("repoGet"));
-        assert_eq!(data["risk"], json!("read"));
-        assert_eq!(data["administrative"], json!(false));
-        assert!(
-            data.get("outcome").is_some(),
-            "outcome survives beside identity"
+            .expect_err("an unknown tool is a protocol error");
+        assert_eq!(error.code, rmcp::model::ErrorCode::METHOD_NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_gitea_on_a_token_tool_is_a_tool_result() {
+        let token_client = Arc::new(
+            TokenLifecycleClient::new(
+                "https://gitea.invalid.example.test",
+                "token-user",
+                "token-password",
+                Duration::from_secs(1),
+            )
+            .expect("token client"),
+        );
+        let client = Arc::new(
+            GiteaClient::new(
+                "https://gitea.invalid.example.test",
+                "test-token",
+                Duration::from_secs(1),
+            )
+            .expect("client"),
+        );
+        let outcome = GiteaMcp::new(client, token_client)
+            .invoke_tool(CallToolRequestParams::new(ACCESS_TOKEN_LIST_TOOL))
+            .await;
+        let meta = outcome
+            .as_ref()
+            .ok()
+            .and_then(|result| result.meta.clone())
+            .expect("failure metadata");
+        let text = rejection_text(outcome, "Gitea cannot be reached");
+        assert!(text.contains("never sent"), "{text}");
+        assert_eq!(meta.0[OUTCOME_META]["outcome"], json!("not_sent"));
+    }
+
+    #[tokio::test]
+    async fn missing_upload_configuration_stays_a_protocol_error() {
+        let error = offline_mcp()
+            .invoke_tool(
+                CallToolRequestParams::new(repository_secret::TOOL_NAME).with_arguments(
+                    Map::from_iter([
+                        ("owner".to_owned(), json!("alice")),
+                        ("repo".to_owned(), json!("demo")),
+                        ("name".to_owned(), json!("CI_SECRET")),
+                        (
+                            "data_file".to_owned(),
+                            json!("mcp-file://gateway/one-time-upload"),
+                        ),
+                    ]),
+                ),
+            )
+            .await
+            .expect_err("a server setting the caller cannot change");
+        assert_eq!(error.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
+        assert!(error.message.contains("not configured"), "{error:?}");
+    }
+
+    #[test]
+    fn a_failure_result_is_held_to_the_reply_limit() {
+        let mcp = GiteaMcp::with_large_content_policy(
+            Arc::new(
+                GiteaClient::new(
+                    "https://gitea.invalid.example.test",
+                    "test-token",
+                    Duration::from_secs(1),
+                )
+                .expect("client"),
+            ),
+            None,
+            LargeContentPolicy {
+                context_ceiling_bytes: MINIMUM_CONTEXT_CEILING_BYTES,
+                ..LargeContentPolicy::default()
+            },
+        );
+        let result = mcp.failure_result(&"é".repeat(MINIMUM_CONTEXT_CEILING_BYTES), None);
+        assert!(measured_len(&result) <= MINIMUM_CONTEXT_CEILING_BYTES);
+        let text = rejection_text(Ok(result), "an oversized explanation");
+        assert!(text.ends_with(TRUNCATION_MARKER), "{text}");
+
+        let short = mcp.failure_result("arguments do not match", None);
+        assert_eq!(
+            rejection_text(Ok(short), "a short explanation"),
+            "arguments do not match"
         );
     }
 
@@ -3244,9 +3429,9 @@ mod tests {
                 Map::from_iter([("operation_id".to_string(), json!("api.read"))]),
             ))
             .await
-            .expect_err("a lane is not an operation");
-        assert!(error.message.contains("is a lane"));
-        assert!(!error.message.contains("call it directly"));
+            .expect_rejection("a lane is not an operation");
+        assert!(error.contains("is a lane"));
+        assert!(!error.contains("call it directly"));
     }
 
     #[tokio::test]
@@ -3267,8 +3452,8 @@ mod tests {
                 )])),
             )
             .await
-            .expect_err("a hand-written tool is not a catalog operation");
-        assert!(error.message.contains("call it directly"));
+            .expect_rejection("a hand-written tool is not a catalog operation");
+        assert!(error.contains("call it directly"));
     }
 
     #[tokio::test]
@@ -3286,8 +3471,8 @@ mod tests {
                 Map::from_iter([("operation_id".to_string(), json!("repository.gte"))]),
             ))
             .await
-            .expect_err("unknown identifier");
-        assert!(error.message.contains("repository.get"));
+            .expect_rejection("unknown identifier");
+        assert!(error.contains("repository.get"));
     }
 
     #[test]
@@ -3369,12 +3554,10 @@ mod tests {
         let error = test_mcp(client)
             .invoke_tool(lane_call(lanes::READ_TOOL, "repository.get", json!({})))
             .await
-            .expect_err("missing path parameters must fail");
-        assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+            .expect_rejection("missing path parameters must fail");
         assert!(
-            error.message.contains("generated Gitea schema"),
-            "must fail schema validation: {}",
-            error.message
+            error.contains("generated Gitea schema"),
+            "must fail schema validation: {error}"
         );
     }
 
@@ -3402,8 +3585,8 @@ mod tests {
                 }),
             ))
             .await
-            .expect_err("unknown nested fields must fail");
-        assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+            .expect_rejection("unknown nested fields must fail");
+        assert!(error.contains("generated Gitea schema"), "{error}");
     }
 
     #[tokio::test]
@@ -3656,8 +3839,8 @@ mod tests {
         let error = mcp
             .invoke_tool(invalid)
             .await
-            .expect_err("invalid scope combination");
-        assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+            .expect_rejection("invalid scope combination");
+        assert_eq!(error, "the all scope cannot be combined with other scopes");
 
         for name in ["7", "0007", "+7", "-7"] {
             let numeric_name = CallToolRequestParams::new(ACCESS_TOKEN_CREATE_TOOL).with_arguments(
@@ -3669,8 +3852,8 @@ mod tests {
             let error = mcp
                 .invoke_tool(numeric_name)
                 .await
-                .expect_err("decimal token name is ambiguous with a token ID");
-            assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+                .expect_rejection("decimal token name is ambiguous with a token ID");
+            assert!(!error.is_empty());
         }
     }
 
@@ -3821,8 +4004,8 @@ mod tests {
                     CallToolRequestParams::new(ACCESS_TOKEN_REVOKE_TOOL).with_arguments(arguments),
                 )
                 .await
-                .expect_err("exactly one selector is required");
-            assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+                .expect_rejection("exactly one selector is required");
+            assert_eq!(error, "provide exactly one token id or name");
         }
     }
 
@@ -4108,10 +4291,13 @@ mod tests {
         // tells a client the request could not be processed at all, which hides
         // a status that was delivered perfectly well and sends a caller looking
         // for a fault in the wrong place.
-        let result = upstream_failure(&ApiError::Upstream {
-            status: 422,
-            message: "access token name has already been used".to_string(),
-        })
+        let result = upstream_failure(
+            &offline_mcp(),
+            &ApiError::Upstream {
+                status: 422,
+                message: "access token name has already been used".to_string(),
+            },
+        )
         .expect("a refusal is a tool result");
         assert_eq!(result.is_error, Some(true));
         let rendered = format!("{:?}", result.content);
@@ -4135,10 +4321,13 @@ mod tests {
         // protocol-error framing. Reachability matters more than the tool does:
         // a client that special-cases protocol failures would treat a Gitea
         // refusal here differently from the identical refusal on any other tool.
-        let result = upstream_failure(&ApiError::Upstream {
-            status: 503,
-            message: "server is in maintenance mode".to_string(),
-        })
+        let result = upstream_failure(
+            &offline_mcp(),
+            &ApiError::Upstream {
+                status: 503,
+                message: "server is in maintenance mode".to_string(),
+            },
+        )
         .expect("a refusal is a tool result");
         assert_eq!(result.is_error, Some(true));
         let rendered = format!("{:?}", result.content);
@@ -4149,14 +4338,16 @@ mod tests {
     }
 
     #[test]
-    fn invalid_token_input_stays_a_protocol_error() {
+    fn invalid_token_input_is_refused_as_an_argument_error() {
         // The counterpart: a call that was never valid to make is a fault in
-        // the request, not an answer from Gitea, and belongs at the protocol
-        // level where a client will not mistake it for an upstream refusal.
-        let error = upstream_failure(&ApiError::InvalidAccessTokenInput(
-            "token identifier must be positive",
-        ))
-        .expect_err("bad input is a protocol error");
+        // the request, not an answer from Gitea. It is refused as an argument
+        // error, which `invoke_tool` delivers as a tool result.
+        let error = upstream_failure(
+            &offline_mcp(),
+            &ApiError::InvalidAccessTokenInput("token identifier must be positive"),
+        )
+        .expect_err("bad input is an argument error");
+        assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
         assert!(error.message.contains("must be positive"));
     }
 
@@ -4604,9 +4795,12 @@ mod tests {
                             .clone(),
                     ),
                 )
-                .await;
-            assert_eq!(selected.is_ok(), owns);
-            if let Ok(selected) = selected {
+                .await
+                .expect("a selection is answered with a tool result");
+            // Another caller's stored result reads as missing, delivered as a
+            // tool result the model can see rather than as a protocol error.
+            assert_eq!(selected.is_error, Some(!owns));
+            if owns {
                 assert_eq!(selected.meta.unwrap().0[SENSITIVE_RESULT_META], true);
                 assert!(
                     selected.structured_content.unwrap()["selection"]["data"]
@@ -4614,6 +4808,8 @@ mod tests {
                         .unwrap()
                         .contains("FAILURE:")
                 );
+            } else {
+                assert!(selected.structured_content.is_none());
             }
             let grant = peer
                 .send_request(rmcp::model::ClientRequest::CustomRequest(

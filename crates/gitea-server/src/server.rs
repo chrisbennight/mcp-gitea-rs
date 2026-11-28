@@ -717,6 +717,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rejected_arguments_are_a_tool_result_and_unknown_tools_a_protocol_error() {
+        let settings = test_settings(None);
+        let app = test_app(&settings);
+        let session = initialize_session(&app).await;
+
+        let rejected = serde_json::json!({"jsonrpc":"2.0", "id":2, "method":"tools/call",
+            "params":{"name":"server.version", "arguments":{"unexpected":true}}});
+        let response = app
+            .clone()
+            .oneshot(rpc_request(&rejected, Some(&session)))
+            .await
+            .unwrap();
+        let body = rpc_json(response).await;
+        assert!(body.get("error").is_none(), "{body}");
+        assert_eq!(body["result"]["isError"], true, "{body}");
+        assert!(body["result"].get("structuredContent").is_none(), "{body}");
+        assert_eq!(
+            body["result"]["content"][0]["text"],
+            "server.version does not accept arguments"
+        );
+
+        let unknown = serde_json::json!({"jsonrpc":"2.0", "id":3, "method":"tools/call",
+            "params":{"name":"no.such.tool", "arguments":{}}});
+        let response = app
+            .clone()
+            .oneshot(rpc_request(&unknown, Some(&session)))
+            .await
+            .unwrap();
+        let body = rpc_json(response).await;
+        assert!(body.get("result").is_none(), "{body}");
+        assert_eq!(body["error"]["code"], -32601, "{body}");
+    }
+
+    #[tokio::test]
     async fn mcp_authenticates_before_buffering_request_body() {
         let settings = test_settings(None);
         let app = test_app(&settings);

@@ -72,6 +72,34 @@ and `result.select` are written in this repository and called directly.
   contains valid JSON. The error says whether it does, so the caller can tell a
   value that was encoded twice from broken JSON.
 
+## How failures are reported
+
+A failure the caller can correct is returned as a normal tool result marked as
+an error (`isError: true`), because MCP clients should show those to the
+model, while they only may show protocol errors (JSON-RPC error responses).
+
+- **Tool results marked as errors:** rejected arguments for every tool, a
+  stored result that is missing or has expired, an upload reference that is
+  invalid or already used, an error response from Gitea, and a request to
+  Gitea that failed in transport, including when Gitea cannot be reached.
+- **Protocol errors:** an unknown tool name, including a catalog operation
+  name called as a tool; a request that does not match the MCP call shape; a
+  busy server; and a fault in the server's own configuration that the caller
+  cannot fix, such as missing token-administration or file-upload settings.
+
+A failure result has its explanation in its text content and no
+`structuredContent`, because each tool's output schema describes a successful
+result. When a request to Gitea failed, `_meta` says whether it was sent
+(`org.cacahuate/callOutcome`: `not_sent`, `sent_outcome_unknown`, or
+`completed`, with `safe_to_retry`), and a catalog call also names the
+operation, its risk, and whether it is administrative. A change whose outcome
+is unknown must not be retried automatically. Other machine-readable detail of
+a rejection, such as the error code of a refused upload reference, is in
+`_meta` under `org.cacahuate/errorDetail`.
+
+This server defines only how failures are delivered. How a client or anything
+in front of the server logs, audits, or displays them is outside its scope.
+
 ## MCP protocol versions
 
 The server accepts MCP versions that start with an `initialize` handshake:
