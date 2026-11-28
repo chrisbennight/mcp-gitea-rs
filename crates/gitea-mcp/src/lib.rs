@@ -463,7 +463,7 @@ impl GiteaMcp {
         let stored = self
             .store
             .read(uri)
-            .ok_or_else(|| McpError::resource_not_found(missing_resource_message(uri), None))?;
+            .ok_or_else(|| McpError::resource_not_found(MISSING_RESOURCE_MESSAGE, None))?;
         Ok(rmcp::model::ReadResourceResult::new(vec![
             resource_contents(stored),
         ]))
@@ -636,7 +636,7 @@ impl GiteaMcp {
             return Err(McpError::invalid_params(
                 format!(
                     "{} is a catalog operation, not a tool; call {} with operation_id {}",
-                    params.name,
+                    operation.tool_name,
                     lane.tool_name(),
                     operation.tool_name
                 ),
@@ -788,9 +788,10 @@ impl GiteaMcp {
         }
         let arguments = parse_arguments::<selection::Arguments>(selection::TOOL, arguments)?;
         arguments.validate()?;
-        let resource = self.store.read(&arguments.uri).ok_or_else(|| {
-            McpError::resource_not_found(missing_resource_message(&arguments.uri), None)
-        })?;
+        let resource = self
+            .store
+            .read(&arguments.uri)
+            .ok_or_else(|| McpError::resource_not_found(MISSING_RESOURCE_MESSAGE, None))?;
         selection::select(&resource, &arguments, self.policy.context_ceiling_bytes)
     }
 
@@ -1622,12 +1623,12 @@ const fn lists_catalog_index(cursor: Option<&str>) -> bool {
     cursor.is_none()
 }
 
-fn missing_resource_message(uri: &str) -> String {
-    format!(
-        "no stored payload at {uri}; retained payloads expire and may be evicted. \
-         Repeating the operation that produced it would repeat any side effect it had."
-    )
-}
+/// The refusal for a URI that names no stored payload. It does not repeat the
+/// URI: `resources/read` sets no length limit of its own, and the caller's
+/// text could be a misplaced credential.
+const MISSING_RESOURCE_MESSAGE: &str = "no stored payload at that URI; retained payloads \
+     expire and may be evicted. Repeating the operation that produced it would repeat any side \
+     effect it had.";
 
 fn resource_contents(stored: resources::StoredResource) -> rmcp::model::ResourceContents {
     let meta = stored.sensitive.then(|| {
@@ -3325,7 +3326,13 @@ mod tests {
             ))
             .await
             .expect_err("a ledger-replaced operation is not catalog-executed");
-        assert!(error.message.contains("server.version"));
+        assert!(
+            error
+                .message
+                .starts_with("getVersion is served by the hand-written tool server.version"),
+            "{}",
+            error.message
+        );
     }
 
     #[tokio::test]
@@ -3457,6 +3464,117 @@ mod tests {
             .await
             .expect_err("unknown identifier");
         assert!(error.message.contains("repository.get"));
+    }
+
+    #[tokio::test]
+    async fn unrecognized_identifiers_are_never_repeated_in_errors() {
+        // An identifier field can hold a misplaced credential, so text that
+        // matched nothing registered must not come back in the message or
+        // the error data. The nearest registered names still do.
+        const MARKER: &str = "repository.gte-MARKER7f3a";
+        let mcp = bounded_mcp(small_policy(4096));
+        let uri = format!("gitea-response:/{MARKER}/0");
+        let calls = [
+            (
+                lanes::READ_TOOL,
+                json!({"operation_id": MARKER}),
+                Some("nearest: "),
+            ),
+            (
+                discovery::DESCRIBE_TOOL,
+                json!({"operation_id": MARKER}),
+                Some("nearest: "),
+            ),
+            (
+                discovery::SEARCH_TOOL,
+                json!({"domain": "markerdomain7f3a"}),
+                Some("domains: "),
+            ),
+            (selection::TOOL, json!({"uri": uri, "mode": "text"}), None),
+        ];
+        let assert_clean = |error: &McpError, marker: &str, what: &str| {
+            assert!(
+                !error.message.contains(marker),
+                "{what} repeated the caller's text: {}",
+                error.message
+            );
+            if let Some(data) = &error.data {
+                assert!(
+                    !data.to_string().contains(marker),
+                    "{what} repeated the caller's text in its data: {data}"
+                );
+            }
+        };
+        for (tool, arguments, nearest) in calls {
+            let Value::Object(arguments) = arguments else {
+                unreachable!("arguments are objects")
+            };
+            let error = mcp
+                .invoke_tool(CallToolRequestParams::new(tool).with_arguments(arguments))
+                .await
+                .expect_err("an unrecognized identifier is refused");
+            assert_clean(&error, "MARKER7f3a", tool);
+            assert_clean(&error, "markerdomain7f3a", tool);
+            if let Some(label) = nearest {
+                // Every suggestion must be something the server registered.
+                let (_, list) = error
+                    .message
+                    .split_once(label)
+                    .unwrap_or_else(|| panic!("{tool} must still suggest: {}", error.message));
+                let suggestions: Vec<&str> = list.split(", ").collect();
+                assert!(!suggestions.is_empty() && !suggestions[0].is_empty());
+                for name in suggestions {
+                    let registered = if label == "domains: " {
+                        index_entries()
+                            .iter()
+                            .any(|entry| entry.domain.eq_ignore_ascii_case(name))
+                    } else {
+                        exposed_operation(name).is_some()
+                            || gitea_api::catalog::exposed_operation_by_id(name).is_some()
+                            || GiteaMcp::list_tools_payload()
+                                .tools
+                                .iter()
+                                .any(|tool| tool.name == name)
+                    };
+                    assert!(registered, "{tool} suggested an unregistered name: {name}");
+                }
+            }
+        }
+
+        let error = mcp
+            .read_resource_uri(&uri)
+            .expect_err("an unknown resource is refused");
+        assert_clean(&error, "MARKER7f3a", "resources/read");
+        let oversized = format!("gitea-response:/{}", "MARKER7f3a".repeat(100_000));
+        let error = mcp
+            .read_resource_uri(&oversized)
+            .expect_err("an unknown resource is refused");
+        assert_clean(&error, "MARKER7f3a", "resources/read");
+        assert!(error.message.len() < 512, "the refusal stays small");
+    }
+
+    #[tokio::test]
+    async fn matched_identifiers_are_reported_by_their_registered_names() {
+        let mcp = bounded_mcp(small_policy(4096));
+        let refuse = |tool: &'static str, arguments: Value| {
+            let Value::Object(arguments) = arguments else {
+                unreachable!("arguments are objects")
+            };
+            let mcp = &mcp;
+            async move {
+                mcp.invoke_tool(CallToolRequestParams::new(tool).with_arguments(arguments))
+                    .await
+                    .expect_err("refused")
+                    .message
+            }
+        };
+        let message = refuse(lanes::READ_TOOL, json!({"operation_id": lanes::ADMIN_TOOL})).await;
+        assert!(message.starts_with("api.admin is a lane"), "{message}");
+        let message = refuse(lanes::READ_TOOL, json!({"operation_id": selection::TOOL})).await;
+        assert!(
+            message.starts_with("result.select is a hand-written tool"),
+            "{message}"
+        );
     }
 
     #[test]
@@ -5315,10 +5433,7 @@ mod tests {
         assert_no_retry_directive(&exhausted, "budget-exhausted detail");
 
         // And the message a caller sees when the handle has already gone.
-        assert_no_retry_directive(
-            &missing_resource_message("gitea-response:/x/0"),
-            "missing-resource message",
-        );
+        assert_no_retry_directive(MISSING_RESOURCE_MESSAGE, "missing-resource message");
     }
 
     fn assert_no_retry_directive(message: &str, what: &str) {

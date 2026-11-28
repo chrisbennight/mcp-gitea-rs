@@ -106,6 +106,9 @@ pub const MISNAMED_FIELDS: &[(&str, &str)] = &[
 /// Returns invalid-params for an oversized or unknown identifier — the
 /// unknown case carries the nearest registered identifiers — and for an
 /// operation that belongs to a different lane, naming the lane it belongs to.
+/// Messages name only registered identifiers, never the caller's text: an
+/// identifier field can hold a misplaced credential, and a name that matched
+/// is reported by its registered spelling.
 pub fn resolve(lane: Lane, arguments: &LaneArguments) -> Result<&'static OperationSpec, McpError> {
     if exceeds_chars(&arguments.operation_id, MAX_NAME_CHARS) {
         return Err(McpError::invalid_params(
@@ -118,11 +121,11 @@ pub fn resolve(lane: Lane, arguments: &LaneArguments) -> Result<&'static Operati
     let Some(operation) = operation else {
         // A lane name is not an operation; self-referential "call it
         // directly" guidance would send the caller in a circle.
-        if Lane::from_tool_name(&arguments.operation_id).is_some() {
+        if let Some(named) = Lane::from_tool_name(&arguments.operation_id) {
             return Err(McpError::invalid_params(
                 format!(
                     "{} is a lane, not an operation; pass a catalog operation id",
-                    arguments.operation_id
+                    named.tool_name()
                 ),
                 None,
             ));
@@ -132,22 +135,34 @@ pub fn resolve(lane: Lane, arguments: &LaneArguments) -> Result<&'static Operati
         // reasonably hand its name to a lane, and pointing home is the
         // actionable answer.
         let non_generated = crate::GiteaMcp::list_tools_payload();
+        let operation_id_of = |tool: &Tool| {
+            tool.meta
+                .as_ref()
+                .and_then(|meta| meta.0.get("org.cacahuate/operationId"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        };
         if let Some(tool) = non_generated.tools.iter().find(|tool| {
             tool.name == arguments.operation_id
-                || tool
-                    .meta
-                    .as_ref()
-                    .and_then(|meta| meta.0.get("org.cacahuate/operationId"))
-                    .and_then(Value::as_str)
-                    == Some(arguments.operation_id.as_str())
+                || operation_id_of(tool).as_deref() == Some(arguments.operation_id.as_str())
         }) {
-            return Err(McpError::invalid_params(
+            // Name the registered spelling that matched: the tool's own name,
+            // or the upstream operation id it serves.
+            let message = if tool.name == arguments.operation_id {
                 format!(
-                    "{} is the tool {}, not a catalog operation; call it directly in any mode",
-                    arguments.operation_id, tool.name
-                ),
-                None,
-            ));
+                    "{} is a hand-written tool, not a catalog operation; call it directly in \
+                     any mode",
+                    tool.name
+                )
+            } else {
+                format!(
+                    "{} is served by the hand-written tool {}, not a catalog operation; call \
+                     it directly in any mode",
+                    operation_id_of(tool).unwrap_or_default(),
+                    tool.name
+                )
+            };
+            return Err(McpError::invalid_params(message, None));
         }
         // A ledger-replaced operation is served by a hand-written tool, not
         // the catalog; pointing at the replacement is the actionable answer,
@@ -168,7 +183,7 @@ pub fn resolve(lane: Lane, arguments: &LaneArguments) -> Result<&'static Operati
             return Err(McpError::invalid_params(
                 format!(
                     "{} is served by the hand-written tool {replacement}; call it directly",
-                    arguments.operation_id
+                    entry.operation_id
                 ),
                 None,
             ));
@@ -189,8 +204,7 @@ pub fn resolve(lane: Lane, arguments: &LaneArguments) -> Result<&'static Operati
             .collect();
         return Err(McpError::invalid_params(
             format!(
-                "no operation named {}; nearest: {}",
-                arguments.operation_id,
+                "operation_id matches no catalog operation; nearest: {}",
                 nearest_names(&arguments.operation_id, &candidates).join(", ")
             ),
             None,

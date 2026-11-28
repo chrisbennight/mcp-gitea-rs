@@ -167,7 +167,10 @@ pub fn search(arguments: &SearchArguments, entries: &[IndexEntry]) -> Result<Val
             let normalized = domain.to_lowercase();
             if !domains.contains(&normalized) {
                 return Err(McpError::invalid_params(
-                    format!("unknown domain {domain}; domains: {}", domains.join(", ")),
+                    format!(
+                        "domain matches no known domain; domains: {}",
+                        domains.join(", ")
+                    ),
                     None,
                 ));
             }
@@ -324,6 +327,8 @@ fn match_row(entry: &IndexEntry) -> Value {
 /// # Errors
 ///
 /// Returns invalid-params for a name matching no registered tool or operation.
+/// The message lists registered names only and never repeats the caller's
+/// text, which could be a misplaced credential.
 pub fn describe(arguments: &DescribeArguments, registered: &[Tool]) -> Result<Value, McpError> {
     if exceeds_chars(&arguments.name, MAX_NAME_CHARS) {
         // Refused before any normalization or matching: the suggestion path is
@@ -367,8 +372,7 @@ pub fn describe(arguments: &DescribeArguments, registered: &[Tool]) -> Result<Va
     );
     Err(McpError::invalid_params(
         format!(
-            "no tool or operation named {}; nearest: {}",
-            arguments.name,
+            "operation_id matches no tool or operation; nearest: {}",
             nearest_names(&arguments.name, &candidates).join(", ")
         ),
         None,
