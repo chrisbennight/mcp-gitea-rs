@@ -11,13 +11,13 @@ const MAX_REPLY_BYTES: usize = 8 * 1024;
 const MAX_JSON_BYTES: usize = 2 * 1024 * 1024;
 const MAX_WINDOW_BYTES: usize = 4096;
 
-/// The stored-result size limit as a schema bound. No stored payload has more
-/// bytes, rows or lines than this.
+/// The default stored-result size limit as a schema bound. No payload stored
+/// under that limit has more bytes, rows or lines than this.
 #[expect(
     clippy::cast_possible_wrap,
     reason = "16 MiB is far below the largest i64"
 )]
-const MAX_COUNT: i64 = crate::MAX_STORED_RESULT_BYTES as i64;
+const MAX_COUNT: i64 = crate::DEFAULT_MAX_STORED_RESULT_BYTES as i64;
 
 /// Allowed `offset` and `context_lines`.
 const COUNT_FROM_ZERO: crate::IntegerRange = crate::IntegerRange::new(0, MAX_COUNT);
@@ -371,7 +371,7 @@ mod tests {
     #[test]
     fn large_explicit_limits_and_context_are_bounded_by_the_response() {
         let resource = resource(b"line\n".repeat(2000), "text/plain");
-        for limit in [4442, crate::MAX_STORED_RESULT_BYTES] {
+        for limit in [4442, crate::DEFAULT_MAX_STORED_RESULT_BYTES] {
             let result = select(
                 &resource,
                 &arguments(json!({"uri":resource.uri,"mode":"text","limit":limit})),
@@ -417,7 +417,7 @@ mod tests {
         for field in ["offset", "limit", "context_lines"] {
             assert_eq!(
                 tool().input_schema["properties"][field]["maximum"],
-                json!(crate::MAX_STORED_RESULT_BYTES),
+                json!(crate::DEFAULT_MAX_STORED_RESULT_BYTES),
                 "{field} is bounded by the stored-result size limit"
             );
         }

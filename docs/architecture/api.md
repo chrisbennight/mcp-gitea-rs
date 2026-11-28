@@ -107,7 +107,7 @@ Each bound comes from what the field means:
 | `catalog.search` | `limit` | 1 to 100,000 | Same. |
 | `access_token.list` | `page` | 1 to 2,147,483,647 | The largest signed 32-bit number, the smallest integer limit seen among model APIs. |
 | `access_token.list` | `limit` | 1 to 100 | The page size the server allows. |
-| `access_token.revoke` | `id` | 1 to 2^53 - 1 | Gitea IDs are 64-bit, but not every JSON client can send a larger one exactly. Revoking by name works for any token. |
+| `access_token.revoke` | `id` | 1 to 2^53 - 1 | Gitea IDs are 64-bit, but not every JSON client can send a larger one exactly. A token can also be revoked by name. |
 | `repository.bootstrap` | `branch_protections[].priority`, `branch_protections[].required_approvals` | -(2^53 - 1) to 2^53 - 1 | Gitea declares 64-bit integers with no narrower range. |
 
 Before this rule, `result.select` and `catalog.search` had no maximum at all.
@@ -116,8 +116,10 @@ A value above a new limit never selected more than a value at the limit: a
 limit was already cut to the payload's size, and a `catalog.search` offset above
 100,000 returned an empty page. Such a request is now refused with the field's
 location, and lowering the value to the limit returns the same data as before.
-The server also lowers any configured per-result storage limit to the
-`result.select` maximum, so every stored result can be read to its end.
+The server stores results of at most 16,777,216 bytes, so `result.select` can
+reach the end of every stored result. A library caller that configures a larger
+per-result limit can read the rest of a larger result through `resources/read`
+or a download.
 
 Most hand-written tools read arguments into Rust types before the schema is
 consulted, and the Rust types allow larger values, so each maximum is also
