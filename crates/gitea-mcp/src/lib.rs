@@ -748,6 +748,7 @@ impl GiteaMcp {
         lane: lanes::Lane,
         params: CallToolRequestParams,
     ) -> Result<CallToolResult, McpError> {
+        refuse_misnamed_fields(params.arguments.as_ref(), lanes::MISNAMED_FIELDS)?;
         let arguments = parse_arguments::<lanes::LaneArguments>(&params.name, params.arguments)?;
         let operation = lanes::resolve(lane, &arguments)?;
         validate_arguments(operation, &arguments.arguments)?;
@@ -804,6 +805,10 @@ impl GiteaMcp {
             let value = discovery::search(&arguments, index_entries())?;
             return self.bound_value(discovery::SEARCH_TOOL, &value, false);
         }
+        refuse_misnamed_fields(
+            params.arguments.as_ref(),
+            discovery::DESCRIBE_MISNAMED_FIELDS,
+        )?;
         let arguments = parse_arguments::<discovery::DescribeArguments>(
             discovery::DESCRIBE_TOOL,
             params.arguments,
@@ -861,6 +866,32 @@ impl RevokeTokenArguments {
                 None,
             )),
         }
+    }
+}
+
+/// Refuse a commonly misnamed field and name the published field to use.
+///
+/// Only names from `misnamed` are reported, so the message repeats the
+/// server's own vocabulary and never a key the caller invented.
+fn refuse_misnamed_fields(
+    arguments: Option<&Map<String, Value>>,
+    misnamed: &[(&str, &str)],
+) -> Result<(), McpError> {
+    let Some(arguments) = arguments else {
+        return Ok(());
+    };
+    match misnamed
+        .iter()
+        .find(|(field, _)| arguments.contains_key(*field))
+    {
+        Some((field, published)) => Err(McpError::invalid_params(
+            format!(
+                "arguments do not match the tool schema: `{field}` is not a field; \
+                 use `{published}`"
+            ),
+            None,
+        )),
+        None => Ok(()),
     }
 }
 
@@ -2940,9 +2971,9 @@ mod tests {
 
         let request =
             CallToolRequestParams::new(lanes::READ_TOOL).with_arguments(Map::from_iter([
-                ("tool".to_string(), json!("repository.get")),
+                ("operation_id".to_string(), json!("repository.get")),
                 (
-                    "args".to_string(),
+                    "arguments".to_string(),
                     json!({"owner": "alice", "repo": "demo"}),
                 ),
             ]));
@@ -2961,6 +2992,104 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn misnamed_selector_fields_are_refused_with_the_published_name() {
+        let client = Arc::new(
+            GiteaClient::new(
+                "https://gitea.example.test",
+                "test-token",
+                Duration::from_secs(1),
+            )
+            .expect("client"),
+        );
+        let mcp = test_mcp(client);
+        let cases = [
+            (
+                lanes::READ_TOOL,
+                "name",
+                json!("repository.get"),
+                "operation_id",
+            ),
+            (
+                lanes::READ_TOOL,
+                "operation",
+                json!("repository.get"),
+                "operation_id",
+            ),
+            (
+                lanes::READ_TOOL,
+                "tool",
+                json!("repository.get"),
+                "operation_id",
+            ),
+            (lanes::READ_TOOL, "args", json!({}), "arguments"),
+            (
+                discovery::DESCRIBE_TOOL,
+                "name",
+                json!("repoGet"),
+                "operation_id",
+            ),
+            (
+                discovery::DESCRIBE_TOOL,
+                "operation",
+                json!("repoGet"),
+                "operation_id",
+            ),
+            (
+                discovery::DESCRIBE_TOOL,
+                "tool",
+                json!("repoGet"),
+                "operation_id",
+            ),
+        ];
+        for (tool, field, value, published) in cases {
+            let mut arguments = Map::from_iter([(field.to_string(), value)]);
+            if field == "args" {
+                arguments.insert("operation_id".to_string(), json!("repository.get"));
+            }
+            let error = mcp
+                .invoke_tool(CallToolRequestParams::new(tool).with_arguments(arguments))
+                .await
+                .expect_err("a misnamed field must be refused");
+            assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+            assert_eq!(
+                error.message,
+                format!(
+                    "arguments do not match the tool schema: `{field}` is not a field; \
+                     use `{published}`"
+                ),
+                "{tool} {field}"
+            );
+        }
+
+        // Sending the published name alongside a misnamed one is still refused.
+        let error = mcp
+            .invoke_tool(
+                CallToolRequestParams::new(discovery::DESCRIBE_TOOL).with_arguments(
+                    Map::from_iter([
+                        ("operation_id".to_string(), json!("repoGet")),
+                        ("tool".to_string(), json!("repoGet")),
+                    ]),
+                ),
+            )
+            .await
+            .expect_err("a misnamed field must be refused beside the published one");
+        assert!(error.message.ends_with("use `operation_id`"));
+
+        let described = mcp
+            .invoke_tool(
+                CallToolRequestParams::new(discovery::DESCRIBE_TOOL).with_arguments(
+                    Map::from_iter([("operation_id".to_string(), json!("repoGet"))]),
+                ),
+            )
+            .await
+            .expect("the published name is accepted");
+        assert_eq!(
+            described.structured_content.expect("structured")["operation_id"],
+            json!("repoGet")
+        );
+    }
+
+    #[tokio::test]
     async fn lane_routing_refuses_the_wrong_lane_by_name() {
         let client = Arc::new(
             GiteaClient::new(
@@ -2974,7 +3103,7 @@ mod tests {
 
         let error = mcp
             .invoke_tool(CallToolRequestParams::new(lanes::READ_TOOL).with_arguments(
-                Map::from_iter([("name".to_string(), json!("repository.delete"))]),
+                Map::from_iter([("operation_id".to_string(), json!("repository.delete"))]),
             ))
             .await
             .expect_err("a destructive operation must not run on the read lane");
@@ -2984,7 +3113,7 @@ mod tests {
         let error = mcp
             .invoke_tool(
                 CallToolRequestParams::new(lanes::MUTATE_TOOL).with_arguments(Map::from_iter([(
-                    "operation".to_string(),
+                    "operation_id".to_string(),
                     json!("adminCreateUser"),
                 )])),
             )
@@ -3342,7 +3471,7 @@ mod tests {
         let described = mcp
             .invoke_tool(
                 CallToolRequestParams::new("catalog.describe").with_arguments(Map::from_iter([(
-                    "name".to_string(),
+                    "operation_id".to_string(),
                     json!("repository.get"),
                 )])),
             )

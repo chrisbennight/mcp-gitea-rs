@@ -118,15 +118,19 @@ pub struct SearchArguments {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DescribeArguments {
-    #[serde(
-        rename = "operation_id",
-        alias = "name",
-        alias = "operation",
-        alias = "tool"
-    )]
+    #[serde(rename = "operation_id")]
     pub name: String,
     pub detail: Option<DetailLevel>,
 }
+
+/// Field names callers commonly send in place of `catalog.describe`'s
+/// `operation_id`. These names are refused, and the refusal names
+/// `operation_id`.
+pub const DESCRIBE_MISNAMED_FIELDS: &[(&str, &str)] = &[
+    ("name", "operation_id"),
+    ("operation", "operation_id"),
+    ("tool", "operation_id"),
+];
 
 #[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -986,27 +990,19 @@ mod tests {
     }
 
     #[test]
-    fn describe_identifier_spellings_share_one_published_contract() {
+    fn describe_accepts_only_its_published_selector() {
         let registered = crate::GiteaMcp::list_tools_payload().tools;
-        for field in ["operation_id", "name", "operation", "tool"] {
-            let arguments: DescribeArguments =
-                serde_json::from_value(json!({field:"repoGet"})).unwrap();
-            assert_eq!(
-                describe(&arguments, &registered).unwrap()["operation_id"],
-                "repoGet"
-            );
-        }
-        assert!(
-            serde_json::from_value::<DescribeArguments>(
-                json!({"operation_id":"repoGet","name":"repoDelete"}),
-            )
-            .is_err()
+        let arguments: DescribeArguments =
+            serde_json::from_value(json!({"operation_id":"repoGet"})).unwrap();
+        assert_eq!(
+            describe(&arguments, &registered).unwrap()["operation_id"],
+            "repoGet"
         );
+        for field in ["name", "operation", "tool"] {
+            assert!(serde_json::from_value::<DescribeArguments>(json!({field:"repoGet"})).is_err());
+        }
         let schema = describe_tool().input_schema;
         assert!(schema["properties"].get("operation_id").is_some());
-        for field in ["name", "operation", "tool"] {
-            assert!(schema["properties"].get(field).is_none());
-        }
     }
 
     #[test]

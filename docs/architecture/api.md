@@ -56,9 +56,10 @@ and `result.select` are written in this repository and called directly.
   These keywords are allowed inside a property.
 - Each API tool call is checked against the operation's generated schema before
   anything is sent to Gitea.
-- `catalog.describe` and the API tools also accept `name`, `operation`, or
-  `tool` for `operation_id`. The API tools also accept `args` for `arguments`.
-  These alternate names are not in the published schemas.
+- `catalog.describe` and the API tools accept exactly the fields their
+  published schemas list. A call that uses `name`, `operation`, or `tool` in
+  place of `operation_id`, or `args` in place of `arguments`, is refused with
+  the field to use instead.
 
 ## Rejected arguments
 
@@ -67,7 +68,9 @@ and `result.select` are written in this repository and called directly.
   which schema rule failed.
 - It never quotes a submitted value, which could be a password or a whole
   comment, or the name of an unexpected field. Keys the caller chose appear as
-  `*` in the location.
+  `*` in the location. The misnamed fields listed under
+  [input schemas](#input-schemas) are the exception: they come from the
+  server's own list, so the refusal names them.
 - A string sent where an object or array is expected is rejected even if it
   contains valid JSON. The error says whether it does, so the caller can tell a
   value that was encoded twice from broken JSON.
