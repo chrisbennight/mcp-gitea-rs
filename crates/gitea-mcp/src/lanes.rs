@@ -84,11 +84,20 @@ pub fn lane_of(operation: &OperationSpec) -> Lane {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LaneArguments {
-    #[serde(alias = "name", alias = "operation", alias = "tool")]
     pub operation_id: String,
-    #[serde(default, alias = "args")]
+    #[serde(default)]
     pub arguments: Map<String, Value>,
 }
+
+/// Field names callers commonly send in place of a lane's published fields,
+/// each paired with the field to use instead. These names are refused, and the
+/// refusal names the published field.
+pub const MISNAMED_FIELDS: &[(&str, &str)] = &[
+    ("name", "operation_id"),
+    ("operation", "operation_id"),
+    ("tool", "operation_id"),
+    ("args", "arguments"),
+];
 
 /// Resolve a lane call to its operation, enforcing routing.
 ///

@@ -37,11 +37,6 @@ the described arguments to the indicated lane. The existing `tool` field remains
 the operation's discovery name. Hand-written tools name themselves as the
 execution tool.
 
-`catalog.describe` and the execution lanes publish `operation_id` as their
-selector. They also accept `name`, `operation`, and `tool` for that field;
-lanes accept `args` for `arguments`. These alternate spellings are omitted
-from discovery, and supplying more than one spelling is rejected.
-
 Search recognizes `CI` as Actions and `PR`/`PRs` as pull requests. These complete
 terms use reviewed meanings, so `PR` does not match unrelated substrings such as
 “property.” Generated agent guidance is searchable alongside names and summaries.
