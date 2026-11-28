@@ -3163,15 +3163,21 @@ mod tests {
             )
             .expect("client"),
         );
-        test_mcp(client)
+        let outcome = test_mcp(client)
             .invoke_tool(
                 CallToolRequestParams::new(lanes::MUTATE_TOOL).with_arguments(Map::from_iter([
                     ("operation_id".to_string(), json!("issueCreateComment")),
                     ("arguments".to_string(), json!(arguments)),
                 ])),
             )
-            .await
-            .expect_rejection("string arguments must fail before any request")
+            .await;
+        // A rejection carries no machine-readable detail that could hold part
+        // of the submitted body.
+        assert!(
+            outcome.as_ref().is_ok_and(|result| result.meta.is_none()),
+            "{outcome:?}"
+        );
+        outcome.expect_rejection("string arguments must fail before any request")
     }
 
     #[tokio::test]
