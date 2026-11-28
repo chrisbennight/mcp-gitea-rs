@@ -891,21 +891,23 @@ where
 /// schema; the deserializer can be stricter than the schema, and in that case
 /// there is nothing more specific to say than the generic rejection.
 fn published_schema_violation(tool: &str, instance: &Value) -> Option<String> {
-    let payload = GiteaMcp::list_tools_payload();
-    let published = payload
-        .tools
-        .iter()
-        .find(|published| published.name == tool)?;
-    let validator =
-        jsonschema::validator_for(&Value::Object(published.input_schema.as_ref().clone())).ok()?;
-    let error = validator.iter_errors(instance).next()?;
+    // Published schemas are immutable per build, so each compiles once.
+    static VALIDATORS: LazyLock<std::collections::HashMap<String, jsonschema::Validator>> =
+        LazyLock::new(|| {
+            GiteaMcp::list_tools_payload()
+                .tools
+                .iter()
+                .filter_map(|published| {
+                    let schema = Value::Object(published.input_schema.as_ref().clone());
+                    jsonschema::validator_for(&schema)
+                        .ok()
+                        .map(|validator| (published.name.to_string(), validator))
+                })
+                .collect()
+        });
+    let error = VALIDATORS.get(tool)?.iter_errors(instance).next()?;
     Some(describe_schema_error(&error))
 }
-
-/// Upper bound on each caller-supplied property name quoted in an error.
-const MAX_QUOTED_NAME_CHARS: usize = 64;
-/// Upper bound on how many unexpected property names an error lists.
-const MAX_QUOTED_NAMES: usize = 3;
 
 /// Explain a schema violation by its location and kind, never by its value.
 ///
@@ -913,7 +915,7 @@ const MAX_QUOTED_NAMES: usize = 3;
 /// match: an empty location yields no `at` clause. Expected and received JSON
 /// types, required and unexpected property names, and the violated keyword are
 /// reported; the offending value is not, because it may be sensitive.
-fn describe_schema_error(error: &jsonschema::ValidationError<'_>) -> String {
+pub(crate) fn describe_schema_error(error: &jsonschema::ValidationError<'_>) -> String {
     let path = error.instance_path().as_str();
     let mut message = if path.is_empty() {
         String::new()
@@ -941,7 +943,7 @@ fn describe_schema_error(error: &jsonschema::ValidationError<'_>) -> String {
                 )
             });
             if let (true, Value::String(text)) = (wants_container, received.as_ref()) {
-                message.push_str(&describe_encoded_string(text));
+                message.push_str(&describe_encoded_string(text, &expected));
             }
         }
         jsonschema::error::ValidationErrorKind::Required { property } => {
@@ -952,25 +954,18 @@ fn describe_schema_error(error: &jsonschema::ValidationError<'_>) -> String {
             }
         }
         jsonschema::error::ValidationErrorKind::AdditionalProperties { unexpected } => {
-            let names: Vec<String> = unexpected
-                .iter()
-                .take(MAX_QUOTED_NAMES)
-                .map(|name| format!("`{}`", bounded_name(name)))
-                .collect();
-            let more = unexpected.len().saturating_sub(MAX_QUOTED_NAMES);
+            // A property name is caller data and may itself be a misplaced
+            // credential, so only the count is reported.
             let _ = write!(
                 message,
-                ": unexpected {} {}",
+                ": {} {} not in the schema",
+                unexpected.len(),
                 if unexpected.len() == 1 {
-                    "property"
+                    "property is"
                 } else {
-                    "properties"
-                },
-                names.join(", ")
+                    "properties are"
+                }
             );
-            if more > 0 {
-                let _ = write!(message, " and {more} more");
-            }
         }
         _ => {
             if let Some(keyword) = error
@@ -980,7 +975,7 @@ fn describe_schema_error(error: &jsonschema::ValidationError<'_>) -> String {
                 .next()
                 .filter(|keyword| !keyword.is_empty())
             {
-                let _ = write!(message, ": violates `{}`", bounded_name(keyword));
+                let _ = write!(message, ": violates `{keyword}`");
             }
         }
     }
@@ -992,13 +987,22 @@ fn describe_schema_error(error: &jsonschema::ValidationError<'_>) -> String {
 /// This separates a client that JSON-encoded a valid value twice from one that
 /// produced malformed JSON. A parser error names only the failure and its
 /// position, so it is safe to repeat.
-fn describe_encoded_string(text: &str) -> String {
+fn describe_encoded_string(text: &str, expected: &[jsonschema::JsonType]) -> String {
     match serde_json::from_str::<Value>(text) {
-        Ok(decoded) => format!(
-            "; the string contains a JSON-encoded {}, so send that {} itself instead of a string",
-            json_type_name(&decoded),
-            json_type_name(&decoded)
-        ),
+        Ok(decoded) => {
+            let decoded_type = json_type_name(&decoded);
+            let acceptable = expected.iter().any(|kind| kind.as_str() == decoded_type);
+            if acceptable {
+                format!(
+                    "; the string contains a JSON-encoded {decoded_type}, so send that \
+                     {decoded_type} itself instead of a string"
+                )
+            } else {
+                format!(
+                    "; the string contains a JSON-encoded {decoded_type}, which is not accepted either"
+                )
+            }
+        }
         Err(error) => format!("; the string is not valid JSON either ({error})"),
     }
 }
@@ -1011,16 +1015,6 @@ fn json_type_name(value: &Value) -> &'static str {
         Value::String(_) => "string",
         Value::Array(_) => "array",
         Value::Object(_) => "object",
-    }
-}
-
-fn bounded_name(name: &str) -> String {
-    if discovery::exceeds_chars(name, MAX_QUOTED_NAME_CHARS) {
-        let mut bounded: String = name.chars().take(MAX_QUOTED_NAME_CHARS).collect();
-        bounded.push('…');
-        bounded
-    } else {
-        name.to_string()
     }
 }
 
@@ -2466,32 +2460,30 @@ mod tests {
             .expect_err("unknown arguments must fail");
         assert_eq!(
             error.message,
-            "arguments do not match the tool schema: unexpected property `ignored`"
+            "arguments do not match the tool schema: 1 property is not in the schema"
         );
     }
 
     #[test]
-    fn schema_errors_bound_quoted_names_and_name_other_keywords() {
+    fn schema_errors_never_quote_caller_property_names() {
         let schema = json!({
             "type": "object",
             "properties": {"title": {"type": "string", "maxLength": 3}},
             "additionalProperties": false,
         });
         let validator = jsonschema::validator_for(&schema).expect("schema");
-        // Sorts first, so it is among the names quoted.
-        let long_name = format!("a{}", "n".repeat(MAX_QUOTED_NAME_CHARS + 10));
-        let instance = json!({long_name.clone(): 1, "b": 2, "c": 3, "d": 4});
+        // A credential pasted where a property name belongs.
+        let instance = json!({"hunter2-SENSITIVE": 1, "b": 2});
         let error = validator.iter_errors(&instance).next().expect("violation");
-        let message = describe_schema_error(&error);
-        assert!(
-            message.starts_with(": unexpected properties `"),
-            "{message}"
+        assert_eq!(
+            describe_schema_error(&error),
+            ": 2 properties are not in the schema"
         );
-        assert!(message.ends_with(" and 1 more"), "{message}");
-        assert!(!message.contains(&long_name), "{message}");
-        assert!(
-            message.contains(&format!("`a{}…`", "n".repeat(MAX_QUOTED_NAME_CHARS - 1))),
-            "{message}"
+        let instance = json!({"hunter2-SENSITIVE": 1});
+        let error = validator.iter_errors(&instance).next().expect("violation");
+        assert_eq!(
+            describe_schema_error(&error),
+            ": 1 property is not in the schema"
         );
 
         let instance = json!({"title": "SENSITIVE-TITLE"});
@@ -2937,6 +2929,20 @@ mod tests {
             "{}",
             error.message
         );
+        assert!(!error.message.contains("SENSITIVE-BODY-MARKER"));
+    }
+
+    #[tokio::test]
+    async fn lane_string_arguments_do_not_suggest_a_rejected_decoded_type() {
+        let error = mutate_lane_with_string_arguments(r#"["SENSITIVE-BODY-MARKER"]"#).await;
+        assert!(
+            error
+                .message
+                .contains("the string contains a JSON-encoded array, which is not accepted either"),
+            "{}",
+            error.message
+        );
+        assert!(!error.message.contains("send that"), "{}", error.message);
         assert!(!error.message.contains("SENSITIVE-BODY-MARKER"));
     }
 

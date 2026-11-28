@@ -273,14 +273,19 @@ pub fn parse(arguments: Option<Map<String, Value>>) -> Result<Arguments, &'stati
         .map_err(|_| "arguments do not match the repository bootstrap schema")
 }
 
-pub fn validate_input(arguments: &Map<String, Value>) -> Result<(), &'static str> {
+pub fn validate_input(arguments: &Map<String, Value>) -> Result<(), String> {
     let schema = Value::Object(tool().input_schema.as_ref().clone());
     let validator = jsonschema::draft4::options()
         .build(&schema)
-        .map_err(|_| "repository bootstrap schema is invalid")?;
+        .map_err(|_| "repository bootstrap schema is invalid".to_string())?;
     validator
         .validate(&Value::Object(arguments.clone()))
-        .map_err(|_| "arguments do not match the repository bootstrap schema")
+        .map_err(|error| {
+            format!(
+                "arguments do not match the repository bootstrap schema{}",
+                crate::describe_schema_error(&error)
+            )
+        })
 }
 
 pub fn validate(arguments: &Arguments) -> Result<(), &'static str> {
@@ -1578,7 +1583,7 @@ mod tests {
         .clone();
         assert_eq!(
             validate_input(&duplicate_topics),
-            Err("arguments do not match the repository bootstrap schema")
+            Err("arguments do not match the repository bootstrap schema at /topics: violates `uniqueItems`".to_string())
         );
 
         let rename = json!({
@@ -1592,7 +1597,7 @@ mod tests {
         .clone();
         assert_eq!(
             validate_input(&rename),
-            Err("arguments do not match the repository bootstrap schema")
+            Err("arguments do not match the repository bootstrap schema at /settings: 1 property is not in the schema".to_string())
         );
 
         let incomplete_hook = json!({
@@ -1609,7 +1614,7 @@ mod tests {
         .clone();
         assert_eq!(
             validate_input(&incomplete_hook),
-            Err("arguments do not match the repository bootstrap schema")
+            Err("arguments do not match the repository bootstrap schema at /hooks/0/config: missing required property `content_type`".to_string())
         );
 
         let body_field_dot_segments = parsed(&json!({

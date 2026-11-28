@@ -294,12 +294,13 @@ directly tested discovery defects, not a claim of a cheaper replacement surface.
 ## Argument errors describe shape, never values
 
 A rejected call names where its arguments fail and how: the expected and
-received JSON types, a missing required property, an unexpected property name,
-or the violated schema keyword. Hand-written tools derive this from their
-published input schema when deserialization fails, and catalog operations from
-their generated schema. Deserializer and validator messages are not surfaced,
-because they quote the offending value, which may be a credential or a whole
-comment body.
+received JSON types, a missing required property, how many properties are not in
+the schema, or the violated schema keyword. Hand-written tools derive this from
+their published input schema when deserialization fails, and catalog operations
+from their generated schema. Deserializer and validator messages are not
+surfaced, because they quote the offending value, which may be a credential or a
+whole comment body. Unexpected property names are counted rather than quoted for
+the same reason: a misplaced credential can arrive as a property name.
 
 A string sent where an object or array is expected is still rejected, even when
 it decodes cleanly. Decoding it would hide client encoding bugs and create a
