@@ -49,9 +49,10 @@ the sensitivity flag of the original result.
 
 ## Pagination
 
-- Page numbers come only from `Link` headers that point at the same server and
-  endpoint. Links never decide where a request is sent. An unknown total stays
-  unknown, even for a short page.
+- The next page number comes from a `Link` header that points at the same
+  server and endpoint, or, when there is no such link, from Gitea's
+  `X-HasMore: true` header. Links never decide where a request is sent. An
+  unknown total stays unknown, even for a short page.
 - Bootstrap's token lookup reads pages until it finds a match or an empty page.
   An incomplete list never allows a new token to be created.
 
