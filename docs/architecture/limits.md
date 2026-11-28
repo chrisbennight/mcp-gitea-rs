@@ -49,10 +49,11 @@ the sensitivity flag of the original result.
 
 ## Pagination
 
-- The next page number comes from the `rel="next"` `Link` header, but only if
-  every `Link` entry is valid: same server and endpoint, one page number, and a
-  next page after the current one. Otherwise all links are ignored, and
-  `X-HasMore: true` from Gitea means the next page is the current page plus one. Links never decide where a request is sent. An
+- The next page number comes from the `rel="next"` entry of the `Link` header.
+  The whole header is ignored if any entry points at a different server or
+  endpoint, or if the `next` entry does not point past the current page. When
+  there is no usable `next` entry, `X-HasMore: true` from Gitea means the next
+  page is the current page plus one. Links never decide where a request is sent. An
   unknown total stays unknown, even for a short page.
 - Bootstrap's token lookup reads pages until it finds a match or an empty page.
   An incomplete list never allows a new token to be created.
