@@ -714,9 +714,9 @@ fn describe_tool() -> Tool {
         Cow::Borrowed(
             "Describe one catalog operation by operation name or upstream operation id, or \
              one of this server's tools by tool name. Deprecated operations, which no listing \
-             carries, remain callable by exact name and can be described. Detail `summary` gives the contract without the \
-             schema; `full` (the default) includes the exact input schema the operation \
-             validates against. An unknown name returns the nearest registered names. \
+             carries, remain callable by exact name and can be described. Detail `summary` \
+             gives the contract without the schema; `full` (the default) includes the exact \
+             input schema the named operation or tool validates against. An unknown name returns the nearest registered names. \
              Read-only, local to the server.",
         ),
         Arc::new(json_object_schema(
