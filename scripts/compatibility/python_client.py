@@ -7,6 +7,15 @@ from mcp import Client, ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
 
+def check_schemas(tools):
+    names = {tool.name for tool in tools.tools}
+    assert {"api_read", "catalog_search", "access_token_create"} <= names
+    for tool in tools.tools:
+        schema = tool.input_schema
+        assert schema["type"] == "object"
+        assert not ({"oneOf", "anyOf", "allOf"} & schema.keys())
+
+
 async def main():
     session_ids = []
 
@@ -23,13 +32,7 @@ async def main():
         async with streamable_http_client(os.environ["MCP_TEST_URL"], http_client=http) as streams:
             async with ClientSession(*streams, read_timeout_seconds=10) as session:
                 initialized = await session.initialize()
-                tools = await session.list_tools()
-                names = {tool.name for tool in tools.tools}
-                assert {"api_read", "catalog_search", "access_token_create"} <= names
-                for tool in tools.tools:
-                    schema = tool.input_schema
-                    assert schema["type"] == "object"
-                    assert not ({"oneOf", "anyOf", "allOf"} & schema.keys())
+                check_schemas(await session.list_tools())
                 version = await session.call_tool("server_version", {})
                 assert version.structured_content["version"] == "1.26.4"
                 found = await session.call_tool("catalog_search", {"query": "repository"})
@@ -84,8 +87,7 @@ async def sessionless():
 
         async with connect() as client:
             assert client.protocol_version == "2026-07-28"
-            tools = await client.list_tools()
-            assert {"api_read", "catalog_search", "access_token_create"} <= {t.name for t in tools.tools}
+            check_schemas(await client.list_tools())
             version = await client.call_tool("server_version", {})
             assert version.structured_content["version"] == "1.26.4"
             found = await client.call_tool("catalog_search", {"query": "repository"})

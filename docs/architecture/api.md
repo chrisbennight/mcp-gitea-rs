@@ -221,14 +221,17 @@ unsupported version is refused with the list of supported ones.
   requests carry `Mcp-Method` but no `Mcp-Name`, so a gateway cannot route
   them by name.
 
-Nothing the server keeps between requests depends on a session: stored results
-and file transfers belong to the authenticated caller.
+Nothing the server keeps between requests depends on a session. Stored results,
+and the download grants issued for them, belong to the authenticated caller. An
+upload grant is bound to its own single-use credential and reference, as
+described in [secret uploads](security.md#secret-uploads).
 
 The MCP library implements the 2026-07-28 rules, and the server does not
 override them:
 
-- A missing or mismatched header is refused with `-32020` and HTTP 400, and
-  missing request metadata with `-32602` and HTTP 400.
+- An unsupported revision is refused with `-32022`, HTTP 400 and the list of
+  supported revisions. A missing or mismatched header is refused with `-32020`
+  and HTTP 400, and missing request metadata with `-32602` and HTTP 400.
 - A method the server does not implement, such as `ping`, is refused with
   `-32601` and HTTP 404. Every other error, including an unknown tool and a
   busy server, is an ordinary JSON-RPC error with HTTP 200. Sessions keep

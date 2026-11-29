@@ -708,6 +708,99 @@ mod tests {
         i64,
     );
 
+    /// Sessionless requests that break the 2026-07-28 rules, built from a
+    /// valid `tools/call` request.
+    fn refusal_cases(call: &serde_json::Value) -> Vec<RefusalCase> {
+        let mut without_capabilities = sessionless_body(call);
+        without_capabilities["params"]["_meta"]
+            .as_object_mut()
+            .unwrap()
+            .remove("io.modelcontextprotocol/clientCapabilities");
+        let mut without_version = sessionless_body(call);
+        without_version["params"]["_meta"]
+            .as_object_mut()
+            .unwrap()
+            .remove("io.modelcontextprotocol/protocolVersion");
+        let mut unsupported = sessionless_body(call);
+        unsupported["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"] =
+            "2099-01-01".into();
+        let unknown_tool = serde_json::json!({"jsonrpc":"2.0", "id":1, "method":"tools/call", "params":{"name":"no_such_tool", "arguments":{}}});
+        let ping = serde_json::json!({"jsonrpc":"2.0", "id":1, "method":"ping", "params":{}});
+        vec![
+            (
+                "Mcp-Name differs from the tool",
+                sessionless_body(call),
+                &[("mcp-name", Some("api_admin"))],
+                StatusCode::BAD_REQUEST,
+                -32020,
+            ),
+            (
+                "Mcp-Name missing",
+                sessionless_body(call),
+                &[("mcp-name", None)],
+                StatusCode::BAD_REQUEST,
+                -32020,
+            ),
+            (
+                "Mcp-Method differs from the method",
+                sessionless_body(call),
+                &[("mcp-method", Some("tools/list"))],
+                StatusCode::BAD_REQUEST,
+                -32020,
+            ),
+            (
+                "Mcp-Method missing",
+                sessionless_body(call),
+                &[("mcp-method", None)],
+                StatusCode::BAD_REQUEST,
+                -32020,
+            ),
+            (
+                "protocol version header differs from the metadata",
+                sessionless_body(call),
+                &[("mcp-protocol-version", Some("2025-11-25"))],
+                StatusCode::BAD_REQUEST,
+                -32020,
+            ),
+            (
+                "protocol version missing from the metadata",
+                without_version,
+                &[],
+                StatusCode::BAD_REQUEST,
+                -32602,
+            ),
+            (
+                "client capabilities missing",
+                without_capabilities,
+                &[],
+                StatusCode::BAD_REQUEST,
+                -32602,
+            ),
+            (
+                "unsupported revision",
+                unsupported,
+                &[("mcp-protocol-version", Some("2099-01-01"))],
+                StatusCode::BAD_REQUEST,
+                -32022,
+            ),
+            // An unknown tool is an ordinary error, not a missing method.
+            (
+                "unknown tool",
+                sessionless_body(&unknown_tool),
+                &[],
+                StatusCode::OK,
+                -32602,
+            ),
+            (
+                "method removed in 2026-07-28",
+                sessionless_body(&ping),
+                &[],
+                StatusCode::NOT_FOUND,
+                -32601,
+            ),
+        ]
+    }
+
     #[tokio::test]
     async fn handshake_and_sessionless_protocol_versions_share_one_endpoint() {
         let settings = test_settings(None);
@@ -778,69 +871,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(rpc_json(response).await["result"]["isError"], false);
 
-        let mut without_capabilities = sessionless_body(&call);
-        without_capabilities["params"]["_meta"]
-            .as_object_mut()
-            .unwrap()
-            .remove("io.modelcontextprotocol/clientCapabilities");
-        let mut unsupported = sessionless_body(&call);
-        unsupported["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"] =
-            "2099-01-01".into();
-        let unknown_tool = serde_json::json!({"jsonrpc":"2.0", "id":1, "method":"tools/call", "params":{"name":"no_such_tool", "arguments":{}}});
-        let ping = serde_json::json!({"jsonrpc":"2.0", "id":1, "method":"ping", "params":{}});
-        let cases: [RefusalCase; 7] = [
-            (
-                "Mcp-Name differs from the tool",
-                sessionless_body(&call),
-                &[("mcp-name", Some("api_admin"))],
-                StatusCode::BAD_REQUEST,
-                -32020,
-            ),
-            (
-                "Mcp-Name missing",
-                sessionless_body(&call),
-                &[("mcp-name", None)],
-                StatusCode::BAD_REQUEST,
-                -32020,
-            ),
-            (
-                "Mcp-Method differs from the method",
-                sessionless_body(&call),
-                &[("mcp-method", Some("tools/list"))],
-                StatusCode::BAD_REQUEST,
-                -32020,
-            ),
-            (
-                "client capabilities missing",
-                without_capabilities,
-                &[],
-                StatusCode::BAD_REQUEST,
-                -32602,
-            ),
-            (
-                "unsupported revision",
-                unsupported,
-                &[("mcp-protocol-version", Some("2099-01-01"))],
-                StatusCode::BAD_REQUEST,
-                -32022,
-            ),
-            // An unknown tool is an ordinary error, not a missing method.
-            (
-                "unknown tool",
-                sessionless_body(&unknown_tool),
-                &[],
-                StatusCode::OK,
-                -32602,
-            ),
-            (
-                "method removed in 2026-07-28",
-                sessionless_body(&ping),
-                &[],
-                StatusCode::NOT_FOUND,
-                -32601,
-            ),
-        ];
-        for (case, body, changes, status, code) in cases {
+        for (case, body, changes, status, code) in refusal_cases(&call) {
             let mut request = sessionless_request_from_body(&body);
             for (name, value) in changes {
                 match value {
