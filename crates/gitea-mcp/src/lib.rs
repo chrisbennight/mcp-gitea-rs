@@ -746,10 +746,10 @@ impl GiteaMcp {
         &self,
         raw_arguments: Option<Map<String, Value>>,
     ) -> Result<CallToolResult, McpError> {
-        let raw_arguments = raw_arguments.unwrap_or_default();
-        bootstrap::validate_input(&raw_arguments)
+        let instance = Value::Object(raw_arguments.unwrap_or_default());
+        bootstrap::validate_input(&instance)
             .map_err(|message| McpError::invalid_params(message, None))?;
-        let arguments = bootstrap::parse(Some(raw_arguments))
+        let arguments = bootstrap::parse(instance)
             .map_err(|message| McpError::invalid_params(message, None))?;
         bootstrap::validate(&arguments)
             .map_err(|message| McpError::invalid_params(message, None))?;
@@ -805,7 +805,7 @@ impl GiteaMcp {
         // Validate the durable target before spending the single-use file
         // reference. The placeholder has the same schema shape as the secret,
         // while keeping the credential out of validation errors.
-        validate_arguments(operation, &operation_arguments)?;
+        let operation_arguments = validate_arguments(operation, operation_arguments)?;
         let files = self.files.as_ref().ok_or_else(|| {
             McpError::internal_error("repository secret file uploads are not configured", None)
         })?;
@@ -837,10 +837,10 @@ impl GiteaMcp {
         refuse_misnamed_fields(params.arguments.as_ref(), lanes::MISNAMED_FIELDS)?;
         let arguments = parse_arguments::<lanes::LaneArguments>(&params.name, params.arguments)?;
         let operation = lanes::resolve(lane, &arguments)?;
-        validate_arguments(operation, &arguments.arguments)?;
+        let operation_arguments = validate_arguments(operation, arguments.arguments)?;
         let response = self
             .client
-            .execute_operation(operation, arguments.arguments)
+            .execute_operation(operation, operation_arguments)
             .await;
         let response = match response {
             Ok(response) => response,
@@ -1020,6 +1020,8 @@ fn rewrite_whole_number(value: &mut Value) {
 pub(crate) fn compile_schema(
     schema: &Value,
 ) -> Result<jsonschema::Validator, jsonschema::ValidationError<'static>> {
+    #[cfg(test)]
+    tests::COMPILATIONS_ON_THIS_THREAD.with(|count| count.set(count.get() + 1));
     jsonschema::draft202012::options()
         .should_validate_formats(true)
         .build(schema)
@@ -1034,6 +1036,10 @@ pub(crate) fn compile_schema(
 /// message quotes the offending value, which may be a credential or a whole
 /// comment body, so it is never surfaced; when the deserializer is stricter
 /// than the schema, the refusal is the generic one.
+///
+/// The arguments are read from the owned value, which moves their strings into
+/// `T`; reading from a reference would copy every string, and arguments can be
+/// megabytes long.
 fn parse_arguments<T>(tool: &str, arguments: Option<Map<String, Value>>) -> Result<T, McpError>
 where
     T: for<'de> Deserialize<'de>,
@@ -1045,7 +1051,7 @@ where
             None,
         ));
     }
-    T::deserialize(&instance)
+    T::deserialize(instance)
         .map_err(|_| McpError::invalid_params("arguments do not match the tool schema", None))
 }
 
@@ -1054,6 +1060,13 @@ where
 /// Returns `None` when the tool is not published or the arguments satisfy its
 /// schema.
 fn published_schema_violation(tool: &str, instance: &Value) -> Option<String> {
+    let error = published_validator(tool)?.iter_errors(instance).next()?;
+    Some(describe_schema_error(&error))
+}
+
+/// The compiled validator for `tool`'s published input schema, or `None` when
+/// no tool of that name is published.
+pub(crate) fn published_validator(tool: &str) -> Option<&'static jsonschema::Validator> {
     // Published schemas are immutable per build, so each compiles once, on
     // first use. A schema that does not compile is a defect in this build, not
     // a caller error, and skipping it would silently drop the check that keeps
@@ -1072,8 +1085,7 @@ fn published_schema_violation(tool: &str, instance: &Value) -> Option<String> {
                 })
                 .collect()
         });
-    let error = VALIDATORS.get(tool)?.iter_errors(instance).next()?;
-    Some(describe_schema_error(&error))
+    VALIDATORS.get(tool)
 }
 
 /// Explain a schema violation by its location and kind, never by its value.
@@ -2436,12 +2448,17 @@ pub(crate) fn generated_output_schema() -> Map<String, Value> {
     ])
 }
 
+/// Check an operation's arguments against its generated schema and hand them
+/// back for the request.
+///
+/// The checker reads a JSON value, so the map is moved into one and back out
+/// instead of being cloned: arguments can be megabytes long.
 fn validate_arguments(
     operation: &'static OperationSpec,
-    arguments: &Map<String, Value>,
-) -> Result<(), McpError> {
+    arguments: Map<String, Value>,
+) -> Result<Map<String, Value>, McpError> {
     let validator = operation_validator(operation)?;
-    let instance = Value::Object(arguments.clone());
+    let instance = Value::Object(arguments);
     validator.validate(&instance).map_err(|error| {
         McpError::invalid_params(
             format!(
@@ -2450,7 +2467,14 @@ fn validate_arguments(
             ),
             None,
         )
-    })
+    })?;
+    match instance {
+        Value::Object(arguments) => Ok(arguments),
+        _ => Err(McpError::internal_error(
+            "validated arguments are no longer an object",
+            None,
+        )),
+    }
 }
 
 /// Only generated contracts are cached; validation instances remain request-local.
@@ -2616,6 +2640,40 @@ mod tests {
 
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    thread_local! {
+        /// How many schemas `compile_schema` has compiled on this thread. Tests
+        /// run on many threads at once, so a per-thread count lets one test see
+        /// only its own compilations.
+        pub(crate) static COMPILATIONS_ON_THIS_THREAD: std::cell::Cell<usize> =
+            const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn a_large_argument_reaches_the_request_without_being_copied() {
+        let body = "x".repeat(1024 * 1024);
+        let arguments = Map::from_iter([
+            ("operation_id".to_string(), json!("issue.create_issue")),
+            (
+                "arguments".to_string(),
+                json!({"owner": "alice", "repo": "demo", "body": {"title": "t", "body": body}}),
+            ),
+        ]);
+        // `json!` copies what it embeds, so the address is taken from the
+        // finished arguments, as the server receives them.
+        let address = arguments["arguments"]["body"]["body"]
+            .as_str()
+            .expect("body text")
+            .as_ptr();
+        let parsed =
+            parse_arguments::<lanes::LaneArguments>(lanes::MUTATE_TOOL, Some(arguments)).unwrap();
+        let operation = lanes::resolve(lanes::Lane::Mutate, &parsed).unwrap();
+        let request = validate_arguments(operation, parsed.arguments).unwrap();
+        let Some(Value::String(sent)) = request["body"].get("body") else {
+            panic!("the body text is missing from the request arguments");
+        };
+        assert_eq!(sent.as_ptr(), address, "the body text was copied");
+    }
 
     fn small_policy(ceiling: usize) -> LargeContentPolicy {
         LargeContentPolicy {
@@ -2839,14 +2897,17 @@ mod tests {
             .as_object()
             .unwrap()
             .clone();
-        assert!(validate_arguments(operation, &valid).is_ok());
+        assert_eq!(
+            validate_arguments(operation, valid.clone()),
+            Ok(valid.clone())
+        );
         let invalid = json!({"owner":"fixture","repo":"fixture","unexpected":"synthetic-secret"})
             .as_object()
             .unwrap()
             .clone();
-        let error = validate_arguments(operation, &invalid).unwrap_err();
+        let error = validate_arguments(operation, invalid).unwrap_err();
         assert!(!error.to_string().contains("synthetic-secret"));
-        assert!(validate_arguments(operation, &valid).is_ok());
+        assert_eq!(validate_arguments(operation, valid.clone()), Ok(valid));
     }
 
     #[test]

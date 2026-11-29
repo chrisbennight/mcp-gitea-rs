@@ -316,23 +316,26 @@ fn access_token_schema() -> Value {
     })
 }
 
-pub fn parse(arguments: Option<Map<String, Value>>) -> Result<Arguments, &'static str> {
-    serde_json::from_value(Value::Object(arguments.unwrap_or_default()))
+/// Read checked arguments, moving their strings rather than copying them.
+pub fn parse(arguments: Value) -> Result<Arguments, &'static str> {
+    serde_json::from_value(arguments)
         .map_err(|_| "arguments do not match the repository bootstrap schema")
 }
 
-pub fn validate_input(arguments: &Map<String, Value>) -> Result<(), String> {
-    let schema = Value::Object(tool().input_schema.as_ref().clone());
-    let validator = crate::compile_schema(&schema)
-        .map_err(|_| "repository bootstrap schema is invalid".to_string())?;
-    validator
-        .validate(&Value::Object(arguments.clone()))
-        .map_err(|error| {
-            format!(
-                "arguments do not match the repository bootstrap schema{}",
-                crate::describe_schema_error(&error)
-            )
-        })
+/// Check arguments against the published bootstrap schema.
+///
+/// The validator is the one compiled once for the published tool list; a test
+/// proves publication leaves this schema unchanged, so it is the schema this
+/// tool has always been checked against.
+pub fn validate_input(arguments: &Value) -> Result<(), String> {
+    let validator = crate::published_validator(TOOL_NAME)
+        .ok_or_else(|| "repository bootstrap schema is invalid".to_string())?;
+    validator.validate(arguments).map_err(|error| {
+        format!(
+            "arguments do not match the repository bootstrap schema{}",
+            crate::describe_schema_error(&error)
+        )
+    })
 }
 
 pub fn validate(arguments: &Arguments) -> Result<(), &'static str> {
@@ -1311,9 +1314,10 @@ fn validate_operation(
 ) -> Result<(), &'static str> {
     let operation =
         exposed_operation_by_id(operation_id).ok_or("bootstrap operation is missing")?;
-    let schema = Value::Object(operation.input_schema.clone());
-    let validator =
-        crate::compile_schema(&schema).map_err(|_| "bootstrap operation schema is invalid")?;
+    // The cached validator, shared with the API tools: one bootstrap call can
+    // check hundreds of declarations against the same few operations.
+    let validator = crate::operation_validator(operation)
+        .map_err(|_| "bootstrap operation schema is invalid")?;
     validator
         .validate(&Value::Object(arguments))
         .map_err(|_| "bootstrap declaration does not match a Gitea operation")
@@ -1614,6 +1618,51 @@ mod tests {
     }
 
     #[test]
+    fn the_published_bootstrap_schema_is_the_schema_its_arguments_are_checked_against() {
+        // `validate_input` uses the shared validator compiled from the published
+        // schema. Publication normalizes schemas for client portability; for
+        // bootstrap that normalization must change nothing, so sharing the
+        // validator cannot change what is accepted or how a refusal is worded.
+        let published = crate::GiteaMcp::list_tools_payload()
+            .tools
+            .into_iter()
+            .find(|tool| tool.name == TOOL_NAME)
+            .expect("bootstrap is published");
+        assert_eq!(published.input_schema, tool().input_schema);
+    }
+
+    #[test]
+    fn checking_a_declaration_again_compiles_no_validator() {
+        let declaration = json!({
+            "owner": "acme",
+            "owner_kind": "organization",
+            "repository": {"name": "widget"},
+            "settings": {"description": "demo"},
+            "topics": ["mcp"],
+            "teams": ["developers", "reviewers"],
+            "collaborators": [
+                {"username": "alice", "permission": "write"},
+                {"username": "bob", "permission": "read"}
+            ],
+            "branch_protections": [
+                {"rule_name": "main", "required_approvals": 1},
+                {"rule_name": "release", "required_approvals": 2}
+            ]
+        });
+        let check = || {
+            validate_input(&declaration).expect("input");
+            let arguments = parse(declaration.clone()).expect("parse");
+            validate(&arguments).expect("declaration");
+        };
+        let compiled = || crate::tests::COMPILATIONS_ON_THIS_THREAD.with(std::cell::Cell::get);
+
+        check();
+        let after_first = compiled();
+        check();
+        assert_eq!(compiled(), after_first, "validators were compiled again");
+    }
+
+    #[test]
     fn branch_protection_numbers_outside_the_exact_json_range_are_refused() {
         let limit = crate::MAX_EXACT_JSON_INTEGER;
         let arguments = |field: &str, value: i64| {
@@ -1630,7 +1679,7 @@ mod tests {
         for field in ["priority", "required_approvals"] {
             for (value, rule) in [(limit + 1, "maximum"), (-limit - 1, "minimum")] {
                 assert_eq!(
-                    validate_input(&arguments(field, value)),
+                    validate_input(&Value::Object(arguments(field, value))),
                     Err(format!(
                         "arguments do not match the repository bootstrap schema at /branch_protections/0/{field}: violates `{rule}`"
                     ))
@@ -1638,7 +1687,7 @@ mod tests {
             }
             for value in [limit, -limit] {
                 assert_eq!(
-                    validate_input(&arguments(field, value)),
+                    validate_input(&Value::Object(arguments(field, value))),
                     Ok(()),
                     "{field} = {value}"
                 );
@@ -1648,17 +1697,12 @@ mod tests {
 
     #[test]
     fn declaration_validation_rejects_every_invalid_step_before_execution() {
-        let arguments = parse(Some(
-            json!({
-                "owner": "acme",
-                "owner_kind": "organization",
-                "repository": {"name": "widget", "private": true},
-                "collaborators": [{"username": "alice", "permission": "owner"}]
-            })
-            .as_object()
-            .expect("arguments")
-            .clone(),
-        ))
+        let arguments = parse(json!({
+            "owner": "acme",
+            "owner_kind": "organization",
+            "repository": {"name": "widget", "private": true},
+            "collaborators": [{"username": "alice", "permission": "owner"}]
+        }))
         .expect("parse");
         assert_eq!(
             validate(&arguments),
@@ -1699,7 +1743,7 @@ mod tests {
         .expect("arguments")
         .clone();
         assert_eq!(
-            validate_input(&duplicate_topics),
+            validate_input(&Value::Object(duplicate_topics)),
             Err("arguments do not match the repository bootstrap schema at /topics: violates `uniqueItems`".to_string())
         );
 
@@ -1713,7 +1757,7 @@ mod tests {
         .expect("arguments")
         .clone();
         assert_eq!(
-            validate_input(&rename),
+            validate_input(&Value::Object(rename)),
             Err("arguments do not match the repository bootstrap schema at /settings: 1 property is not in the schema".to_string())
         );
 
@@ -1730,7 +1774,7 @@ mod tests {
         .expect("arguments")
         .clone();
         assert_eq!(
-            validate_input(&incomplete_hook),
+            validate_input(&Value::Object(incomplete_hook)),
             Err("arguments do not match the repository bootstrap schema at /hooks/0/config: missing required property `content_type`".to_string())
         );
 
@@ -2547,7 +2591,7 @@ mod tests {
     }
 
     fn parsed(value: &Value) -> Arguments {
-        parse(Some(value.as_object().expect("arguments").clone())).expect("parse")
+        parse(value.clone()).expect("parse")
     }
 
     fn leak_json(value: &impl Serialize) -> &'static str {
