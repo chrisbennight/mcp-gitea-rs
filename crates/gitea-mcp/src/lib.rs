@@ -995,10 +995,11 @@ where
 /// Returns `None` when the tool is not published or the arguments satisfy its
 /// schema.
 fn published_schema_violation(tool: &str, instance: &Value) -> Option<String> {
-    // Published schemas are immutable per build, so each compiles once. A
-    // schema that does not compile is a defect in this build, not a caller
-    // error, and skipping it would silently drop the check that keeps a `null`
-    // from reading as an omitted field, so it stops the server instead.
+    // Published schemas are immutable per build, so each compiles once, on
+    // first use. A schema that does not compile is a defect in this build, not
+    // a caller error, and skipping it would silently drop the check that keeps
+    // a `null` from reading as an omitted field, so the call panics instead.
+    // A test compiles every published schema, so such a build fails CI.
     static VALIDATORS: LazyLock<std::collections::HashMap<String, jsonschema::Validator>> =
         LazyLock::new(|| {
             GiteaMcp::list_tools_payload()
