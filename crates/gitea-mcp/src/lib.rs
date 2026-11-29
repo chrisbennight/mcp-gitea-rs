@@ -668,7 +668,6 @@ impl GiteaMcp {
             return self.bound_value(ACCESS_TOKEN_LIST_TOOL, &json!(tokens), false);
         }
         if params.name == ACCESS_TOKEN_REVOKE_TOOL {
-            RevokeTokenArguments::reject_null_selectors(params.arguments.as_ref())?;
             let arguments = parse_arguments::<RevokeTokenArguments>(
                 ACCESS_TOKEN_REVOKE_TOOL,
                 params.arguments,
@@ -853,15 +852,6 @@ impl GiteaMcp {
         &self,
         arguments: Option<Map<String, Value>>,
     ) -> Result<CallToolResult, McpError> {
-        if arguments
-            .as_ref()
-            .is_some_and(|arguments| arguments.values().any(Value::is_null))
-        {
-            return Err(McpError::invalid_params(
-                "selection arguments cannot be null",
-                None,
-            ));
-        }
         let arguments = parse_arguments::<selection::Arguments>(selection::TOOL, arguments)?;
         arguments.validate()?;
         let resource = self
@@ -928,23 +918,12 @@ struct RevokeTokenArguments {
 }
 
 impl RevokeTokenArguments {
-    /// Refuse an explicitly null selector before it reads as an absent one.
+    /// Pick the single token the caller named.
     ///
-    /// `null` and an omitted field both deserialize to `None`, so without this
-    /// a call supplying two selectors would execute as a one-selector call and
-    /// revoke a token the caller never meant to single out. The published
-    /// schema types both fields, but nothing validates a hand-written tool's
-    /// arguments against that schema before dispatch, so the rule holds here.
-    fn reject_null_selectors(arguments: Option<&Map<String, Value>>) -> Result<(), McpError> {
-        if arguments.is_some_and(|arguments| arguments.values().any(Value::is_null)) {
-            return Err(McpError::invalid_params(
-                "provide exactly one token id or name",
-                None,
-            ));
-        }
-        Ok(())
-    }
-
+    /// `null` and an omitted field both deserialize to `None`, so a call that
+    /// names two selectors, one of them `null`, would read here as naming one.
+    /// [`parse_arguments`] prevents that: the published schema types both
+    /// fields, and a `null` is refused before the arguments reach this type.
     fn into_selector(self) -> Result<AccessTokenSelector, McpError> {
         TOKEN_ID_RANGE.reject_above_maximum("id", self.id)?;
         match (self.id, self.name) {
@@ -987,43 +966,49 @@ fn refuse_misnamed_fields(
     ))
 }
 
-/// Deserialize a hand-written tool's arguments.
+/// Check a hand-written tool's arguments against its published input schema,
+/// then deserialize them.
 ///
-/// A deserializer's own message quotes the offending value, which may be a
-/// credential or a whole comment body, so it is never surfaced. On failure the
-/// arguments are checked against the tool's published input schema instead,
-/// and the first violation is described by location and kind alone.
+/// The schema check comes first so that every refusal is explained the same
+/// way, by location and kind alone, and so that a `null` is refused as the
+/// wrong type rather than read as an omitted field. A deserializer's own
+/// message quotes the offending value, which may be a credential or a whole
+/// comment body, so it is never surfaced; when the deserializer is stricter
+/// than the schema, the refusal is the generic one.
 fn parse_arguments<T>(tool: &str, arguments: Option<Map<String, Value>>) -> Result<T, McpError>
 where
     T: for<'de> Deserialize<'de>,
 {
     let instance = Value::Object(arguments.unwrap_or_default());
-    T::deserialize(&instance).map_err(|_| {
-        let reason = published_schema_violation(tool, &instance).unwrap_or_default();
-        McpError::invalid_params(
+    if let Some(reason) = published_schema_violation(tool, &instance) {
+        return Err(McpError::invalid_params(
             format!("arguments do not match the tool schema{reason}"),
             None,
-        )
-    })
+        ));
+    }
+    T::deserialize(&instance)
+        .map_err(|_| McpError::invalid_params("arguments do not match the tool schema", None))
 }
 
 /// Describe the first way `instance` violates `tool`'s published input schema.
 ///
 /// Returns `None` when the tool is not published or the arguments satisfy its
-/// schema; the deserializer can be stricter than the schema, and in that case
-/// there is nothing more specific to say than the generic rejection.
+/// schema.
 fn published_schema_violation(tool: &str, instance: &Value) -> Option<String> {
-    // Published schemas are immutable per build, so each compiles once.
+    // Published schemas are immutable per build, so each compiles once. A
+    // schema that does not compile is a defect in this build, not a caller
+    // error, and skipping it would silently drop the check that keeps a `null`
+    // from reading as an omitted field, so it stops the server instead.
     static VALIDATORS: LazyLock<std::collections::HashMap<String, jsonschema::Validator>> =
         LazyLock::new(|| {
             GiteaMcp::list_tools_payload()
                 .tools
                 .iter()
-                .filter_map(|published| {
+                .map(|published| {
                     let schema = Value::Object(published.input_schema.as_ref().clone());
-                    jsonschema::validator_for(&schema)
-                        .ok()
-                        .map(|validator| (published.name.to_string(), validator))
+                    let validator = jsonschema::validator_for(&schema)
+                        .expect("every published input schema compiles");
+                    (published.name.to_string(), validator)
                 })
                 .collect()
         });
@@ -4678,53 +4663,87 @@ mod tests {
     async fn revoking_without_exactly_one_selector_is_refused() {
         // The published schema names `id` and `name` as optional and does not
         // state the choice between them, so a call carrying both or neither is
-        // refused only here. A `null` counts as supplied: it would otherwise
-        // deserialize to the same `None` an omitted field produces, and a
-        // two-selector call would execute as a one-selector call. No upstream
-        // is contacted: every case is settled before a request is built, which
-        // is why this needs no listener.
-        let client = Arc::new(
-            GiteaClient::new(
-                "https://gitea.example.test",
-                "test-token",
-                Duration::from_secs(1),
-            )
-            .expect("client"),
-        );
-        let token_client = Arc::new(
-            TokenLifecycleClient::new(
-                "https://gitea.example.test",
-                "token-user",
-                "token-password",
-                Duration::from_secs(1),
-            )
-            .expect("token client"),
-        );
-        let mcp = GiteaMcp::new(client, token_client);
-
-        for arguments in [
-            Map::from_iter([
-                ("id".to_string(), json!(9)),
-                ("name".to_string(), json!("repo-agent")),
-            ]),
-            Map::from_iter([]),
-            Map::from_iter([
-                ("id".to_string(), Value::Null),
-                ("name".to_string(), json!("repo-agent")),
-            ]),
-            Map::from_iter([
-                ("id".to_string(), json!(9)),
-                ("name".to_string(), Value::Null),
-            ]),
-            Map::from_iter([("id".to_string(), Value::Null)]),
+        // refused in code. A `null` is refused by the schema check as the wrong
+        // type: read into the Rust type it would be the same `None` an omitted
+        // field produces, and a two-selector call would execute as a
+        // one-selector call. Each refusal is the server's own explanation, not
+        // a failed request: the Gitea host here does not exist.
+        let exactly_one = "provide exactly one token id or name";
+        let null_id =
+            "arguments do not match the tool schema at /id: expected integer, received null";
+        let null_name =
+            "arguments do not match the tool schema at /name: expected string, received null";
+        for (arguments, expected) in [
+            (json!({"id": 9, "name": "repo-agent"}), exactly_one),
+            (json!({}), exactly_one),
+            (json!({"id": null, "name": "repo-agent"}), null_id),
+            (json!({"id": 9, "name": null}), null_name),
+            (json!({"id": null}), null_id),
         ] {
-            let error = mcp
+            let Value::Object(arguments) = arguments else {
+                unreachable!("object literal")
+            };
+            let error = offline_mcp()
                 .invoke_tool(
                     CallToolRequestParams::new(ACCESS_TOKEN_REVOKE_TOOL).with_arguments(arguments),
                 )
                 .await
-                .expect_rejection("exactly one selector is required");
-            assert_eq!(error, "provide exactly one token id or name");
+                .expect_rejection("an ambiguous selection is refused");
+            assert_eq!(error, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn hand_written_arguments_are_checked_against_the_schema_first() {
+        // A null on a field the tool does not have is an unknown field, and a
+        // null on a field it has is the wrong type; neither is a special
+        // null-value refusal.
+        for (arguments, expected) in [
+            (
+                json!({"uri": "gitea-result:/x", "mode": "text", "unexpected": null}),
+                "arguments do not match the tool schema: 1 property is not in the schema",
+            ),
+            (
+                json!({"uri": "gitea-result:/x", "mode": "text", "limit": null}),
+                "arguments do not match the tool schema at /limit: expected integer, received null",
+            ),
+        ] {
+            let Value::Object(arguments) = arguments else {
+                unreachable!("object literal")
+            };
+            let error = offline_mcp()
+                .invoke_tool(CallToolRequestParams::new(selection::TOOL).with_arguments(arguments))
+                .await
+                .expect_rejection("selection arguments are refused by the schema");
+            assert_eq!(error, expected);
+        }
+
+        // The Rust type accepts page 0; the published minimum is 1. Checking
+        // the schema first refuses it before any request to Gitea is built.
+        let error = offline_mcp()
+            .invoke_tool(
+                CallToolRequestParams::new(ACCESS_TOKEN_LIST_TOOL)
+                    .with_arguments(Map::from_iter([("page".to_string(), json!(0))])),
+            )
+            .await
+            .expect_rejection("page 0 is below the published minimum");
+        assert_eq!(
+            error,
+            "arguments do not match the tool schema at /page: violates `minimum`"
+        );
+    }
+
+    #[test]
+    fn every_published_tool_refuses_unknown_and_null_arguments() {
+        // The schema check is what keeps a null from reading as an omitted
+        // field, so every published tool must have a schema that runs.
+        let unknown_null = json!({"unexpected": null});
+        for tool in GiteaMcp::list_tools_payload().tools {
+            assert!(
+                published_schema_violation(&tool.name, &unknown_null).is_some(),
+                "{}",
+                tool.name
+            );
         }
     }
 

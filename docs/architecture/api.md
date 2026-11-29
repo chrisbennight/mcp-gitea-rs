@@ -75,6 +75,13 @@ hand-written tool's domain is stated in code (`hand_written_domain` in
   for this. See [Number ranges](#number-ranges).
 - Each API tool call is checked against the operation's generated schema before
   anything is sent to Gitea.
+- Every hand-written tool's arguments are checked against its published schema
+  before they are read. A `null` is therefore refused as the wrong type rather
+  than read as an omitted field. Two checks with more specific messages run
+  before the schema check: `server_version` refuses any argument, and the
+  misnamed-field refusals below name the field to use. Rules the schema does
+  not state, such as "exactly one of `id` or `name`" for
+  `access_token_revoke`, are checked after it.
 - `catalog_describe` and the API tools accept exactly the fields their
   published schemas list. A call that uses `name`, `operation`, or `tool` in
   place of `operation_id` is refused with the field to use instead, and so is
@@ -138,12 +145,10 @@ reach the end of every stored result. A library caller that configures a larger
 per-result limit can read the rest of a larger result through `resources/read`
 or a download.
 
-Most hand-written tools read arguments into Rust types before the schema is
-consulted, and the Rust types allow larger values, so each maximum is also
-checked in code. A value above it is refused the same way as a schema
-violation, for example ``at /page: violates `maximum` ``. `repository_bootstrap`
-checks its arguments against its schema first, so its ranges need no separate
-check.
+Hand-written tools check their arguments against the schema before reading
+them, so a value outside a range is refused with its location, for example
+``at /page: violates `minimum` ``. The Rust types allow larger values, so some
+maximums are also checked again in code.
 
 ## Rejected arguments
 
