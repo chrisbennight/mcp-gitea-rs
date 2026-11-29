@@ -14,7 +14,7 @@ From the repository root, prepare isolated clients:
 python3 -m venv /tmp/gitea-mcp-python-client
 /tmp/gitea-mcp-python-client/bin/pip install 'mcp==2.2.0'
 npm install --prefix /tmp/gitea-mcp-typescript-client --ignore-scripts \
-  --no-audit --no-fund '@modelcontextprotocol/sdk@1.30.0'
+  --no-audit --no-fund '@modelcontextprotocol/client@2.4.0'
 cp scripts/compatibility/typescript.mjs /tmp/gitea-mcp-typescript-client/
 /tmp/gitea-mcp-python-client/bin/python scripts/compatibility/run.py \
   mcp-gitea-rs:dev \
@@ -29,10 +29,14 @@ installed package versions when comparing results across environments. Do not
 point the client scripts at production systems: their expected responses belong
 to this fixture.
 
-The fixture checks PAT-only startup, rejection of unauthenticated MCP requests,
-initialization, tool input schemas, catalog discovery, authenticated upstream
-reads, large-result contents, and retrieval across sessions sharing an operator bearer.
-The Python check also verifies that a terminated session subsequently gets 404.
+The fixture checks PAT-only startup and rejection of unauthenticated MCP
+requests. Each client then runs twice: once with the `initialize` handshake
+(protocol 2025-11-25, in a session) and once on protocol 2026-07-28 (no
+session). Each run checks tool input schemas, catalog discovery, authenticated
+upstream reads, large-result contents, and retrieval of a stored result from a
+second client sharing the operator bearer. The Python check also verifies that a
+terminated session subsequently gets 404, and that the 2026-07-28 run never
+receives a session ID.
 It does not claim exhaustive protocol conformance, GUI-client integration,
 OAuth support, browser transport support, or generic file-upload support.
 

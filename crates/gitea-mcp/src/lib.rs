@@ -207,7 +207,10 @@ impl GiteaMcp {
         Self::with_large_content_policy(client, token_client, LargeContentPolicy::default())
     }
 
-    /// A transport session under the same authenticated identity boundary.
+    /// The handler for one transport session, or for one request under
+    /// protocol 2026-07-28, which has no sessions. Under that revision this
+    /// runs on every request, so it must only clone shared handles; anything
+    /// that must outlive a request belongs to the authenticated caller.
     /// Retained payloads survive session closure until expiry or eviction.
     #[must_use]
     pub fn new_session(&self) -> Self {
@@ -2436,22 +2439,15 @@ impl ServerHandler for GiteaMcp {
         .with_instructions(server_instructions())
     }
 
-    /// Only protocol versions that open with `initialize`.
+    /// Every protocol version up to and including 2026-07-28.
     ///
-    /// Later revisions drop the handshake and change the request model: every
-    /// request carries its own protocol metadata and is served without a
-    /// session. The server and its documented client compatibility are verified
-    /// against the handshake revisions only, so serving a later revision is a
-    /// deliberate protocol change rather than a side effect of the SDK version.
+    /// Versions through 2025-11-25 open with `initialize` and are served in a
+    /// session. 2026-07-28 drops the handshake: each request carries its own
+    /// protocol metadata and is served without a session. The ceiling is
+    /// explicit so that an SDK upgrade cannot start serving a newer revision
+    /// before the server and its client compatibility are verified against it.
     fn supported_protocol_versions(&self) -> std::borrow::Cow<'static, [ProtocolVersion]> {
-        static VERSIONS: LazyLock<Vec<ProtocolVersion>> = LazyLock::new(|| {
-            ProtocolVersion::KNOWN_VERSIONS
-                .iter()
-                .filter(|version| version.has_initialize())
-                .cloned()
-                .collect()
-        });
-        std::borrow::Cow::Borrowed(VERSIONS.as_slice())
+        std::borrow::Cow::Borrowed(ProtocolVersion::known_up_to(&ProtocolVersion::V_2026_07_28))
     }
 
     async fn list_tools(

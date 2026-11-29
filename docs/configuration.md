@@ -67,7 +67,8 @@ does not replace bearer authentication or the Host allowlist, and does not add
 CORS support. Native clients can omit Origin.
 
 The HTTP admission limit bounds body buffering through response construction;
-an independent execution limit is shared across all MCP sessions and held while
+an independent execution limit is shared across all MCP sessions and sessionless
+requests and held while
 tools and workflows run and construct their results. Resource reads use the same
 execution capacity. Excess admission receives HTTP 503; excess MCP execution
 receives `gitea_execution_busy` with `outcome: not_sent`. Admission and execution

@@ -52,7 +52,8 @@ amd64 and the pinned upstream is Gitea 1.26.4.
 
 You need Docker, Python 3 for the bearer-generation step below, a reachable
 Gitea instance, a service PAT, and an MCP client supporting Streamable HTTP,
-custom Authorization headers, and MCP sessions. See [tested clients](docs/clients.md).
+custom Authorization headers, and either MCP sessions or MCP protocol 2026-07-28.
+See [tested clients](docs/clients.md).
 The first build downloads public dependencies and can take several minutes.
 
 ### Build and configure
