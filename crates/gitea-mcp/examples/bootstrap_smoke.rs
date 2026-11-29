@@ -110,6 +110,7 @@ async fn verify_workflows(
     create_organization_fixture(mcp).await?;
     let (agent_id, agent_mcp) =
         verify_complete_bootstrap(base_url, mcp, token_client, primary_key).await?;
+    verify_whole_numbers(mcp).await?;
     verify_repository_race(base_url, service_token, token_client).await?;
     let conflict_id = verify_compensated_failure(mcp, token_client, failure_key).await?;
     token_client
@@ -219,6 +220,90 @@ async fn verify_complete_bootstrap(
         return Err("adoption retry recreated a repository or token".to_string());
     }
     Ok((agent_id, agent_mcp))
+}
+
+/// Send whole numbers written with a fraction, as some models write them, in a
+/// JSON body, a query and a path. Gitea refuses `1.0` in a JSON body and reads
+/// it as `0` in a query or path parameter, so each call only gives the right
+/// answer if the server sent an integer.
+async fn verify_whole_numbers(mcp: &GiteaMcp) -> Result<(), String> {
+    const MILESTONE: &str = "whole-numbers";
+    let repository = |extra: Value| -> Result<Map<String, Value>, String> {
+        let mut arguments = object(json!({"owner": ORGANIZATION, "repo": "complete"}))?;
+        arguments.extend(object(extra)?);
+        Ok(arguments)
+    };
+    let milestone = invoke_success(
+        mcp,
+        "issue.create_milestone",
+        repository(json!({"body": {"title": MILESTONE}}))?,
+    )
+    .await?;
+    let milestone_id = milestone["data"]["id"]
+        .as_i64()
+        .ok_or_else(|| "milestone result has no identifier".to_string())?;
+    let mut issue_numbers = Vec::new();
+    for title in ["whole-number-first", "whole-number-second"] {
+        #[allow(clippy::cast_precision_loss)]
+        let created = invoke_success(
+            mcp,
+            "issue.create_issue",
+            repository(json!({"body": {"title": title, "milestone": milestone_id as f64}}))?,
+        )
+        .await
+        .map_err(|error| format!("JSON body with a whole number written as 1.0: {error}"))?;
+        if created["data"]["milestone"]["id"].as_i64() != Some(milestone_id) {
+            return Err("JSON body whole number did not set the milestone".to_string());
+        }
+        issue_numbers.push(
+            created["data"]["number"]
+                .as_i64()
+                .ok_or_else(|| "issue result has no number".to_string())?,
+        );
+    }
+
+    // Newest first: with one issue per page, page 2 holds the first issue.
+    // Gitea would read `limit=1.0` as 0 and `page=2.0` as page 1.
+    let listed = invoke_success(
+        mcp,
+        "issue.list_issues",
+        repository(json!({
+            "state": "all",
+            "type": "issues",
+            "milestones": MILESTONE,
+            "limit": 1.0,
+            "page": 2.0
+        }))?,
+    )
+    .await?;
+    let listed_numbers: Vec<i64> = listed["data"]
+        .as_array()
+        .map(|issues| {
+            issues
+                .iter()
+                .filter_map(|issue| issue["number"].as_i64())
+                .collect()
+        })
+        .unwrap_or_default();
+    if listed_numbers != issue_numbers[..1] {
+        return Err(format!(
+            "query whole numbers were misread: page 2 of 1 returned {listed_numbers:?}"
+        ));
+    }
+
+    // Gitea would read the path `/issues/<n>.0` as issue 0 and answer 404.
+    #[allow(clippy::cast_precision_loss)]
+    let fetched = invoke_success(
+        mcp,
+        "issue.get_issue",
+        repository(json!({"index": issue_numbers[0] as f64}))?,
+    )
+    .await
+    .map_err(|error| format!("path whole number written as 1.0: {error}"))?;
+    if fetched["data"]["number"].as_i64() != Some(issue_numbers[0]) {
+        return Err("path whole number fetched the wrong issue".to_string());
+    }
+    Ok(())
 }
 
 async fn verify_repository_race(

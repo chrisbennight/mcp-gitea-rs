@@ -383,7 +383,7 @@ mod tests {
             assert!(value["selection"]["next_offset"].is_number());
             assert_eq!(value["selection"]["unit"], "bytes");
             let schema = Value::Object((*tool().output_schema.unwrap()).clone());
-            assert!(jsonschema::validator_for(&schema).unwrap().is_valid(&value));
+            assert!(crate::compile_schema(&schema).unwrap().is_valid(&value));
         }
         let result = select(
             &resource,
@@ -471,6 +471,6 @@ mod tests {
         );
         assert_eq!(value["selection"]["next_offset"], 15);
         let schema = Value::Object((*tool().output_schema.unwrap()).clone());
-        assert!(jsonschema::validator_for(&schema).unwrap().is_valid(&value));
+        assert!(crate::compile_schema(&schema).unwrap().is_valid(&value));
     }
 }

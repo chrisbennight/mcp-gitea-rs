@@ -75,6 +75,23 @@ hand-written tool's domain is stated in code (`hand_written_domain` in
   for this. See [Number ranges](#number-ranges).
 - Each API tool call is checked against the operation's generated schema before
   anything is sent to Gitea.
+- Every argument schema, hand-written or generated, is checked as JSON Schema
+  2020-12. MCP treats a schema that names no version as 2020-12 and requires
+  clients and servers to support it ([MCP, "JSON Schema
+  Usage"](https://modelcontextprotocol.io/specification/2025-11-25/basic)), so
+  no published schema carries a `$schema` field. Gitea describes its API in
+  Swagger 2.0, whose schemas are JSON Schema draft 4; the server still checks
+  them as 2020-12, so clients and the server read them the same way.
+- `format` is checked: an invalid `date`, `date-time`, or `email` is refused
+  before Gitea is called. 2020-12 checks `format` only when asked, and the
+  server asks. Formats that JSON Schema does not define, such as Gitea's
+  `int64`, are ignored.
+- A whole number written with a fraction or an exponent, such as `2.0` or
+  `1e3`, is rewritten as the same integer before any check, unless it is larger
+  than 2^53 - 1. JSON Schema 2020-12 counts `2.0` as an integer, but Gitea
+  refuses it in a JSON body and reads it as `0` in a query or path parameter.
+  A number with a real fraction, such as `1.5`, is still refused where an
+  integer is required.
 - Every hand-written tool's arguments are checked against its published schema
   before they are read. A `null` is therefore refused as the wrong type rather
   than read as an omitted field. Two checks with more specific messages run
