@@ -199,9 +199,7 @@ like a successful call; the status shows that the call completed, and
 `org.cacahuate/callOutcome` is not added. A `repository_bootstrap` that stops
 partway returns its step report, which says for each step whether it ran, and
 `compensations`, the steps that undo what it created. Each names in `tool` the
-published tool to call: for a catalog undo step that is the API tool, called
-with the step's `operation_id` and `arguments`; for token revocation it is
-`access_token_revoke`, called with the step's `arguments`.
+API tool to call with the step's `operation_id` and `arguments`.
 
 This server defines only how failures are delivered. How a client or anything
 in front of the server logs, audits, or displays them is outside its scope.

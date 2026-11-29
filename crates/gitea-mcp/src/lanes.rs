@@ -287,7 +287,10 @@ pub fn tools() -> [Tool; 4] {
         lane_tool(
             Lane::Read,
             "read-only catalog operation",
-            "Read-only operations only — the other API tools refuse them by name.",
+            &format!(
+                "Read-only operations only; administrative reads run on {ADMIN_TOOL}. A call \
+                 on the wrong API tool is refused naming the right one."
+            ),
         ),
         lane_tool(
             Lane::Mutate,
