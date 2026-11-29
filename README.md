@@ -12,8 +12,8 @@ Actions, and manage repositories through your MCP client.
 
 mcp-gitea-rs is a Rust service that connects an AI client to Gitea's API. It
 exposes an MCP server and acts as a Gitea API client. MCP (Model Context Protocol)
-lets an AI application discover and call these operations as tools. The service
-provides typed operations from the pinned Gitea specification, plus repository
+lets an AI application discover these operations and run them through the
+server's tools. The service provides typed operations from the pinned Gitea specification, plus repository
 setup and access-token workflows.
 
 **[Run with Docker](#run-with-docker)** ·
@@ -138,9 +138,9 @@ In your client's tool interface:
 ```
 
 A successful private-repository read confirms authenticated access for that
-operation. Use a disposable repository for your first mutation. Generated
-operation names are invoked through their `api.*` execution lane, not directly
-as MCP tools. See [the operation reference](docs/operations.md).
+operation. Use a disposable repository for your first mutation. Operations are
+run through the `api_read`, `api_mutate`, `api_destroy`, and `api_admin`
+tools, not called directly as MCP tools. See [the operation reference](docs/operations.md).
 
 When finished, stop and remove the local container:
 
