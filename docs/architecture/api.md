@@ -233,9 +233,11 @@ override them:
   supported revisions. A missing or mismatched header is refused with `-32020`
   and HTTP 400, and missing request metadata with `-32602` and HTTP 400.
 - A method the server does not implement, such as `ping`, is refused with
-  `-32601` and HTTP 404. Every other error, including an unknown tool and a
-  busy server, is an ordinary JSON-RPC error with HTTP 200. Sessions keep
-  HTTP 200 for all errors.
+  `-32601` and HTTP 404. Every other JSON-RPC error, including an unknown tool
+  and exhausted execution capacity, has HTTP 200. Sessions keep HTTP 200 for
+  all JSON-RPC errors. Refusals before a request reaches the MCP library, such
+  as a missing bearer (401), a full HTTP admission limit (503) or an unknown
+  session (404), are unchanged.
 - `resources/read` of a missing stored result is refused with `-32602` instead
   of the older `-32002`.
 - List and read results carry the cache hints `ttlMs: 0` and

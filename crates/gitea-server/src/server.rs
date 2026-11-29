@@ -763,6 +763,13 @@ mod tests {
                 -32020,
             ),
             (
+                "protocol version header missing",
+                sessionless_body(call),
+                &[("mcp-protocol-version", None)],
+                StatusCode::BAD_REQUEST,
+                -32020,
+            ),
+            (
                 "protocol version missing from the metadata",
                 without_version,
                 &[],

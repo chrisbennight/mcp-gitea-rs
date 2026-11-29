@@ -693,6 +693,8 @@ mod tests {
                 .await;
             if owns {
                 assert!(read["result"]["contents"].is_array(), "{read}");
+                // A caller's own result must never be cached for others.
+                assert_eq!(read["result"]["cacheScope"], "private", "{read}");
                 assert_eq!(selected["result"]["isError"], false, "{selected}");
                 assert!(download["result"]["download"].is_object(), "{download}");
             } else {
@@ -703,6 +705,14 @@ mod tests {
                 assert!(download.get("error").is_some(), "{download}");
             }
         }
+        let (status, _, upload) = rpc
+            .call_sessionless(&alice, "files/authorizeUpload", json!({}))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{upload}");
+        assert!(
+            upload["result"]["upload"]["headers"].is_object(),
+            "{upload}"
+        );
         // The same result is visible to the same identity in a session, where
         // a missing resource keeps the older code.
         let session = rpc.initialize(&alice, BEARER).await;
