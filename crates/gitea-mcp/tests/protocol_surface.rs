@@ -91,13 +91,13 @@ async fn the_catalog_index_is_listed_and_readable_over_the_protocol() {
         ResourceContents::TextResourceContents { text, uri, .. } => {
             assert_eq!(uri, CATALOG_INDEX_URI);
             assert!(text.starts_with("# name"), "index header: {text:.40}");
-            // A line per exposed tool, so a client that read the index can name
-            // one without a further round trip.
+            // A line per catalog operation, so a client that read the index can
+            // name one without a further round trip.
             let named = text
                 .lines()
                 .filter(|line| !line.starts_with('#'))
                 .any(|line| line.starts_with("repository.get\t"));
-            assert!(named, "the index names generated tools");
+            assert!(named, "the index names catalog operations");
         }
         other => panic!("unexpected contents: {other:?}"),
     }

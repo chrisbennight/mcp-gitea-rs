@@ -639,8 +639,9 @@ fn search_tool() -> Tool {
     let mut tool = Tool::new(
         Cow::Borrowed(SEARCH_TOOL),
         Cow::Owned(format!(
-            "Search the catalog of Gitea operations and this server's own tools by keyword, \
-             domain, risk, or administrative flag. Every query term must match; results are \
+            "Search the catalog of Gitea operations, and of this server's tools other than \
+             the four API tools that run those operations, by keyword, domain, risk, or \
+             administrative flag. Every query term must match; results are \
              index rows giving each entry's name, the execution_tool that runs it, its risk, \
              and its required arguments. CI and PR aliases are supported. Follow up with \
              {DESCRIBE_TOOL} for one entry's schema. Read-only, local to the server."
