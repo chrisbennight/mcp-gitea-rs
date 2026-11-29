@@ -6,7 +6,7 @@
 `openapi/gitea-1.26.4.json`. Every operation in that document can be called.
 
 Operations are not published as individual MCP tools. A caller finds one with
-`catalog.search`, `catalog.describe`, or the `gitea-catalog:/index` resource,
+`catalog_search`, `catalog_describe`, or the `gitea-catalog:/index` resource,
 then runs it with one of four API tools. The exceptions are Gitea's version
 operation and its three access-token operations: these are served only by the
 hand-written tools below, and the API tools refuse them with the tool to use. Operations that Gitea marks deprecated
@@ -20,10 +20,10 @@ which API tool runs it:
 
 | Tool | Runs |
 | --- | --- |
-| `api.read` | Read operations |
-| `api.mutate` | Non-destructive changes |
-| `api.destroy` | Destructive changes |
-| `api.admin` | Administrative operations of any risk |
+| `api_read` | Read operations |
+| `api_mutate` | Non-destructive changes |
+| `api_destroy` | Destructive changes |
+| `api_admin` | Administrative operations of any risk |
 
 Calling the wrong tool is refused with the name of the right one. Operation
 names cannot be called as tools directly, so this routing cannot be bypassed.
@@ -33,7 +33,7 @@ idempotent, open-world). Tools that call Gitea also publish, in `_meta` under
 the `org.cacahuate/` prefix, their risk, administrative flag, and whether
 results can be sensitive. For the four
 API tools these describe the most dangerous operation each can run. The exact
-risk and operation id of a single operation are given by `catalog.describe` and
+risk and operation id of a single operation are given by `catalog_describe` and
 in the `_meta` of each call's result.
 
 Routing controls which tool runs an operation, not who may call a tool.
@@ -43,9 +43,25 @@ informational only.
 
 ## Hand-written tools
 
-`server.version`, `access_token.create`, `access_token.list`,
-`access_token.revoke`, `repository.bootstrap`, `repository.secret.set_from_file`,
-and `result.select` are written in this repository and called directly.
+`server_version`, `access_token_create`, `access_token_list`,
+`access_token_revoke`, `repository_bootstrap`, `repository_secret_set`,
+and `result_select` are written in this repository and called directly.
+
+## Tool and operation names
+
+"Tool" means one of the published MCP tools; a catalog entry run
+through an API tool is an "operation". Tool names use letters, digits, `_` and
+`-` and are at most 26 characters, a subset of what MCP allows. Model APIs
+reject dots in tool names, and clients add their own prefix, such as
+`mcp__<server>__`, before applying a 64-character limit. Operation names keep
+their `<domain>.<operation>` shape because they are argument values, not tool
+names.
+
+Search and describe results, and the catalog index, give each entry's `name`:
+the operation name for an operation, the tool name for a hand-written tool.
+An operation's search domain is the part of its name before the dot. Each
+hand-written tool's domain is stated in code (`hand_written_domain` in
+`crates/gitea-mcp/src/lib.rs`), because tool names have no separator.
 
 ## Input schemas
 
@@ -59,7 +75,7 @@ and `result.select` are written in this repository and called directly.
   for this. See [Number ranges](#number-ranges).
 - Each API tool call is checked against the operation's generated schema before
   anything is sent to Gitea.
-- `catalog.describe` and the API tools accept exactly the fields their
+- `catalog_describe` and the API tools accept exactly the fields their
   published schemas list. A call that uses `name`, `operation`, or `tool` in
   place of `operation_id` is refused with the field to use instead, and so is
   a call to an API tool that uses `args` in place of `arguments`.
@@ -102,22 +118,22 @@ Each bound comes from what the field means:
 
 | Tool | Field | Range | Reason |
 | --- | --- | --- | --- |
-| `result.select` | `offset`, `context_lines` | 0 to 16,777,216 | The size limit for a stored result. No stored payload has more bytes, rows or lines. |
-| `result.select` | `limit` | 1 to 16,777,216 | Same. |
-| `catalog.search` | `offset` | 0 to 100,000 | The catalog holds a few hundred operations. |
-| `catalog.search` | `limit` | 1 to 100,000 | Same. |
-| `access_token.list` | `page` | 1 to 2,147,483,647 | The largest signed 32-bit number, the smallest integer limit seen among model APIs. |
-| `access_token.list` | `limit` | 1 to 100 | The page size the server allows. |
-| `access_token.revoke` | `id` | 1 to 2^53 - 1 | Gitea IDs are 64-bit, but not every JSON client can send a larger one exactly. A token can also be revoked by name. |
-| `repository.bootstrap` | `branch_protections[].priority`, `branch_protections[].required_approvals` | -(2^53 - 1) to 2^53 - 1 | Gitea declares 64-bit integers with no narrower range. |
+| `result_select` | `offset`, `context_lines` | 0 to 16,777,216 | The size limit for a stored result. No stored payload has more bytes, rows or lines. |
+| `result_select` | `limit` | 1 to 16,777,216 | Same. |
+| `catalog_search` | `offset` | 0 to 100,000 | The catalog holds a few hundred operations. |
+| `catalog_search` | `limit` | 1 to 100,000 | Same. |
+| `access_token_list` | `page` | 1 to 2,147,483,647 | The largest signed 32-bit number, the smallest integer limit seen among model APIs. |
+| `access_token_list` | `limit` | 1 to 100 | The page size the server allows. |
+| `access_token_revoke` | `id` | 1 to 2^53 - 1 | Gitea IDs are 64-bit, but not every JSON client can send a larger one exactly. A token can also be revoked by name. |
+| `repository_bootstrap` | `branch_protections[].priority`, `branch_protections[].required_approvals` | -(2^53 - 1) to 2^53 - 1 | Gitea declares 64-bit integers with no narrower range. |
 
-Before this rule, `result.select` and `catalog.search` had no maximum at all.
+Before this rule, `result_select` and `catalog_search` had no maximum at all.
 A value above a new limit never selected more than a value at the limit: a
-`result.select` offset past the end of a payload was already refused, a larger
-limit was already cut to the payload's size, and a `catalog.search` offset above
+`result_select` offset past the end of a payload was already refused, a larger
+limit was already cut to the payload's size, and a `catalog_search` offset above
 100,000 returned an empty page. Such a request is now refused with the field's
 location, and lowering the value to the limit returns the same data as before.
-The server stores results of at most 16,777,216 bytes, so `result.select` can
+The server stores results of at most 16,777,216 bytes, so `result_select` can
 reach the end of every stored result. A library caller that configures a larger
 per-result limit can read the rest of a larger result through `resources/read`
 or a download.
@@ -125,7 +141,7 @@ or a download.
 Most hand-written tools read arguments into Rust types before the schema is
 consulted, and the Rust types allow larger values, so each maximum is also
 checked in code. A value above it is refused the same way as a schema
-violation, for example ``at /page: violates `maximum` ``. `repository.bootstrap`
+violation, for example ``at /page: violates `maximum` ``. `repository_bootstrap`
 checks its arguments against its schema first, so its ranges need no separate
 check.
 
@@ -141,7 +157,7 @@ check.
   server's own list, so the refusal names them.
 - An operation or tool name, filter value, or stored-result URI that matches
   nothing is not repeated either. An unknown name gets the nearest registered
-  names instead, an unknown `catalog.search` domain gets the list of domains,
+  names instead, an unknown `catalog_search` domain gets the list of domains,
   and an unknown or expired stored-result URI gets an explanation that stored
   results expire. A name that did match, such as an operation called as if it
   were a tool, is reported by its registered spelling.
@@ -160,7 +176,9 @@ model, while they only may show protocol errors (JSON-RPC error responses).
   invalid or already used, an error response from Gitea, and a request to
   Gitea that failed in transport, including when Gitea cannot be reached.
 - **Protocol errors:** an unknown tool name, including a catalog operation
-  name called as a tool; a request that does not match the MCP call shape; a
+  name called as a tool, which is refused with JSON-RPC code `-32602`
+  (invalid params) as the MCP specification's example and the MCP SDKs use,
+  not `-32601` (method not found); a request that does not match the MCP call shape; a
   busy server; and a fault in the server's own configuration that the caller
   cannot fix, such as missing token-administration or file-upload settings.
 
@@ -178,8 +196,10 @@ a rejection, such as the error code of a refused upload reference, is in
 Two failures keep a structured result that matches the tool's output schema.
 An error response from Gitea to a catalog call carries its HTTP status and body
 like a successful call; the status shows that the call completed, and
-`org.cacahuate/callOutcome` is not added. A `repository.bootstrap` that stops
-partway returns its step report, which says for each step whether it ran.
+`org.cacahuate/callOutcome` is not added. A `repository_bootstrap` that stops
+partway returns its step report, which says for each step whether it ran, and
+`compensations`, the steps that undo what it created. Each names in `tool` the
+API tool to call with the step's `operation_id` and `arguments`.
 
 This server defines only how failures are delivered. How a client or anything
 in front of the server logs, audits, or displays them is outside its scope.

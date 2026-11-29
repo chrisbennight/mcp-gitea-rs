@@ -557,7 +557,7 @@ mod tests {
         }
         let alice = token("alice", json!({}));
         let first = rpc.initialize(&alice, BEARER).await;
-        let (_, result) = rpc.call(&alice, BEARER, Some(&first), "tools/call", json!({"name":"api.read", "arguments":{"operation_id":"downloadActionsRunJobLogs", "arguments":{"owner":"fixture", "repo":"fixture", "job_id":1}}})).await;
+        let (_, result) = rpc.call(&alice, BEARER, Some(&first), "tools/call", json!({"name":"api_read", "arguments":{"operation_id":"downloadActionsRunJobLogs", "arguments":{"owner":"fixture", "repo":"fixture", "job_id":1}}})).await;
         let uri = result["result"]["structuredContent"]["payload"]["resource_uri"]
             .as_str()
             .unwrap();
@@ -592,7 +592,7 @@ mod tests {
                 ("resources/read", json!({"uri":uri})),
                 (
                     "tools/call",
-                    json!({"name":"result.select", "arguments":{"uri":uri, "mode":"search", "text":"fixture"}}),
+                    json!({"name":"result_select", "arguments":{"uri":uri, "mode":"search", "text":"fixture"}}),
                 ),
                 ("files/authorizeDownload", json!({"uri":uri})),
             ] {

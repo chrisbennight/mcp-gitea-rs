@@ -285,7 +285,7 @@ class GenerateApiTests(unittest.TestCase):
             for entry in self.catalog["compatibility_ledger"]
             if entry["operation_id"] == "userCreateToken"
         )
-        self.assertEqual(replacement, "access_token.create")
+        self.assertEqual(replacement, "access_token_create")
 
     def test_read_only_post_operations_are_not_annotated_as_mutations(self):
         for operation_id in generate_api.READ_ONLY_POST_OPERATIONS:

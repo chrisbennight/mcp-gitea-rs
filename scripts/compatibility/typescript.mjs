@@ -10,16 +10,16 @@ const client = new Client({ name: 'gitea-compatibility', version: '1.0.0' });
 try {
   await client.connect(transport());
   const tools = await client.listTools();
-  assert(tools.tools.some(tool => tool.name === 'api.read'));
+  assert(tools.tools.some(tool => tool.name === 'api_read'));
   for (const tool of tools.tools) {
     assert.equal(tool.inputSchema.type, 'object');
     for (const keyword of ['oneOf', 'anyOf', 'allOf']) assert(!(keyword in tool.inputSchema));
   }
-  const version = await client.callTool({ name: 'server.version', arguments: {} });
+  const version = await client.callTool({ name: 'server_version', arguments: {} });
   assert.equal(version.structuredContent.version, '1.26.4');
   const catalog = await client.readResource({ uri: 'gitea-catalog:/index' });
   assert(catalog.contents.length);
-  const logs = await client.callTool({ name: 'api.read', arguments: {
+  const logs = await client.callTool({ name: 'api_read', arguments: {
     operation_id: 'downloadActionsRunJobLogs', arguments: { owner: 'fixture', repo: 'fixture', job_id: 1 },
   }});
   assert.equal(logs.structuredContent.payload.retained, true);

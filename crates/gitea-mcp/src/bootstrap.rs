@@ -11,7 +11,7 @@ use serde_json::{Map, Value, json};
 
 mod extensions;
 
-pub const TOOL_NAME: &str = "repository.bootstrap";
+pub const TOOL_NAME: &str = "repository_bootstrap";
 const MAX_ITEMS: usize = 100;
 const MAX_TOKEN_SEARCH_PAGES: u32 = 20;
 
@@ -83,12 +83,34 @@ struct Step {
     detail: String,
 }
 
+/// A step a caller can run to undo part of a failed bootstrap: call `tool`,
+/// which for a catalog operation is the API tool that runs `operation_id`.
 #[derive(Serialize)]
 struct Compensation {
     tool: String,
     operation_id: String,
     arguments: Map<String, Value>,
     reason: String,
+}
+
+impl Compensation {
+    /// An undo step that runs a catalog operation, naming the API tool that
+    /// executes it.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `operation_id` is not an exposed catalog operation; every
+    /// caller passes a fixed id that a test resolves.
+    fn operation(operation_id: &str, arguments: Map<String, Value>, reason: &str) -> Self {
+        let operation = exposed_operation_by_id(operation_id)
+            .unwrap_or_else(|| panic!("{operation_id} is not an exposed catalog operation"));
+        Self {
+            tool: crate::lanes::lane_of(operation).tool_name().to_string(),
+            operation_id: operation_id.to_string(),
+            arguments,
+            reason: reason.to_string(),
+        }
+    }
 }
 
 impl BootstrapResult {
@@ -443,7 +465,7 @@ pub async fn execute(
     if arguments.requires_token_administration() && token_client.is_none() {
         result.failed_step(
             "access_token",
-            "access_token.create",
+            crate::ACCESS_TOKEN_CREATE_TOOL,
             None,
             "Token administration is not configured; no upstream request was sent",
         );
@@ -580,12 +602,11 @@ async fn create_repository(
                 Some(response.status),
                 "repository created",
             );
-            result.compensations.push(Compensation {
-                tool: "repository.delete".to_string(),
-                operation_id: "repoDelete".to_string(),
-                arguments: lookup_arguments,
-                reason: "delete repository created before failure".to_string(),
-            });
+            result.compensations.push(Compensation::operation(
+                "repoDelete",
+                lookup_arguments,
+                "delete repository created before failure",
+            ));
             true
         }
         Ok(response)
@@ -804,12 +825,11 @@ async fn add_team(
                 Some(response.status),
                 "team added",
             );
-            result.compensations.push(Compensation {
-                tool: "repository.delete_team".to_string(),
-                operation_id: "repoDeleteTeam".to_string(),
+            result.compensations.push(Compensation::operation(
+                "repoDeleteTeam",
                 arguments,
-                reason: "remove team added before failure".to_string(),
-            });
+                "remove team added before failure",
+            ));
             true
         }
         Ok(response) if response.status == 422 => {
@@ -1014,7 +1034,7 @@ async fn create_access_token(
                 "access token created; value returned once",
             );
             result.compensations.push(Compensation {
-                tool: "access_token.revoke".to_string(),
+                tool: crate::ACCESS_TOKEN_REVOKE_TOOL.to_string(),
                 operation_id: "userDeleteAccessToken".to_string(),
                 arguments: Map::from_iter([("id".to_string(), json!(created.id))]),
                 reason: "revoke token created before failure".to_string(),
@@ -1082,12 +1102,11 @@ async fn apply_branch_protection(
                         Some(created.status),
                         "branch protection created",
                     );
-                    result.compensations.push(Compensation {
-                        tool: "repository.delete_branch_protection".to_string(),
-                        operation_id: "repoDeleteBranchProtection".to_string(),
-                        arguments: lookup_arguments,
-                        reason: "delete created branch protection".to_string(),
-                    });
+                    result.compensations.push(Compensation::operation(
+                        "repoDeleteBranchProtection",
+                        lookup_arguments,
+                        "delete created branch protection",
+                    ));
                     true
                 }
                 Ok(created) if matches!(created.status, 409 | 422) => {
@@ -1463,9 +1482,22 @@ fn output_schema() -> Map<String, Value> {
                 "items": {
                     "type": "object",
                     "properties": {
-                        "tool": {"type": "string"},
-                        "operation_id": {"type": "string"},
-                        "arguments": {"type": "object", "additionalProperties": true},
+                        "tool": {
+                            "type": "string",
+                            "description": "published tool to call to undo this step"
+                        },
+                        "operation_id": {
+                            "type": "string",
+                            "description": "upstream operation the step runs; when tool is an API \
+                                            tool, pass it as that tool's operation_id"
+                        },
+                        "arguments": {
+                            "type": "object",
+                            "additionalProperties": true,
+                            "description": "the operation's arguments; pass them as an API \
+                                            tool's arguments field, or as the arguments of any \
+                                            other tool"
+                        },
                         "reason": {"type": "string"}
                     },
                     "required": ["tool", "operation_id", "arguments", "reason"],
@@ -1492,6 +1524,34 @@ fn output_schema() -> Map<String, Value> {
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
+
+    #[test]
+    fn every_undo_step_names_a_published_tool() {
+        // The operation ids bootstrap can return as undo steps, which each
+        // resolve to the API tool that runs them.
+        let published: Vec<String> = crate::GiteaMcp::list_tools_payload()
+            .tools
+            .iter()
+            .map(|tool| tool.name.to_string())
+            .collect();
+        for operation_id in [
+            "repoDelete",
+            "repoDeleteTeam",
+            "repoDeleteBranchProtection",
+            "deleteRepoSecret",
+            "issueDeleteLabel",
+            "repoDeleteHook",
+            "repoDeleteKey",
+            "deleteRepoVariable",
+        ] {
+            let step = Compensation::operation(operation_id, Map::new(), "undo");
+            assert!(
+                published.contains(&step.tool),
+                "{operation_id}: {}",
+                step.tool
+            );
+        }
+    }
 
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1973,7 +2033,7 @@ mod tests {
 
         assert!(!result.complete);
         assert_eq!(result.compensations.len(), 1);
-        assert_eq!(result.compensations[0].tool, "issue.delete_label");
+        assert_eq!(result.compensations[0].tool, crate::lanes::DESTROY_TOOL);
         assert_eq!(result.compensations[0].operation_id, "issueDeleteLabel");
         assert_eq!(result.compensations[0].arguments["id"], 11);
         assert_eq!(result.steps.last().expect("failure").status, Some(422));
@@ -2220,16 +2280,13 @@ mod tests {
         assert!(!result.complete);
         assert!(result.repository_created);
         assert_eq!(result.compensations.len(), 2);
-        assert_eq!(result.compensations[0].tool, "repository.delete");
+        assert_eq!(result.compensations[0].tool, crate::lanes::DESTROY_TOOL);
         assert_eq!(result.compensations[0].operation_id, "repoDelete");
         assert_eq!(
             result.compensations[0].arguments.get("repo"),
             Some(&json!("widget"))
         );
-        assert_eq!(
-            result.compensations[1].tool,
-            "repository.delete_branch_protection"
-        );
+        assert_eq!(result.compensations[1].tool, crate::lanes::DESTROY_TOOL);
         assert_eq!(
             result.compensations[1].operation_id,
             "repoDeleteBranchProtection"

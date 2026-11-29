@@ -37,7 +37,7 @@ claiming support for a different client version. Official client sources are
 ## Temporary results
 
 Large successful results may include a resource link and
-`payload.resource_uri`. Authenticate as the same identity and use `result.select`
+`payload.resource_uri`. Authenticate as the same identity and use `result_select`
 for text ranges, literal matches, or selected JSON rows and fields. Use
 `resources/read` when the client needs the complete compatibility representation.
 Preserve the returned data locally if it must survive the
@@ -60,7 +60,7 @@ revocation/replacement rather than assuming creation never happened.
 ## File transfers
 
 Ordinary tool-call and resource support do not implement the file-transfer
-extension. `repository.secret.set_from_file` requires a client or gateway that
+extension. `repository_secret_set` requires a client or gateway that
 understands `files/authorizeUpload`, the `x-mcp-file` schema marker, the returned
 upload URL and credential, and replacement with the staged file reference.
 Neither SDK check above exercises that extension. Existing server tests cover

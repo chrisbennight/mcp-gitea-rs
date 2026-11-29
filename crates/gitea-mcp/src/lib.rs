@@ -47,10 +47,10 @@ pub const ERROR_DETAIL_META: &str = "org.cacahuate/errorDetail";
 /// Appended to a failure explanation cut short to fit the reply limit.
 const TRUNCATION_MARKER: &str = " [explanation truncated to fit the reply limit]";
 
-pub const SERVER_VERSION_TOOL: &str = "server.version";
-pub const ACCESS_TOKEN_CREATE_TOOL: &str = "access_token.create";
-pub const ACCESS_TOKEN_LIST_TOOL: &str = "access_token.list";
-pub const ACCESS_TOKEN_REVOKE_TOOL: &str = "access_token.revoke";
+pub const SERVER_VERSION_TOOL: &str = "server_version";
+pub const ACCESS_TOKEN_CREATE_TOOL: &str = "access_token_create";
+pub const ACCESS_TOKEN_LIST_TOOL: &str = "access_token_list";
+pub const ACCESS_TOKEN_REVOKE_TOOL: &str = "access_token_revoke";
 
 /// Orientation sent once at initialisation.
 ///
@@ -58,41 +58,65 @@ pub const ACCESS_TOKEN_REVOKE_TOOL: &str = "access_token.revoke";
 /// part of every prompt prefix, so a value that moves with the pinned
 /// specification would invalidate the cache on each regeneration for no benefit
 /// to the reader. What belongs here is what a caller cannot discover from a
-/// single tool definition.
-pub const SERVER_INSTRUCTIONS: &str = "\
+/// single tool definition. Tool names come from their constants, so the text is
+/// assembled once per process rather than written as a literal.
+#[must_use]
+pub fn server_instructions() -> &'static str {
+    static INSTRUCTIONS: LazyLock<String> = LazyLock::new(|| {
+        format!(
+            "\
 Typed Gitea administration and repository automation, served as a layered \
-surface. Select an operation first, then execute it: `catalog.search` filters \
+surface. Select an operation first, then execute it: `{search}` filters \
 the operation index by keyword, domain, risk, and administrative flag, \
-`catalog.describe` returns one operation's contract including its exact input \
-schema, and the `api.read`, `api.mutate`, `api.destroy`, and `api.admin` \
-lanes execute an operation by tool name or upstream operation id with its \
+`{describe}` returns one operation's contract including its exact input \
+schema, and the `{read}`, `{mutate}`, `{destroy}`, and `{admin}` \
+tools execute an operation by operation name or upstream operation id with its \
 arguments validated against that same schema. Each operation belongs to \
-exactly one lane — its risk class, with administrative operations always on \
-`api.admin` — and a call on the wrong lane is refused naming the right one. \
+exactly one of them — its risk class, with administrative operations always on \
+`{admin}` — and a call on the wrong one is refused naming the right one. \
 There is no raw-request or shell tool, by design.\n\n\
-Lane results carry the executed operation's identity, risk, and \
+Results of those four tools carry the executed operation's identity, risk, and \
 administrative flag in `org.cacahuate/` metadata, and results that mint or \
 return credentials carry an `org.cacahuate/sensitiveResult` marker; treat \
 that marker as authoritative for handling. Oversized successful payloads are \
-not inlined: they become `gitea-response:` handles. Use `result.select` for \
+not inlined: they become `gitea-response:` handles. Use `{select}` for \
 bounded text, literal search, or JSON evidence. `resources/read` preserves whole \
 payload compatibility; capable hosts can use `files/authorizeDownload` to save \
 the original outside model context. A call to Gitea that got no usable response \
 is a tool result marked as an error whose `_meta` `org.cacahuate/callOutcome` \
 says how far it got — only `not_sent` is safe to reissue unchanged. An error \
 response from Gitea carries its HTTP `status`, which means the call completed. \
-`resources/list` also carries `gitea-catalog:/index`, the line-per-operation \
-index behind `catalog.search`.\n\n\
-`repository.secret.set_from_file` is the governed credential-input path: pass \
+`resources/list` also carries `{index}`, the line-per-operation \
+index behind `{search}`.\n\n\
+`{secret}` is the governed credential-input path: pass \
 its `data_file` as an MCP file upload, never as inline model-visible text. The \
 uploaded value is bounded, held only in memory, consumed once, and never \
 returned.\n\n\
-Access-token lifecycle operations use a separate credential lane and are \
-exposed as `access_token.create`, `access_token.list`, and \
-`access_token.revoke`. Callers cannot choose or supply upstream credentials.";
+`{bootstrap}` prepares a repository in one call, and `{version}` reports \
+the upstream Gitea version. Access-token lifecycle operations use a separate \
+credential lane and are exposed as `{token_create}`, `{token_list}`, and \
+`{token_revoke}`. Callers cannot choose or supply upstream credentials.",
+            search = discovery::SEARCH_TOOL,
+            describe = discovery::DESCRIBE_TOOL,
+            read = lanes::READ_TOOL,
+            mutate = lanes::MUTATE_TOOL,
+            destroy = lanes::DESTROY_TOOL,
+            admin = lanes::ADMIN_TOOL,
+            select = selection::TOOL,
+            index = CATALOG_INDEX_URI,
+            secret = repository_secret::TOOL_NAME,
+            bootstrap = bootstrap::TOOL_NAME,
+            version = SERVER_VERSION_TOOL,
+            token_create = ACCESS_TOKEN_CREATE_TOOL,
+            token_list = ACCESS_TOKEN_LIST_TOOL,
+            token_revoke = ACCESS_TOKEN_REVOKE_TOOL,
+        )
+    });
+    &INSTRUCTIONS
+}
 
-/// The lane that executes a catalog operation, named by tool name or upstream
-/// operation id.
+/// The lane that executes a catalog operation, named by operation name or
+/// upstream operation id.
 ///
 /// `None` for anything that is not a catalog operation — a hand-written tool,
 /// a lane, or an unknown name — all of which are called directly or not at
@@ -132,8 +156,8 @@ pub const MINIMUM_CONTEXT_CEILING_BYTES: usize = 4 * 1024;
 
 /// Largest single result the server stores for later reading, by default.
 ///
-/// `result.select` publishes this as the maximum of its offsets and counts. A
-/// library caller may configure a larger per-result limit; `result.select`
+/// `result_select` publishes this as the maximum of its offsets and counts. A
+/// library caller may configure a larger per-result limit; `result_select`
 /// then reaches the first part of a larger payload, and the whole payload stays
 /// available through `resources/read` and downloads.
 pub const DEFAULT_MAX_STORED_RESULT_BYTES: usize = 16 * 1024 * 1024;
@@ -596,7 +620,7 @@ impl GiteaMcp {
                 .is_some_and(|arguments| !arguments.is_empty())
             {
                 return Err(McpError::invalid_params(
-                    "server.version does not accept arguments",
+                    format!("{SERVER_VERSION_TOOL} does not accept arguments"),
                     None,
                 ));
             }
@@ -1190,11 +1214,15 @@ fn is_published_tool(name: &str) -> bool {
 
 /// Refuse a tool name this server does not publish.
 ///
-/// An unknown tool stays a protocol error, as MCP requires. A catalog operation
-/// is executed through its lane, never as a tool of its own; accepting the
-/// operation name here as well would leave lane routing bypassable. It is
-/// refused with the lane to call, because a caller holding a name from an older
-/// surface deserves the one-line migration rather than a bare miss.
+/// An unknown tool stays a protocol error, as MCP requires, with the invalid
+/// params code the specification and the MCP SDKs use for it. Method not found
+/// would claim that `tools/call` itself is missing. The message does not repeat
+/// the name, which is caller-chosen text.
+///
+/// A catalog operation is executed through its API tool, never as a tool of
+/// its own; accepting the operation name here as well would leave that routing
+/// bypassable. It is refused with the API tool to call, because a caller holding
+/// an operation name deserves the one-line correction rather than a bare miss.
 fn unknown_tool(name: &str) -> McpError {
     if let Some(operation) = exposed_operation(name) {
         let lane = lanes::lane_of(operation);
@@ -1208,7 +1236,7 @@ fn unknown_tool(name: &str) -> McpError {
             None,
         );
     }
-    McpError::method_not_found::<rmcp::model::CallToolRequestMethod>()
+    McpError::invalid_params("unknown tool; tools/list names the published tools", None)
 }
 
 /// Whether a published tool's error refuses the caller's arguments rather than
@@ -1547,7 +1575,7 @@ fn fit_reply_to_ceiling(
 /// A line-per-operation index of the exposed catalog.
 ///
 /// Served as a resource that costs nothing until it is asked for, and mirrored
-/// by `catalog.search`, which filters the same rows, and `catalog.describe`,
+/// by `catalog_search`, which filters the same rows, and `catalog_describe`,
 /// which expands one of them. All three derive from the registry; deprecated
 /// operations appear in none of them, though exact-name describe and dispatch
 /// still answer for one.
@@ -1558,12 +1586,12 @@ fn fit_reply_to_ceiling(
 fn catalog_index() -> String {
     static INDEX: LazyLock<String> = LazyLock::new(|| {
         let mut lines = String::with_capacity(64 * 1024);
-        lines.push_str("# tool\trisk\tdomain\trequired\tsummary\n");
+        lines.push_str("# name\trisk\tdomain\trequired\tsummary\n");
         for entry in index_entries() {
             let _ = writeln!(
                 lines,
                 "{}\t{}\t{}\t{}\t{}",
-                entry.tool, entry.risk, entry.domain, entry.required, entry.summary,
+                entry.name, entry.risk, entry.domain, entry.required, entry.summary,
             );
         }
         lines
@@ -1572,7 +1600,8 @@ fn catalog_index() -> String {
 }
 
 pub(crate) struct IndexEntry {
-    pub(crate) tool: String,
+    /// Operation name for a catalog operation, tool name for a published tool.
+    pub(crate) name: String,
     pub(crate) risk: &'static str,
     pub(crate) domain: String,
     pub(crate) required: String,
@@ -1589,7 +1618,7 @@ pub(crate) struct IndexEntry {
 ///
 /// Risk and required arguments come from the published `Tool` — its annotations
 /// and its input schema — rather than from a table maintained beside it. A
-/// hand-maintained table drifts silently: it labelled `repository.bootstrap` a
+/// hand-maintained table drifts silently: it labelled `repository_bootstrap` a
 /// mutation while the tool it describes is annotated destructive, and omitted
 /// required arguments that the schema demands. Deriving from the same object a
 /// caller receives makes that disagreement impossible rather than merely
@@ -1645,6 +1674,28 @@ pub(crate) fn index_entries() -> &'static [IndexEntry] {
     &ENTRIES
 }
 
+/// The search domain of a published tool. Stated per tool because tool names
+/// carry no domain separator; a catalog operation's domain is the part of its
+/// name before the dot.
+///
+/// # Panics
+///
+/// Panics for a name that is not a published tool. Every published tool is
+/// listed here, which a test checks against the registry.
+pub(crate) fn hand_written_domain(tool: &str) -> &'static str {
+    match tool {
+        SERVER_VERSION_TOOL => "server",
+        ACCESS_TOKEN_CREATE_TOOL | ACCESS_TOKEN_LIST_TOOL | ACCESS_TOKEN_REVOKE_TOOL => {
+            "access_token"
+        }
+        bootstrap::TOOL_NAME | repository_secret::TOOL_NAME => "repository",
+        selection::TOOL => "result",
+        discovery::SEARCH_TOOL | discovery::DESCRIBE_TOOL => "catalog",
+        lanes::READ_TOOL | lanes::MUTATE_TOOL | lanes::DESTROY_TOOL | lanes::ADMIN_TOOL => "api",
+        other => panic!("{other} is not a published tool"),
+    }
+}
+
 fn build_index_entries() -> Vec<IndexEntry> {
     // Two sources, one rule: each row is derived from the object that defines
     // it. A published tool describes itself through its annotations, schema,
@@ -1689,12 +1740,10 @@ fn build_index_entries() -> Vec<IndexEntry> {
                     .map(str::to_string),
                 administrative: meta_bool("org.cacahuate/administrative"),
                 sensitive: meta_bool(SENSITIVE_RESULT_META),
-                domain: name
-                    .split_once('.')
-                    .map_or_else(|| "server".to_string(), |(domain, _)| domain.to_string()),
+                domain: hand_written_domain(&name).to_string(),
                 required: required_arguments(&tool.input_schema),
                 summary: tool.description.as_deref().unwrap_or_default().to_string(),
-                tool: name,
+                name,
                 risk,
             }
         })
@@ -1719,7 +1768,7 @@ fn build_index_entries() -> Vec<IndexEntry> {
                     .tool_name
                     .split_once('.')
                     .map_or_else(|| "server".to_string(), |(domain, _)| domain.to_string()),
-                tool: operation.tool_name.clone(),
+                name: operation.tool_name.clone(),
                 risk: match operation.risk {
                     OperationRisk::Read => "read",
                     OperationRisk::Mutation => "mutation",
@@ -2095,15 +2144,15 @@ impl IntegerRange {
     }
 }
 
-/// Allowed `page` for `access_token.list`: up to the largest signed 32-bit
+/// Allowed `page` for `access_token_list`: up to the largest signed 32-bit
 /// number, the smallest integer limit seen among model APIs. Gitea never has
 /// that many pages of tokens.
 const TOKEN_PAGE_RANGE: IntegerRange = IntegerRange::new(1, i32::MAX as i64);
 
-/// Allowed `limit` for `access_token.list`, matching the client's page cap.
+/// Allowed `limit` for `access_token_list`, matching the client's page cap.
 const TOKEN_LIMIT_RANGE: IntegerRange = IntegerRange::new(1, gitea_api::MAX_TOKEN_RESULTS as i64);
 
-/// Allowed `id` for `access_token.revoke`. Gitea stores IDs as signed 64-bit
+/// Allowed `id` for `access_token_revoke`. Gitea stores IDs as signed 64-bit
 /// numbers, but no JSON client can send one above 2^53 - 1 exactly.
 const TOKEN_ID_RANGE: IntegerRange = IntegerRange::new(1, MAX_EXACT_JSON_INTEGER);
 
@@ -2372,7 +2421,7 @@ fn operation_validator(
                 .map(|operation| (operation.operation_id.as_str(), OnceLock::new()))
                 .collect()
         });
-    let invalid = || McpError::internal_error("generated tool schema is invalid", None);
+    let invalid = || McpError::internal_error("generated operation schema is invalid", None);
     let slot = VALIDATORS
         .get(operation.operation_id.as_str())
         .ok_or_else(invalid)?;
@@ -2398,7 +2447,7 @@ impl ServerHandler for GiteaMcp {
             "mcp-gitea-rs",
             env!("CARGO_PKG_VERSION"),
         ))
-        .with_instructions(SERVER_INSTRUCTIONS)
+        .with_instructions(server_instructions())
     }
 
     /// Only protocol versions that open with `initialize`.
@@ -2697,7 +2746,7 @@ mod tests {
             .tools
             .iter()
             .find(|tool| tool.name == SERVER_VERSION_TOOL)
-            .expect("server.version");
+            .expect("server_version");
         assert_eq!(
             version.input_schema.get("type"),
             Some(&Value::String("object".to_string()))
@@ -2809,7 +2858,7 @@ mod tests {
             .invoke_tool(request)
             .await
             .expect_rejection("unknown arguments must fail");
-        assert_eq!(error, "server.version does not accept arguments");
+        assert_eq!(error, "server_version does not accept arguments");
     }
 
     /// Every integer schema below `schema`, with its JSON Pointer.
@@ -2906,12 +2955,11 @@ mod tests {
             for value in [json!(maximum + 1), json!(1e30)] {
                 let mut arguments = base.as_object().expect("object").clone();
                 arguments.insert(field.to_string(), value.clone());
-                let error = mcp
+                let message = mcp
                     .invoke_tool(CallToolRequestParams::new(name).with_arguments(arguments))
                     .await
-                    .expect_err("a value above the maximum must be refused");
-                assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
-                assert_eq!(error.message, expected, "{name} {field} = {value}");
+                    .expect_rejection("a value above the maximum must be refused");
+                assert_eq!(message, expected, "{name} {field} = {value}");
             }
             // The maximum itself is accepted. The token tools would go on to
             // call Gitea, so they are checked where their arguments are read;
@@ -2928,20 +2976,20 @@ mod tests {
                     parsed.into_selector().expect("maximum accepted");
                 }
                 selection::TOOL => {
-                    let error = mcp
+                    // At its maximum the field passes the bounds check and
+                    // reaches the payload lookup, which finds nothing.
+                    let message = mcp
                         .invoke_tool(CallToolRequestParams::new(name).with_arguments(arguments))
                         .await
-                        .expect_err("the payload does not exist");
-                    assert_eq!(
-                        error.code,
-                        rmcp::model::ErrorCode::RESOURCE_NOT_FOUND,
-                        "{field} at its maximum reaches the payload lookup"
-                    );
+                        .expect_rejection("the payload does not exist");
+                    assert_eq!(message, MISSING_RESOURCE_MESSAGE, "{field} at its maximum");
                 }
                 _ => {
-                    mcp.invoke_tool(CallToolRequestParams::new(name).with_arguments(arguments))
+                    let result = mcp
+                        .invoke_tool(CallToolRequestParams::new(name).with_arguments(arguments))
                         .await
                         .expect("maximum accepted");
+                    assert_ne!(result.is_error, Some(true), "{name} {field}: {result:?}");
                 }
             }
         }
@@ -3164,19 +3212,19 @@ mod tests {
         let names: Vec<&str> = published.iter().map(|tool| tool.name.as_ref()).collect();
 
         for expected in [
-            "server.version",
-            "access_token.create",
-            "access_token.list",
-            "access_token.revoke",
-            "repository.bootstrap",
-            "repository.secret.set_from_file",
-            "result.select",
-            "catalog.search",
-            "catalog.describe",
-            "api.read",
-            "api.mutate",
-            "api.destroy",
-            "api.admin",
+            "server_version",
+            "access_token_create",
+            "access_token_list",
+            "access_token_revoke",
+            "repository_bootstrap",
+            "repository_secret_set",
+            "result_select",
+            "catalog_search",
+            "catalog_describe",
+            "api_read",
+            "api_mutate",
+            "api_destroy",
+            "api_admin",
         ] {
             assert!(names.contains(&expected), "{expected} is not published");
         }
@@ -3185,6 +3233,86 @@ mod tests {
         // rather than merely annotated.
         assert_eq!(published.len(), 13, "published surface: {names:?}");
         assert!(!names.contains(&"repository.get"));
+    }
+
+    #[test]
+    fn every_published_tool_name_fits_the_portable_pattern() {
+        // Model APIs accept only these characters, and clients prefix the name
+        // with their own server label before applying a 64-character limit.
+        for tool in GiteaMcp::list_tools_payload().tools {
+            let name = tool.name.as_ref();
+            assert!(
+                (1..=26).contains(&name.len())
+                    && name
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'),
+                "{name} does not match ^[a-zA-Z0-9_-]{{1,26}}$"
+            );
+        }
+    }
+
+    #[test]
+    fn the_instructions_name_every_published_tool() {
+        for tool in GiteaMcp::list_tools_payload().tools {
+            assert!(
+                server_instructions().contains(&format!("`{}`", tool.name)),
+                "{} is missing from the server instructions",
+                tool.name
+            );
+        }
+    }
+
+    #[test]
+    fn each_published_tool_has_its_stated_domain() {
+        let expected = [
+            (SERVER_VERSION_TOOL, "server"),
+            (ACCESS_TOKEN_CREATE_TOOL, "access_token"),
+            (ACCESS_TOKEN_LIST_TOOL, "access_token"),
+            (ACCESS_TOKEN_REVOKE_TOOL, "access_token"),
+            (bootstrap::TOOL_NAME, "repository"),
+            (repository_secret::TOOL_NAME, "repository"),
+            (selection::TOOL, "result"),
+            (discovery::SEARCH_TOOL, "catalog"),
+            (discovery::DESCRIBE_TOOL, "catalog"),
+            (lanes::READ_TOOL, "api"),
+            (lanes::MUTATE_TOOL, "api"),
+            (lanes::DESTROY_TOOL, "api"),
+            (lanes::ADMIN_TOOL, "api"),
+        ];
+        let published = GiteaMcp::list_tools_payload().tools;
+        assert_eq!(published.len(), expected.len());
+        for (tool, domain) in expected {
+            assert_eq!(hand_written_domain(tool), domain, "{tool}");
+        }
+        // The index and search carry the same domains; the API tools are not
+        // index rows because they execute operations rather than being one.
+        for (tool, domain) in expected
+            .into_iter()
+            .filter(|(tool, _)| lanes::Lane::from_tool_name(tool).is_none())
+        {
+            let entry = index_entries()
+                .iter()
+                .find(|entry| entry.name == tool)
+                .expect("hand-written tool is indexed");
+            assert_eq!(entry.domain, domain, "{tool}");
+            let found = discovery::search(
+                &discovery::SearchArguments {
+                    query: Some(tool.to_string()),
+                    domain: Some(domain.to_string()),
+                    ..discovery::SearchArguments::default()
+                },
+                index_entries(),
+            )
+            .expect("search");
+            assert!(
+                found["matches"]
+                    .as_array()
+                    .expect("matches")
+                    .iter()
+                    .any(|row| row["name"] == json!(tool)),
+                "{tool} is not found under domain {domain}"
+            );
+        }
     }
 
     #[test]
@@ -3337,17 +3465,17 @@ mod tests {
             error.message
         );
         assert_eq!(lane_for("repository.delete"), Some(lanes::DESTROY_TOOL));
-        assert_eq!(lane_for("access_token.create"), None);
+        assert_eq!(lane_for("access_token_create"), None);
     }
 
     #[test]
     fn the_orientation_describes_selection_then_execution() {
-        assert!(SERVER_INSTRUCTIONS.contains("catalog.search"));
-        assert!(SERVER_INSTRUCTIONS.contains("api.read"));
-        assert!(SERVER_INSTRUCTIONS.contains("api.admin"));
+        assert!(server_instructions().contains("catalog_search"));
+        assert!(server_instructions().contains("api_read"));
+        assert!(server_instructions().contains("api_admin"));
         // The superseded flat orientation told callers to call generated tools
         // directly; nothing may say that now.
-        assert!(!SERVER_INSTRUCTIONS.contains("Call the generated tools"));
+        assert!(!server_instructions().contains("Call the generated tools"));
     }
 
     #[tokio::test]
@@ -3448,13 +3576,12 @@ mod tests {
             if field == "args" {
                 arguments.insert("operation_id".to_string(), json!("repository.get"));
             }
-            let error = mcp
+            let message = mcp
                 .invoke_tool(CallToolRequestParams::new(tool).with_arguments(arguments))
                 .await
-                .expect_err("a misnamed field must be refused");
-            assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+                .expect_rejection("a misnamed field must be refused");
             assert_eq!(
-                error.message,
+                message,
                 format!(
                     "arguments do not match the tool schema: `{field}` is not a field; \
                      use `{published}`"
@@ -3475,7 +3602,7 @@ mod tests {
             .expect("client"),
         );
         let mcp = test_mcp(client);
-        let error = mcp
+        let message = mcp
             .invoke_tool(
                 CallToolRequestParams::new(discovery::DESCRIBE_TOOL).with_arguments(
                     Map::from_iter([
@@ -3485,11 +3612,11 @@ mod tests {
                 ),
             )
             .await
-            .expect_err("a misnamed field must be refused beside the published one");
-        assert!(error.message.ends_with("use `operation_id`"));
+            .expect_rejection("a misnamed field must be refused beside the published one");
+        assert!(message.ends_with("use `operation_id`"));
 
         // Every misnamed field is reported at once, so one corrected call works.
-        let error = mcp
+        let message = mcp
             .invoke_tool(CallToolRequestParams::new(lanes::READ_TOOL).with_arguments(
                 Map::from_iter([
                     ("tool".to_string(), json!("repository.get")),
@@ -3497,9 +3624,9 @@ mod tests {
                 ]),
             ))
             .await
-            .expect_err("misnamed fields must be refused");
+            .expect_rejection("misnamed fields must be refused");
         assert_eq!(
-            error.message,
+            message,
             "arguments do not match the tool schema: `tool` is not a field; \
              use `operation_id`; `args` is not a field; use `arguments`"
         );
@@ -3536,7 +3663,7 @@ mod tests {
             ))
             .await
             .expect_rejection("a destructive operation must not run on the read lane");
-        assert!(error.contains("api.destroy"));
+        assert!(error.contains("api_destroy"));
 
         let error = mcp
             .invoke_tool(
@@ -3547,7 +3674,7 @@ mod tests {
             )
             .await
             .expect_rejection("an administrative operation must not run on the mutate lane");
-        assert!(error.contains("api.admin"));
+        assert!(error.contains("api_admin"));
     }
 
     #[tokio::test]
@@ -3696,7 +3823,7 @@ mod tests {
             .await
             .expect_rejection("a ledger-replaced operation is not catalog-executed");
         assert!(
-            error.starts_with("getVersion is served by the hand-written tool server.version"),
+            error.starts_with("getVersion is served by the hand-written tool server_version"),
             "{error}"
         );
     }
@@ -3759,11 +3886,15 @@ mod tests {
 
     #[tokio::test]
     async fn an_unknown_tool_stays_a_protocol_error() {
-        let error = offline_mcp()
-            .invoke_tool(CallToolRequestParams::new("no.such.tool"))
-            .await
-            .expect_err("an unknown tool is a protocol error");
-        assert_eq!(error.code, rmcp::model::ErrorCode::METHOD_NOT_FOUND);
+        // A dotted name gets no special handling: it is unknown like any other.
+        for name in ["no_such_tool", "api.read"] {
+            let error = offline_mcp()
+                .invoke_tool(CallToolRequestParams::new(name))
+                .await
+                .expect_err("an unknown tool is a protocol error");
+            assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+            assert!(!error.message.contains(name), "{}", error.message);
+        }
     }
 
     #[tokio::test]
@@ -3898,7 +4029,7 @@ mod tests {
         );
         let error = test_mcp(client)
             .invoke_tool(CallToolRequestParams::new(lanes::READ_TOOL).with_arguments(
-                Map::from_iter([("operation_id".to_string(), json!("api.read"))]),
+                Map::from_iter([("operation_id".to_string(), json!("api_read"))]),
             ))
             .await
             .expect_rejection("a lane is not an operation");
@@ -3920,7 +4051,7 @@ mod tests {
             .invoke_tool(
                 CallToolRequestParams::new(lanes::DESTROY_TOOL).with_arguments(Map::from_iter([(
                     "operation_id".to_string(),
-                    json!("repository.bootstrap"),
+                    json!("repository_bootstrap"),
                 )])),
             )
             .await
@@ -4055,10 +4186,10 @@ mod tests {
             }
         };
         let message = refuse(lanes::READ_TOOL, json!({"operation_id": lanes::ADMIN_TOOL})).await;
-        assert!(message.starts_with("api.admin is a lane"), "{message}");
+        assert!(message.starts_with("api_admin is a lane"), "{message}");
         let message = refuse(lanes::READ_TOOL, json!({"operation_id": selection::TOOL})).await;
         assert!(
-            message.starts_with("result.select is a hand-written tool"),
+            message.starts_with("result_select is a hand-written tool"),
             "{message}"
         );
     }
@@ -4069,16 +4200,16 @@ mod tests {
             let annotations = tool.annotations.as_ref().expect("annotations");
             let meta = tool.meta.as_ref().expect("metadata channel");
             match tool.name.as_ref() {
-                "api.read" => {
+                "api_read" => {
                     assert_eq!(annotations.read_only_hint, Some(true));
                     assert_eq!(annotations.destructive_hint, Some(false));
                 }
-                "api.admin" => {
+                "api_admin" => {
                     assert_eq!(meta.0["org.cacahuate/administrative"], json!(true));
                     assert_eq!(annotations.destructive_hint, Some(true));
                 }
-                "api.destroy" => assert_eq!(annotations.destructive_hint, Some(true)),
-                "api.mutate" => {
+                "api_destroy" => assert_eq!(annotations.destructive_hint, Some(true)),
+                "api_mutate" => {
                     assert_eq!(annotations.read_only_hint, Some(false));
                     assert_eq!(annotations.destructive_hint, Some(false));
                 }
@@ -4104,17 +4235,17 @@ mod tests {
         let mcp = test_mcp(client);
 
         let search = mcp
-            .invoke_tool(CallToolRequestParams::new("catalog.search").with_arguments(
+            .invoke_tool(CallToolRequestParams::new("catalog_search").with_arguments(
                 Map::from_iter([("query".to_string(), json!("repository.get"))]),
             ))
             .await
             .expect("search dispatches");
         let structured = search.structured_content.expect("structured search result");
-        assert_eq!(structured["matches"][0]["tool"], json!("repository.get"));
+        assert_eq!(structured["matches"][0]["name"], json!("repository.get"));
 
         let described = mcp
             .invoke_tool(
-                CallToolRequestParams::new("catalog.describe").with_arguments(Map::from_iter([(
+                CallToolRequestParams::new("catalog_describe").with_arguments(Map::from_iter([(
                     "operation_id".to_string(),
                     json!("repository.get"),
                 )])),
@@ -4905,7 +5036,7 @@ mod tests {
 
     #[test]
     fn a_refused_version_call_is_also_a_tool_error() {
-        // server.version is the third hand-written tool and had the same
+        // server_version is the third hand-written tool and had the same
         // protocol-error framing. Reachability matters more than the tool does:
         // a client that special-cases protocol failures would treat a Gitea
         // refusal here differently from the identical refusal on any other tool.
@@ -5284,7 +5415,7 @@ mod tests {
             .tools
             .into_iter()
             .find(|tool| tool.name == lanes::READ_TOOL)
-            .expect("api.read");
+            .expect("api_read");
         let schema = Value::Object((*tool.output_schema.expect("output schema")).clone());
         let validator = jsonschema::draft4::new(&schema).expect("schema compiles");
 
@@ -5786,7 +5917,7 @@ mod tests {
             .tools
             .into_iter()
             .find(|tool| tool.name == lanes::READ_TOOL)
-            .expect("api.read");
+            .expect("api_read");
         let schema = Value::Object((*tool.output_schema.expect("output schema")).clone());
         let validator = jsonschema::draft4::new(&schema).expect("schema compiles");
         assert!(validator.is_valid(&structured));
@@ -6469,15 +6600,15 @@ mod tests {
         // no benefit to the reader.
         for moving in ["467", "471", "239", "165", "63", "25", "32"] {
             assert!(
-                !SERVER_INSTRUCTIONS.contains(moving),
+                !server_instructions().contains(moving),
                 "instructions cite {moving}, which moves with the catalog"
             );
         }
-        assert!(SERVER_INSTRUCTIONS.contains(CATALOG_INDEX_URI));
-        assert!(SERVER_INSTRUCTIONS.contains("catalog.search"));
-        assert!(SERVER_INSTRUCTIONS.contains("catalog.describe"));
-        assert!(SERVER_INSTRUCTIONS.contains("gitea-response:"));
-        assert!(SERVER_INSTRUCTIONS.contains(SENSITIVE_RESULT_META));
+        assert!(server_instructions().contains(CATALOG_INDEX_URI));
+        assert!(server_instructions().contains("catalog_search"));
+        assert!(server_instructions().contains("catalog_describe"));
+        assert!(server_instructions().contains("gitea-response:"));
+        assert!(server_instructions().contains(SENSITIVE_RESULT_META));
     }
 
     #[test]
@@ -6585,7 +6716,7 @@ mod tests {
             rmcp::model::ResourceContents::TextResourceContents {
                 text, mime_type, ..
             } => {
-                assert!(text.starts_with("# tool"));
+                assert!(text.starts_with("# name"));
                 assert_eq!(mime_type.as_deref(), Some("text/tab-separated-values"));
             }
             other => panic!("unexpected contents: {other:?}"),
