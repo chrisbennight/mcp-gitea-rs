@@ -2421,7 +2421,7 @@ fn operation_validator(
                 .map(|operation| (operation.operation_id.as_str(), OnceLock::new()))
                 .collect()
         });
-    let invalid = || McpError::internal_error("generated tool schema is invalid", None);
+    let invalid = || McpError::internal_error("generated operation schema is invalid", None);
     let slot = VALIDATORS
         .get(operation.operation_id.as_str())
         .ok_or_else(invalid)?;
@@ -2978,14 +2978,18 @@ mod tests {
                 selection::TOOL => {
                     // At its maximum the field passes the bounds check and
                     // reaches the payload lookup, which finds nothing.
-                    mcp.invoke_tool(CallToolRequestParams::new(name).with_arguments(arguments))
+                    let message = mcp
+                        .invoke_tool(CallToolRequestParams::new(name).with_arguments(arguments))
                         .await
                         .expect_rejection("the payload does not exist");
+                    assert_eq!(message, MISSING_RESOURCE_MESSAGE, "{field} at its maximum");
                 }
                 _ => {
-                    mcp.invoke_tool(CallToolRequestParams::new(name).with_arguments(arguments))
+                    let result = mcp
+                        .invoke_tool(CallToolRequestParams::new(name).with_arguments(arguments))
                         .await
                         .expect("maximum accepted");
+                    assert_ne!(result.is_error, Some(true), "{name} {field}: {result:?}");
                 }
             }
         }

@@ -725,8 +725,11 @@ fn describe_tool() -> Tool {
                 "operation_id": {
                     "type": "string",
                     "maxLength": MAX_NAME_CHARS,
-                    "description": "operation name such as repository.get, upstream operation \
-                                    id such as repoGet, or tool name such as access_token_create"
+                    "description": format!(
+                        "operation name such as repository.get, upstream operation id such as \
+                         repoGet, or tool name such as {}",
+                        crate::ACCESS_TOKEN_CREATE_TOOL
+                    )
                 },
                 "detail": {"type": "string", "enum": ["summary", "full"]}
             }),
