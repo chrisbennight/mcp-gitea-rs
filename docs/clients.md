@@ -1,25 +1,28 @@
 # MCP client compatibility
 
 Use a client that supports Streamable HTTP, a custom Authorization header, and
-MCP session headers. Configure the `/mcp` endpoint and keep the ingress bearer in
+either MCP session headers or MCP protocol 2026-07-28, which has no sessions.
+The server accepts protocol versions 2024-11-05 through 2026-07-28; see
+[MCP protocol versions](architecture/api.md#mcp-protocol-versions). Configure the `/mcp` endpoint and keep the ingress bearer in
 the client's local secret configuration. Stdio and the older separate `/sse`
 transport are not provided.
 
-The migration checks exercised the Linux amd64 container using these official
-SDKs on 2026-09-11:
+The [compatibility checks](../scripts/compatibility/README.md) run these
+official SDKs against the container on each protocol era, and CI runs them
+before an image is published:
 
-| Client | Result |
-| --- | --- |
-| Python MCP SDK 2.2.0, explicit initialization handshake | Negotiated MCP 2025-11-25; tool schemas, catalog discovery, upstream reads, and retained-result retrieval passed |
-| TypeScript MCP SDK 1.30.0 | Initialization, tool schemas, catalog reads, upstream reads, and retained-result retrieval passed |
+| Client | Protocol | Result |
+| --- | --- | --- |
+| Python MCP SDK 2.2.0, explicit initialization handshake | 2025-11-25, in a session | Tool schemas, catalog discovery, upstream reads, and stored-result retrieval from a second session passed |
+| Python MCP SDK 2.2.0, default `Client` (probes with `server/discover`) | 2026-07-28, no session | Same checks passed; no session ID was issued |
+| TypeScript MCP client 2.4.0 (`@modelcontextprotocol/client`), `mode: 'legacy'` | 2025-11-25, in a session | Same checks passed |
+| TypeScript MCP client 2.4.0, pinned to 2026-07-28 | 2026-07-28, no session | Same checks passed |
 
-Those historical checks tested session isolation, which has since been replaced
-by identity ownership. The current compatibility scripts check retrieval across
-sessions using the same operator bearer. The tests use a
-local Gitea fake for controlled responses; the separate token and bootstrap
-integration tests exercise disposable Gitea. These results do not establish
-compatibility with every application built on those SDKs or with the newer
-2026-07-28 protocol.
+The checks share one operator bearer, so they show retrieval across sessions and
+requests, not isolation between callers; identity ownership has its own server
+tests. They use a local Gitea fake for controlled responses; the separate token
+and bootstrap integration tests exercise disposable Gitea. These results do not
+establish compatibility with every application built on those SDKs.
 
 The Python SDK logs `Session termination failed: 202` because this server's
 pinned Rust transport returns HTTP 202 to DELETE. The compatibility check

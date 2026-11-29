@@ -206,7 +206,36 @@ in front of the server logs, audits, or displays them is outside its scope.
 
 ## MCP protocol versions
 
-The server accepts MCP versions that start with an `initialize` handshake:
-2024-11-05 through 2025-11-25. Later versions drop sessions and change the
-format of every request, so supporting them needs its own testing. A request
-for an unsupported version is refused with the list of supported ones.
+The server accepts every MCP version from 2024-11-05 through 2026-07-28 on the
+same `/mcp` endpoint. The newest version is set explicitly, so an SDK upgrade
+cannot start serving a later one before it has been tested. A request for an
+unsupported version is refused with the list of supported ones.
+
+- **2024-11-05 through 2025-11-25** open with an `initialize` handshake and are
+  served in a session.
+- **2026-07-28** has no handshake and no sessions. Each request carries its
+  protocol version and client capabilities in `_meta`, and the
+  `MCP-Protocol-Version`, `Mcp-Method` and, for `tools/call` and
+  `resources/read`, `Mcp-Name` headers. `server/discover` describes the
+  server. The custom `files/authorizeUpload` and `files/authorizeDownload`
+  requests carry `Mcp-Method` but no `Mcp-Name`, so a gateway cannot route
+  them by name.
+
+Nothing the server keeps between requests depends on a session: stored results
+and file transfers belong to the authenticated caller.
+
+The MCP library implements the 2026-07-28 rules, and the server does not
+override them:
+
+- A missing or mismatched header is refused with `-32020` and HTTP 400, and
+  missing request metadata with `-32602` and HTTP 400.
+- A method the server does not implement, such as `ping`, is refused with
+  `-32601` and HTTP 404. Every other error, including an unknown tool and a
+  busy server, is an ordinary JSON-RPC error with HTTP 200. Sessions keep
+  HTTP 200 for all errors.
+- `resources/read` of a missing stored result is refused with `-32602` instead
+  of the older `-32002`.
+- List and read results carry the cache hints `ttlMs: 0` and
+  `cacheScope: "private"`, which tell clients not to cache them. This is the
+  library default and is kept on purpose: resource lists differ per caller.
+- The server sends no log or change notifications, and advertises neither.

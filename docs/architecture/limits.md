@@ -3,8 +3,9 @@
 ## Concurrency
 
 - HTTP requests and MCP tool calls have separate process-wide limits, because a
-  streamed HTTP response can start before its tool call finishes. Creating an
-  MCP session uses the tool-call limit.
+  streamed HTTP response can start before its tool call finishes. Listing,
+  reading and calling all use the tool-call limit, with or without an MCP
+  session.
 - A tool call keeps its slot until the Gitea call and its result are complete,
   even if the client cancels.
 - When a limit is full, new MCP work is refused at once and reports that

@@ -452,6 +452,51 @@ mod tests {
             (headers, value)
         }
 
+        /// A protocol 2026-07-28 request: no session, the protocol metadata in
+        /// `_meta`, and the standard routing headers.
+        async fn call_sessionless(
+            &self,
+            identity: &str,
+            method: &str,
+            mut params: Value,
+        ) -> (StatusCode, reqwest::header::HeaderMap, Value) {
+            params["_meta"] = json!({
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": {},
+            });
+            let mut request = self
+                .client
+                .post(&self.endpoint)
+                .bearer_auth(BEARER)
+                .header("x-mcp-identity", identity)
+                .header("accept", "application/json, text/event-stream")
+                .header("mcp-protocol-version", "2026-07-28")
+                .header("mcp-method", method);
+            if let Some(name) = params
+                .get("name")
+                .or_else(|| params.get("uri"))
+                .and_then(Value::as_str)
+                .filter(|_| matches!(method, "tools/call" | "resources/read"))
+            {
+                request = request.header("mcp-name", name);
+            }
+            let response = request
+                .json(&json!({"jsonrpc":"2.0", "id":1, "method":method, "params":params}))
+                .send()
+                .await
+                .unwrap();
+            let status = response.status();
+            let headers = response.headers().clone();
+            let text = response.text().await.unwrap();
+            let value = serde_json::from_str(&text).unwrap_or_else(|_| {
+                text.lines()
+                    .filter_map(|line| line.strip_prefix("data:"))
+                    .find_map(|line| serde_json::from_str(line).ok())
+                    .unwrap()
+            });
+            (status, headers, value)
+        }
+
         async fn initialize(&self, identity: &str, bearer: &str) -> String {
             let (headers, _) = self.call(identity, bearer, None, "initialize", json!({"protocolVersion":"2025-11-25", "capabilities":{}, "clientInfo":{"name":"fixture", "version":"1"}})).await;
             let session = headers["mcp-session-id"].to_str().unwrap().to_string();
@@ -623,5 +668,64 @@ mod tests {
                 .await;
             assert_eq!(listed.to_string().contains(uri), owns);
         }
+    }
+
+    #[tokio::test]
+    async fn sessionless_requests_keep_retained_results_with_the_identity() {
+        let fixture = fixture().await;
+        let rpc = &fixture.rpc;
+        let alice = token("alice", json!({}));
+        let (status, headers, result) = rpc.call_sessionless(&alice, "tools/call", json!({"name":"api_read", "arguments":{"operation_id":"downloadActionsRunJobLogs", "arguments":{"owner":"fixture", "repo":"fixture", "job_id":1}}})).await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert!(!headers.contains_key("mcp-session-id"));
+        let uri = result["result"]["structuredContent"]["payload"]["resource_uri"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let bob = token("bob", json!({}));
+        for (identity, owns) in [(&alice, true), (&bob, false)] {
+            let (_, _, read) = rpc
+                .call_sessionless(identity, "resources/read", json!({"uri":uri}))
+                .await;
+            let (_, _, selected) = rpc.call_sessionless(identity, "tools/call", json!({"name":"result_select", "arguments":{"uri":uri, "mode":"search", "text":"fixture"}})).await;
+            let (_, _, download) = rpc
+                .call_sessionless(identity, "files/authorizeDownload", json!({"uri":uri}))
+                .await;
+            if owns {
+                assert!(read["result"]["contents"].is_array(), "{read}");
+                assert_eq!(selected["result"]["isError"], false, "{selected}");
+                assert!(download["result"]["download"].is_object(), "{download}");
+            } else {
+                // Protocol 2026-07-28 reports a missing resource as invalid
+                // params rather than the older resource-not-found code.
+                assert_eq!(read["error"]["code"], -32602, "{read}");
+                assert_eq!(selected["result"]["isError"], true, "{selected}");
+                assert!(download.get("error").is_some(), "{download}");
+            }
+        }
+        // The same result is visible to the same identity in a session, where
+        // a missing resource keeps the older code.
+        let session = rpc.initialize(&alice, BEARER).await;
+        let (_, read) = rpc
+            .call(
+                &alice,
+                BEARER,
+                Some(&session),
+                "resources/read",
+                json!({"uri":uri}),
+            )
+            .await;
+        assert!(read["result"]["contents"].is_array(), "{read}");
+        let session = rpc.initialize(&bob, BEARER).await;
+        let (_, read) = rpc
+            .call(
+                &bob,
+                BEARER,
+                Some(&session),
+                "resources/read",
+                json!({"uri":uri}),
+            )
+            .await;
+        assert_eq!(read["error"]["code"], -32002, "{read}");
     }
 }

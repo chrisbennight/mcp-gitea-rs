@@ -689,31 +689,190 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
     }
 
+    const SUPPORTED_VERSIONS: [&str; 5] = [
+        "2024-11-05",
+        "2025-03-26",
+        "2025-06-18",
+        "2025-11-25",
+        "2026-07-28",
+    ];
+
+    /// A sessionless request that must be refused: the case, the request
+    /// body, header changes (`None` removes a header), and the expected HTTP
+    /// status and JSON-RPC error code.
+    type RefusalCase = (
+        &'static str,
+        serde_json::Value,
+        &'static [(&'static str, Option<&'static str>)],
+        StatusCode,
+        i64,
+    );
+
     #[tokio::test]
-    async fn sessionless_protocol_versions_are_refused() {
-        // The server is verified only against protocol versions that open
-        // with `initialize`; a later revision must be refused, not served.
+    async fn handshake_and_sessionless_protocol_versions_share_one_endpoint() {
         let settings = test_settings(None);
         let app = test_app(&settings);
-        let mut request = rpc_request(
-            &serde_json::json!({"jsonrpc":"2.0", "id":1, "method":"tools/list", "params":{"_meta":{
-                "io.modelcontextprotocol/protocolVersion":"2026-07-28",
-                "io.modelcontextprotocol/clientCapabilities":{},
-            }}}),
-            None,
-        );
-        let headers = request.headers_mut();
-        headers.insert("mcp-protocol-version", "2026-07-28".parse().unwrap());
-        headers.insert("mcp-method", "tools/list".parse().unwrap());
-        let response = app.oneshot(request).await.expect("response");
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
-        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(body["error"]["message"], "Unsupported protocol version");
+        for version in &SUPPORTED_VERSIONS[..4] {
+            let initialize = serde_json::json!({"jsonrpc":"2.0", "id":1, "method":"initialize", "params":{"protocolVersion":version, "capabilities":{}, "clientInfo":{"name":"runtime-test", "version":"1"}}});
+            // Clients send no protocol version header with `initialize`.
+            let mut request = rpc_request(&initialize, None);
+            request.headers_mut().remove("mcp-protocol-version");
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert!(response.headers().contains_key("mcp-session-id"));
+            assert_eq!(
+                rpc_json(response).await["result"]["protocolVersion"],
+                *version
+            );
+        }
+
+        let discover =
+            serde_json::json!({"jsonrpc":"2.0", "id":1, "method":"server/discover", "params":{}});
+        let response = app
+            .clone()
+            .oneshot(sessionless_request(&discover))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(!response.headers().contains_key("mcp-session-id"));
+        let discovered = rpc_json(response).await["result"].clone();
         assert_eq!(
-            body["error"]["data"]["supported"],
-            serde_json::json!(["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"])
+            discovered["supportedVersions"],
+            serde_json::json!(SUPPORTED_VERSIONS)
         );
+        let capabilities = discovered["capabilities"].as_object().unwrap();
+        assert!(capabilities.contains_key("tools") && capabilities.contains_key("resources"));
+        assert!(!capabilities.contains_key("logging"), "{discovered}");
+
+        // List results carry the cache hints the revision requires, and only
+        // on the sessionless path.
+        let list = serde_json::json!({"jsonrpc":"2.0", "id":2, "method":"tools/list", "params":{}});
+        let response = app
+            .clone()
+            .oneshot(sessionless_request(&list))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let listed = rpc_json(response).await["result"].clone();
+        assert_eq!(listed["ttlMs"], 0);
+        assert_eq!(listed["cacheScope"], "private");
+        assert!(listed["tools"].as_array().unwrap().len() > 1);
+        let session = initialize_session(&app).await;
+        let response = app
+            .oneshot(rpc_request(&list, Some(&session)))
+            .await
+            .unwrap();
+        let listed = rpc_json(response).await["result"].clone();
+        assert!(listed.get("ttlMs").is_none() && listed["tools"].is_array());
+    }
+
+    #[tokio::test]
+    async fn sessionless_requests_are_refused_as_the_revision_requires() {
+        let settings = test_settings(None);
+        let app = test_app(&settings);
+        let call = serde_json::json!({"jsonrpc":"2.0", "id":1, "method":"tools/call", "params":{"name":"catalog_search", "arguments":{"query":"repository"}}});
+        let response = app
+            .clone()
+            .oneshot(sessionless_request(&call))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(rpc_json(response).await["result"]["isError"], false);
+
+        let mut without_capabilities = sessionless_body(&call);
+        without_capabilities["params"]["_meta"]
+            .as_object_mut()
+            .unwrap()
+            .remove("io.modelcontextprotocol/clientCapabilities");
+        let mut unsupported = sessionless_body(&call);
+        unsupported["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"] =
+            "2099-01-01".into();
+        let unknown_tool = serde_json::json!({"jsonrpc":"2.0", "id":1, "method":"tools/call", "params":{"name":"no_such_tool", "arguments":{}}});
+        let ping = serde_json::json!({"jsonrpc":"2.0", "id":1, "method":"ping", "params":{}});
+        let cases: [RefusalCase; 7] = [
+            (
+                "Mcp-Name differs from the tool",
+                sessionless_body(&call),
+                &[("mcp-name", Some("api_admin"))],
+                StatusCode::BAD_REQUEST,
+                -32020,
+            ),
+            (
+                "Mcp-Name missing",
+                sessionless_body(&call),
+                &[("mcp-name", None)],
+                StatusCode::BAD_REQUEST,
+                -32020,
+            ),
+            (
+                "Mcp-Method differs from the method",
+                sessionless_body(&call),
+                &[("mcp-method", Some("tools/list"))],
+                StatusCode::BAD_REQUEST,
+                -32020,
+            ),
+            (
+                "client capabilities missing",
+                without_capabilities,
+                &[],
+                StatusCode::BAD_REQUEST,
+                -32602,
+            ),
+            (
+                "unsupported revision",
+                unsupported,
+                &[("mcp-protocol-version", Some("2099-01-01"))],
+                StatusCode::BAD_REQUEST,
+                -32022,
+            ),
+            // An unknown tool is an ordinary error, not a missing method.
+            (
+                "unknown tool",
+                sessionless_body(&unknown_tool),
+                &[],
+                StatusCode::OK,
+                -32602,
+            ),
+            (
+                "method removed in 2026-07-28",
+                sessionless_body(&ping),
+                &[],
+                StatusCode::NOT_FOUND,
+                -32601,
+            ),
+        ];
+        for (case, body, changes, status, code) in cases {
+            let mut request = sessionless_request_from_body(&body);
+            for (name, value) in changes {
+                match value {
+                    Some(value) => request.headers_mut().insert(*name, value.parse().unwrap()),
+                    None => request.headers_mut().remove(*name),
+                };
+            }
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), status, "{case}");
+            let reply = rpc_json(response).await;
+            assert_eq!(reply["error"]["code"], code, "{case}: {reply}");
+            if code == -32022 {
+                assert_eq!(
+                    reply["error"]["data"]["supported"],
+                    serde_json::json!(SUPPORTED_VERSIONS)
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn requests_without_any_protocol_version_need_a_session() {
+        // With no version in the header or the body, a request is taken to
+        // be from a handshake client and needs a session.
+        let settings = test_settings(None);
+        let app = test_app(&settings);
+        let call = serde_json::json!({"jsonrpc":"2.0", "id":1, "method":"tools/call", "params":{"name":"catalog_search", "arguments":{"query":"repository"}}});
+        let mut request = rpc_request(&call, None);
+        request.headers_mut().remove("mcp-protocol-version");
+        let response = app.oneshot(request).await.unwrap();
+        assert!(response.status().is_client_error());
+        assert!(!response.headers().contains_key("mcp-session-id"));
     }
 
     #[tokio::test]
@@ -978,6 +1137,44 @@ mod tests {
         request
     }
 
+    /// `value` with the protocol 2026-07-28 metadata added to its params.
+    fn sessionless_body(value: &serde_json::Value) -> serde_json::Value {
+        let mut value = value.clone();
+        value["params"]["_meta"] = serde_json::json!({
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+        });
+        value
+    }
+
+    /// A protocol 2026-07-28 request for `value`: no session, the protocol
+    /// metadata in `_meta`, and the standard routing headers.
+    fn sessionless_request(value: &serde_json::Value) -> Request<Body> {
+        sessionless_request_from_body(&sessionless_body(value))
+    }
+
+    fn sessionless_request_from_body(value: &serde_json::Value) -> Request<Body> {
+        let mut request = rpc_request(value, None);
+        request
+            .headers_mut()
+            .insert("mcp-protocol-version", "2026-07-28".parse().unwrap());
+        let method = value["method"].as_str().unwrap();
+        request
+            .headers_mut()
+            .insert("mcp-method", method.parse().unwrap());
+        let name = match method {
+            "tools/call" => value["params"]["name"].as_str(),
+            "resources/read" => value["params"]["uri"].as_str(),
+            _ => None,
+        };
+        if let Some(name) = name {
+            request
+                .headers_mut()
+                .insert("mcp-name", name.parse().unwrap());
+        }
+        request
+    }
+
     async fn rpc_json(response: Response) -> serde_json::Value {
         let body = tokio::time::timeout(
             Duration::from_secs(5),
@@ -1065,6 +1262,18 @@ mod tests {
             assert_eq!(result["error"]["data"]["outcome"], "not_sent");
         }
         let response = app.clone().oneshot(rpc_request(&serde_json::json!({"jsonrpc":"2.0", "id":3, "method":"resources/read", "params":{"uri":gitea_mcp::CATALOG_INDEX_URI}}), Some(&other))).await.unwrap();
+        assert_eq!(
+            rpc_json(response).await["error"]["data"]["code"],
+            "gitea_execution_busy"
+        );
+        // A request without a session shares the same capacity, and the
+        // refusal stays an ordinary error with HTTP 200.
+        let response = app
+            .clone()
+            .oneshot(sessionless_request(&version))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
             rpc_json(response).await["error"]["data"]["code"],
             "gitea_execution_busy"
