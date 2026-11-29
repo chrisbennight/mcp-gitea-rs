@@ -301,15 +301,13 @@ fn match_row(entry: &IndexEntry) -> Value {
         ("name".to_string(), json!(entry.name)),
         (
             "execution_tool".to_string(),
+            // Resolved by name: a hand-written tool can share an upstream
+            // operation id with a catalog operation, but never its name, and
+            // it is called directly.
             json!(
-                entry
-                    .operation_id
-                    .as_deref()
-                    .and_then(exposed_operation_by_id)
-                    .map_or(entry.name.as_str(), |operation| crate::lanes::lane_of(
-                        operation
-                    )
-                    .tool_name())
+                exposed_operation(&entry.name).map_or(entry.name.as_str(), |operation| {
+                    crate::lanes::lane_of(operation).tool_name()
+                })
             ),
         ),
         ("risk".to_string(), json!(entry.risk)),
@@ -846,11 +844,9 @@ mod tests {
             let row = match_row(entry);
             let execution = row["execution_tool"].as_str().unwrap();
             assert!(tools.iter().any(|tool| tool.name == execution));
-            if let Some(operation) = entry
-                .operation_id
-                .as_deref()
-                .and_then(exposed_operation_by_id)
-            {
+            // Catalog rows run on their API tool; hand-written rows run on
+            // themselves even when they share an upstream operation id.
+            if let Some(operation) = exposed_operation(&entry.name) {
                 assert_eq!(execution, crate::lanes::lane_of(operation).tool_name());
                 let described = describe(
                     &DescribeArguments {
@@ -1139,6 +1135,24 @@ mod tests {
                 .as_array()
                 .is_some_and(|p| !p.is_empty())
         );
+    }
+
+    #[test]
+    fn hand_written_rows_execute_through_themselves() {
+        // repository_secret_set shares its upstream operation id with a
+        // catalog operation that runs on an API tool; search must still name
+        // the tool itself, as describe does.
+        for entry in index_entries()
+            .iter()
+            .filter(|entry| exposed_operation(&entry.name).is_none())
+        {
+            assert_eq!(
+                match_row(entry)["execution_tool"],
+                json!(entry.name),
+                "{}",
+                entry.name
+            );
+        }
     }
 
     #[test]

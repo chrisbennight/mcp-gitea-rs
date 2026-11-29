@@ -1482,9 +1482,22 @@ fn output_schema() -> Map<String, Value> {
                 "items": {
                     "type": "object",
                     "properties": {
-                        "tool": {"type": "string"},
-                        "operation_id": {"type": "string"},
-                        "arguments": {"type": "object", "additionalProperties": true},
+                        "tool": {
+                            "type": "string",
+                            "description": "published tool to call to undo this step"
+                        },
+                        "operation_id": {
+                            "type": "string",
+                            "description": "upstream operation the step runs; when tool is an API \
+                                            tool, pass it as that tool's operation_id"
+                        },
+                        "arguments": {
+                            "type": "object",
+                            "additionalProperties": true,
+                            "description": "the operation's arguments; pass them as an API \
+                                            tool's arguments field, or as the arguments of any \
+                                            other tool"
+                        },
                         "reason": {"type": "string"}
                     },
                     "required": ["tool", "operation_id", "arguments", "reason"],
