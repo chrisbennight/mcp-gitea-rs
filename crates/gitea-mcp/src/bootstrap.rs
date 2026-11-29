@@ -323,8 +323,7 @@ pub fn parse(arguments: Option<Map<String, Value>>) -> Result<Arguments, &'stati
 
 pub fn validate_input(arguments: &Map<String, Value>) -> Result<(), String> {
     let schema = Value::Object(tool().input_schema.as_ref().clone());
-    let validator = jsonschema::draft4::options()
-        .build(&schema)
+    let validator = crate::compile_schema(&schema)
         .map_err(|_| "repository bootstrap schema is invalid".to_string())?;
     validator
         .validate(&Value::Object(arguments.clone()))
@@ -1313,9 +1312,8 @@ fn validate_operation(
     let operation =
         exposed_operation_by_id(operation_id).ok_or("bootstrap operation is missing")?;
     let schema = Value::Object(operation.input_schema.clone());
-    let validator = jsonschema::draft4::options()
-        .build(&schema)
-        .map_err(|_| "bootstrap operation schema is invalid")?;
+    let validator =
+        crate::compile_schema(&schema).map_err(|_| "bootstrap operation schema is invalid")?;
     validator
         .validate(&Value::Object(arguments))
         .map_err(|_| "bootstrap declaration does not match a Gitea operation")

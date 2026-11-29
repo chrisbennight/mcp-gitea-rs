@@ -589,11 +589,14 @@ impl GiteaMcp {
     /// fault the caller cannot correct.
     pub async fn invoke_tool(
         &self,
-        params: CallToolRequestParams,
+        mut params: CallToolRequestParams,
     ) -> Result<CallToolResult, McpError> {
         let _permit = self.execution_permit()?;
         if !is_published_tool(&params.name) {
             return Err(unknown_tool(&params.name));
+        }
+        if let Some(arguments) = params.arguments.as_mut() {
+            rewrite_whole_numbers(arguments);
         }
         match self.run_tool(params).await {
             Ok(result) => Ok(result),
@@ -969,6 +972,56 @@ fn refuse_misnamed_fields(
     ))
 }
 
+/// Largest integer that every JSON reader holds exactly (2^53 - 1).
+const MAX_EXACT_INTEGER: f64 = 9_007_199_254_740_991.0;
+
+/// Rewrite every whole number written with a fraction or an exponent, such as
+/// `2.0` or `1e3`, as the same integer.
+///
+/// JSON Schema 2020-12 counts `2.0` as an integer, so the schema check accepts
+/// it, but Gitea does not: it refuses `2.0` in a JSON body, and reads it as
+/// `0` in a query or path parameter. The rewrite keeps the value and changes
+/// only how it is written, so the schema check and Gitea agree. A number
+/// beyond 2^53 - 1 is left as written, because its fraction may already have
+/// been lost when it was read.
+fn rewrite_whole_numbers(arguments: &mut Map<String, Value>) {
+    let mut pending: Vec<&mut Value> = arguments.values_mut().collect();
+    while let Some(value) = pending.pop() {
+        match value {
+            Value::Number(number) => {
+                if let Some(whole) = number
+                    .as_f64()
+                    .filter(|_| number.is_f64())
+                    .filter(|value| value.fract() == 0.0 && value.abs() <= MAX_EXACT_INTEGER)
+                {
+                    // The bound above makes this conversion exact.
+                    #[allow(clippy::cast_possible_truncation)]
+                    let whole = whole as i64;
+                    *number = whole.into();
+                }
+            }
+            Value::Array(items) => pending.extend(items.iter_mut()),
+            Value::Object(members) => pending.extend(members.values_mut()),
+            Value::Null | Value::Bool(_) | Value::String(_) => {}
+        }
+    }
+}
+
+/// Compile an argument schema the way MCP clients read it.
+///
+/// MCP treats a schema that names no version as JSON Schema 2020-12, so every
+/// argument schema is compiled as 2020-12. That version checks `format` only
+/// when asked; it is turned on so that dates and email addresses are still
+/// refused before Gitea is called. Formats the library does not know, such as
+/// Gitea's `int64`, are ignored.
+pub(crate) fn compile_schema(
+    schema: &Value,
+) -> Result<jsonschema::Validator, jsonschema::ValidationError<'static>> {
+    jsonschema::draft202012::options()
+        .should_validate_formats(true)
+        .build(schema)
+}
+
 /// Check a hand-written tool's arguments against its published input schema,
 /// then deserialize them.
 ///
@@ -1010,8 +1063,8 @@ fn published_schema_violation(tool: &str, instance: &Value) -> Option<String> {
                 .iter()
                 .map(|published| {
                     let schema = Value::Object(published.input_schema.as_ref().clone());
-                    let validator = jsonschema::validator_for(&schema)
-                        .expect("every published input schema compiles");
+                    let validator =
+                        compile_schema(&schema).expect("every published input schema compiles");
                     (published.name.to_string(), validator)
                 })
                 .collect()
@@ -2415,9 +2468,7 @@ fn operation_validator(
         .get(operation.operation_id.as_str())
         .ok_or_else(invalid)?;
     slot.get_or_init(|| {
-        jsonschema::draft4::options()
-            .build(&Value::Object(operation.input_schema.clone()))
-            .map_err(|_| ())
+        compile_schema(&Value::Object(operation.input_schema.clone())).map_err(|_| ())
     })
     .as_ref()
     .map_err(|()| invalid())
@@ -2796,11 +2847,10 @@ mod tests {
     }
 
     #[test]
-    fn every_registered_schema_compiles_as_draft_four() {
+    fn every_registered_schema_compiles_as_json_schema_2020_12() {
         let compiles = |name: &str, schema: &Map<String, Value>| {
             let schema = Value::Object(schema.clone());
-            jsonschema::draft4::options()
-                .build(&schema)
+            compile_schema(&schema)
                 .unwrap_or_else(|error| panic!("invalid schema for {name}: {error}"));
         };
 
@@ -3015,7 +3065,7 @@ mod tests {
                 }}
             }}
         });
-        let validator = jsonschema::validator_for(&schema).expect("schema");
+        let validator = crate::compile_schema(&schema).expect("schema");
         let instance = json!({"hooks": [{"config": {"hunter2-SENSITIVE": 5}}]});
         let error = validator.iter_errors(&instance).next().expect("violation");
         assert_eq!(
@@ -3042,10 +3092,9 @@ mod tests {
                 json!({"items": {"xSENSITIVE": 1}}),
                 " at /items/*: expected string, received number",
             ),
-            // A draft 4 tuple position followed by a caller map.
+            // A tuple position followed by a caller map.
             (
-                json!({"$schema": "http://json-schema.org/draft-04/schema#",
-                "properties": {"pair": {"type": "array", "items": [
+                json!({"properties": {"pair": {"type": "array", "prefixItems": [
                     {"type": "string"},
                     {"type": "object", "additionalProperties": {"type": "string"}}
                 ]}}}),
@@ -3070,7 +3119,7 @@ mod tests {
             ),
         ];
         for (schema, instance, expected) in cases {
-            let validator = jsonschema::validator_for(&schema).expect("schema");
+            let validator = crate::compile_schema(&schema).expect("schema");
             let error = validator.iter_errors(&instance).next().expect("violation");
             assert_eq!(describe_schema_error(&error), expected, "{schema}");
         }
@@ -3083,7 +3132,7 @@ mod tests {
             "properties": {"title": {"type": "string", "maxLength": 3}},
             "additionalProperties": false,
         });
-        let validator = jsonschema::validator_for(&schema).expect("schema");
+        let validator = crate::compile_schema(&schema).expect("schema");
         // A credential pasted where a property name belongs.
         let instance = json!({"hunter2-SENSITIVE": 1, "b": 2});
         let error = validator.iter_errors(&instance).next().expect("violation");
@@ -3309,7 +3358,7 @@ mod tests {
             json!(["upload"])
         );
         let schema = Value::Object((*tool.input_schema).clone());
-        let validator = jsonschema::draft4::new(&schema).expect("schema compiles");
+        let validator = crate::compile_schema(&schema).expect("schema compiles");
         assert!(validator.is_valid(&json!({
             "owner": "alice",
             "repo": "demo",
@@ -4241,6 +4290,183 @@ mod tests {
         assert!(structured["input_schema"].is_object());
     }
 
+    #[test]
+    fn whole_numbers_written_with_a_fraction_become_integers() {
+        let mut arguments = json!({
+            "index": 2.0,
+            "limit": 1e3,
+            "negative": -4.0,
+            "fraction": 1.5,
+            "integer": 7,
+            "text": "2.0",
+            "nested": {"items": [3.0, {"page": 5.0}]},
+            "beyond_exact": 9_007_199_254_740_994.0
+        })
+        .as_object()
+        .expect("object")
+        .clone();
+        rewrite_whole_numbers(&mut arguments);
+        // `Number` equality compares representation, so `2` here does not
+        // match a `2.0` left in place.
+        assert_eq!(
+            Value::Object(arguments),
+            json!({
+                "index": 2,
+                "limit": 1000,
+                "negative": -4,
+                "fraction": 1.5,
+                "integer": 7,
+                "text": "2.0",
+                "nested": {"items": [3, {"page": 5}]},
+                "beyond_exact": 9_007_199_254_740_994.0
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_hand_written_tool_accepts_a_whole_number_written_with_a_fraction() {
+        let client = Arc::new(
+            GiteaClient::new(
+                "https://gitea.example.test",
+                "test-token",
+                Duration::from_secs(1),
+            )
+            .expect("client"),
+        );
+        let search = test_mcp(client)
+            .invoke_tool(
+                CallToolRequestParams::new(discovery::SEARCH_TOOL).with_arguments(Map::from_iter(
+                    [
+                        ("query".to_string(), json!("repository")),
+                        ("limit".to_string(), json!(2.0)),
+                        ("offset".to_string(), json!(0.0)),
+                    ],
+                )),
+            )
+            .await
+            .expect("search dispatches");
+        assert_ne!(search.is_error, Some(true), "{search:?}");
+        let structured = search.structured_content.expect("structured search result");
+        assert_eq!(structured["limit"], json!(2));
+    }
+
+    #[tokio::test]
+    async fn a_whole_number_with_a_fraction_reaches_gitea_as_an_integer_in_a_path() {
+        let (upstream_url, upstream) = loopback_json(
+            "GET /api/v1/repos/alice/demo/issues/2 HTTP/1.1\r\n",
+            r#"{"number":2}"#,
+        )
+        .await;
+        let client = Arc::new(
+            GiteaClient::new(&upstream_url, "test-token", Duration::from_secs(1)).expect("client"),
+        );
+        let result = test_mcp(client)
+            .invoke_tool(CallToolRequestParams::new(lanes::READ_TOOL).with_arguments(
+                Map::from_iter([
+                    ("operation_id".to_string(), json!("issue.get_issue")),
+                    (
+                        "arguments".to_string(),
+                        json!({"owner": "alice", "repo": "demo", "index": 2.0}),
+                    ),
+                ]),
+            ))
+            .await
+            .expect("lane call succeeds");
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        upstream.await.expect("upstream task");
+    }
+
+    #[tokio::test]
+    async fn a_whole_number_with_a_fraction_reaches_gitea_as_an_integer_in_a_query() {
+        let (upstream_url, upstream) = loopback_json(
+            "GET /api/v1/repos/alice/demo/issues?limit=1 HTTP/1.1\r\n",
+            "[]",
+        )
+        .await;
+        let client = Arc::new(
+            GiteaClient::new(&upstream_url, "test-token", Duration::from_secs(1)).expect("client"),
+        );
+        let result = test_mcp(client)
+            .invoke_tool(CallToolRequestParams::new(lanes::READ_TOOL).with_arguments(
+                Map::from_iter([
+                    ("operation_id".to_string(), json!("issue.list_issues")),
+                    (
+                        "arguments".to_string(),
+                        json!({"owner": "alice", "repo": "demo", "limit": 1.0}),
+                    ),
+                ]),
+            ))
+            .await
+            .expect("lane call succeeds");
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        upstream.await.expect("upstream task");
+    }
+
+    #[tokio::test]
+    async fn a_whole_number_with_a_fraction_reaches_gitea_as_an_integer_in_a_body() {
+        let (upstream_url, upstream) = loopback_json_with_request_body(
+            "POST /api/v1/repos/alice/demo/issues HTTP/1.1\r\n",
+            r#"{"milestone":1,"title":"one"}"#,
+            r#"{"number":1}"#,
+        )
+        .await;
+        let client = Arc::new(
+            GiteaClient::new(&upstream_url, "test-token", Duration::from_secs(1)).expect("client"),
+        );
+        let result = test_mcp(client)
+            .invoke_tool(
+                CallToolRequestParams::new(lanes::MUTATE_TOOL).with_arguments(Map::from_iter([
+                    ("operation_id".to_string(), json!("issue.create_issue")),
+                    (
+                        "arguments".to_string(),
+                        json!({
+                            "owner": "alice",
+                            "repo": "demo",
+                            "body": {"milestone": 1.0, "title": "one"}
+                        }),
+                    ),
+                ])),
+            )
+            .await
+            .expect("lane call succeeds");
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        upstream.await.expect("upstream task");
+    }
+
+    #[tokio::test]
+    async fn an_invalid_date_is_refused_before_gitea_is_called() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener");
+        let client = Arc::new(
+            GiteaClient::new(
+                &format!("http://{}", listener.local_addr().expect("address")),
+                "test-token",
+                Duration::from_secs(1),
+            )
+            .expect("client"),
+        );
+        let error = test_mcp(client)
+            .invoke_tool(CallToolRequestParams::new(lanes::READ_TOOL).with_arguments(
+                Map::from_iter([
+                    ("operation_id".to_string(), json!("issue.list_issues")),
+                    (
+                        "arguments".to_string(),
+                        json!({"owner": "alice", "repo": "demo", "since": "yesterday"}),
+                    ),
+                ]),
+            ))
+            .await
+            .expect_rejection("an invalid date-time must fail before any request");
+        assert!(error.contains("at /since: violates `format`"), "{error}");
+        assert!(!error.contains("yesterday"), "{error}");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), listener.accept())
+                .await
+                .is_err()
+        );
+    }
+
     #[tokio::test]
     async fn a_lane_validates_arguments_before_the_upstream_call() {
         let client = Arc::new(
@@ -5134,7 +5360,7 @@ mod tests {
             json!({"next_page":2,"total_count":125,"complete":false})
         );
         let schema = Value::Object(generated_output_schema());
-        assert!(jsonschema::validator_for(&schema).unwrap().is_valid(value));
+        assert!(crate::compile_schema(&schema).unwrap().is_valid(value));
         assert!(measured_len(&result) <= 8_192);
     }
 
@@ -5347,7 +5573,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("{name} is registered"));
             let schema =
                 Value::Object((**tool.output_schema.as_ref().expect("output schema")).clone());
-            let validator = jsonschema::draft4::new(&schema).expect("schema compiles");
+            let validator = crate::compile_schema(&schema).expect("schema compiles");
 
             let structured = mcp
                 .bound_value(name, &value, false)
@@ -5433,7 +5659,7 @@ mod tests {
             .find(|tool| tool.name == lanes::READ_TOOL)
             .expect("api_read");
         let schema = Value::Object((*tool.output_schema.expect("output schema")).clone());
-        let validator = jsonschema::draft4::new(&schema).expect("schema compiles");
+        let validator = crate::compile_schema(&schema).expect("schema compiles");
 
         assert!(
             validator.is_valid(&displaced),
@@ -5935,7 +6161,7 @@ mod tests {
             .find(|tool| tool.name == lanes::READ_TOOL)
             .expect("api_read");
         let schema = Value::Object((*tool.output_schema.expect("output schema")).clone());
-        let validator = jsonschema::draft4::new(&schema).expect("schema compiles");
+        let validator = crate::compile_schema(&schema).expect("schema compiles");
         assert!(validator.is_valid(&structured));
     }
 
