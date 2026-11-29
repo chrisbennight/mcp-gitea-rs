@@ -235,9 +235,9 @@ override them:
 - A method the server does not implement, such as `ping`, is refused with
   `-32601` and HTTP 404. Every other JSON-RPC error, including an unknown tool
   and exhausted execution capacity, has HTTP 200. Sessions keep HTTP 200 for
-  all JSON-RPC errors. Refusals before a request reaches the MCP library, such
-  as a missing bearer (401), a full HTTP admission limit (503) or an unknown
-  session (404), are unchanged.
+  all JSON-RPC errors. HTTP refusals outside JSON-RPC are unchanged: a missing
+  bearer (401) and a full HTTP admission limit (503) are refused before the MCP
+  library, and the library refuses an unknown handshake session with 404.
 - `resources/read` of a missing stored result is refused with `-32602` instead
   of the older `-32002`.
 - List and read results carry the cache hints `ttlMs: 0` and

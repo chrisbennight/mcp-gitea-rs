@@ -684,9 +684,11 @@ mod tests {
             .to_owned();
         let bob = token("bob", json!({}));
         for (identity, owns) in [(&alice, true), (&bob, false)] {
-            let (_, _, read) = rpc
+            let (read_status, _, read) = rpc
                 .call_sessionless(identity, "resources/read", json!({"uri":uri}))
                 .await;
+            // Owned or not, the reply is an ordinary JSON-RPC response.
+            assert_eq!(read_status, StatusCode::OK, "{read}");
             let (_, _, selected) = rpc.call_sessionless(identity, "tools/call", json!({"name":"result_select", "arguments":{"uri":uri, "mode":"search", "text":"fixture"}})).await;
             let (_, _, download) = rpc
                 .call_sessionless(identity, "files/authorizeDownload", json!({"uri":uri}))
