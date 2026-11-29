@@ -985,25 +985,28 @@ const MAX_EXACT_INTEGER: f64 = 9_007_199_254_740_991.0;
 /// beyond 2^53 - 1 is left as written, because its fraction may already have
 /// been lost when it was read.
 fn rewrite_whole_numbers(arguments: &mut Map<String, Value>) {
-    let mut pending: Vec<&mut Value> = arguments.values_mut().collect();
-    while let Some(value) = pending.pop() {
-        match value {
-            Value::Number(number) => {
-                if let Some(whole) = number
-                    .as_f64()
-                    .filter(|_| number.is_f64())
-                    .filter(|value| value.fract() == 0.0 && value.abs() <= MAX_EXACT_INTEGER)
-                {
-                    // The bound above makes this conversion exact.
-                    #[allow(clippy::cast_possible_truncation)]
-                    let whole = whole as i64;
-                    *number = whole.into();
-                }
+    arguments.values_mut().for_each(rewrite_whole_number);
+}
+
+/// Rewrite one value and everything inside it. The recursion is as deep as
+/// the arguments are nested, which the JSON parser already limits.
+fn rewrite_whole_number(value: &mut Value) {
+    match value {
+        Value::Number(number) => {
+            if let Some(whole) = number
+                .as_f64()
+                .filter(|_| number.is_f64())
+                .filter(|value| value.fract() == 0.0 && value.abs() <= MAX_EXACT_INTEGER)
+            {
+                // The bound above makes this conversion exact.
+                #[allow(clippy::cast_possible_truncation)]
+                let whole = whole as i64;
+                *number = whole.into();
             }
-            Value::Array(items) => pending.extend(items.iter_mut()),
-            Value::Object(members) => pending.extend(members.values_mut()),
-            Value::Null | Value::Bool(_) | Value::String(_) => {}
         }
+        Value::Array(items) => items.iter_mut().for_each(rewrite_whole_number),
+        Value::Object(members) => members.values_mut().for_each(rewrite_whole_number),
+        Value::Null | Value::Bool(_) | Value::String(_) => {}
     }
 }
 
@@ -4434,7 +4437,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_invalid_date_is_refused_before_gitea_is_called() {
+    async fn invalid_dates_and_email_addresses_are_refused_before_gitea_is_called() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("listener");
@@ -4446,20 +4449,47 @@ mod tests {
             )
             .expect("client"),
         );
-        let error = test_mcp(client)
-            .invoke_tool(CallToolRequestParams::new(lanes::READ_TOOL).with_arguments(
-                Map::from_iter([
-                    ("operation_id".to_string(), json!("issue.list_issues")),
-                    (
-                        "arguments".to_string(),
-                        json!({"owner": "alice", "repo": "demo", "since": "yesterday"}),
-                    ),
-                ]),
-            ))
-            .await
-            .expect_rejection("an invalid date-time must fail before any request");
-        assert!(error.contains("at /since: violates `format`"), "{error}");
-        assert!(!error.contains("yesterday"), "{error}");
+        let mcp = test_mcp(client);
+        for (lane, operation, arguments, location, invalid) in [
+            (
+                lanes::READ_TOOL,
+                "issue.list_issues",
+                json!({"owner": "alice", "repo": "demo", "since": "yesterday"}),
+                "/since",
+                "yesterday",
+            ),
+            (
+                lanes::READ_TOOL,
+                "repository.list_activity_feeds",
+                json!({"owner": "alice", "repo": "demo", "date": "last-tuesday"}),
+                "/date",
+                "last-tuesday",
+            ),
+            (
+                lanes::ADMIN_TOOL,
+                "admin.edit_user",
+                json!({"username": "alice", "body": {
+                    "login_name": "alice", "source_id": 0, "email": "not-an-address"
+                }}),
+                "/body/email",
+                "not-an-address",
+            ),
+        ] {
+            let error = mcp
+                .invoke_tool(
+                    CallToolRequestParams::new(lane).with_arguments(Map::from_iter([
+                        ("operation_id".to_string(), json!(operation)),
+                        ("arguments".to_string(), arguments),
+                    ])),
+                )
+                .await
+                .expect_rejection("an invalid format must fail before any request");
+            assert!(
+                error.contains(&format!("at {location}: violates `format`")),
+                "{error}"
+            );
+            assert!(!error.contains(invalid), "{error}");
+        }
         assert!(
             tokio::time::timeout(Duration::from_millis(30), listener.accept())
                 .await
