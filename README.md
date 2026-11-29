@@ -31,7 +31,7 @@ inputs without constructing REST paths or shell commands.
 catalog. Large results can be returned as temporary resource links; the client
 can retrieve them from another session authenticated as the same identity. See [result handling](docs/clients.md#temporary-results).
 
-**Set up a repository.** Use `repository.bootstrap` to create or adopt a
+**Set up a repository.** Use `repository_bootstrap` to create or adopt a
 repository and apply its settings. Optional access-token creation needs
 separate credentials. Partial failures report completed steps and recovery
 options; bootstrap is not a transaction.
@@ -122,11 +122,11 @@ read [configuration](docs/configuration.md) before exposing the listener.
 
 In your client's tool interface:
 
-1. Call `server.version` with `{}`. Expect a successful response containing
+1. Call `server_version` with `{}`. Expect a successful response containing
    the upstream Gitea version. This checks connectivity, not authenticated access.
-2. Call `catalog.search` with `{"query":"repository.get","limit":5}`.
-3. Call `catalog.describe` with `{"operation_id":"repository.get","detail":"full"}`.
-   Inspect the returned schema, then call `api.read` with the arguments below,
+2. Call `catalog_search` with `{"query":"repository.get","limit":5}`.
+3. Call `catalog_describe` with `{"operation_id":"repository.get","detail":"full"}`.
+   Inspect the returned schema, then call `api_read` with the arguments below,
    replacing the owner and repository with a private repository accessible to
    the service account:
 
@@ -169,7 +169,7 @@ not. Other container platforms and Gitea or Forgejo versions are not yet
 validated. [Client compatibility](docs/clients.md) records the tested SDKs and
 their limits. [Security](SECURITY.md) explains the account and network boundary.
 
-`repository.secret.set_from_file` provides a bounded secret-upload workflow,
+`repository_secret_set` provides a bounded secret-upload workflow,
 but requires a client or gateway implementing the file-transfer extension.
 Ordinary MCP tool calls alone are insufficient. See [file transfers](docs/clients.md#file-transfers).
 

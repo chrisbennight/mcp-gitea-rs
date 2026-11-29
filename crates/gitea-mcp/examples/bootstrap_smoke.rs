@@ -376,7 +376,7 @@ async fn verify_compensated_failure(
         .map_err(|error| error.to_string())?;
     let failed = invoke_raw(
         mcp,
-        "repository.bootstrap",
+        "repository_bootstrap",
         bootstrap_declaration(
             "partial-failure",
             failure_key,
@@ -502,7 +502,7 @@ fn bootstrap_declaration(
 }
 
 async fn bootstrap_success(mcp: &GiteaMcp, arguments: Map<String, Value>) -> Result<Value, String> {
-    let result = invoke_raw(mcp, "repository.bootstrap", arguments).await?;
+    let result = invoke_raw(mcp, "repository_bootstrap", arguments).await?;
     if result.is_error == Some(true) {
         let summary = result
             .structured_content

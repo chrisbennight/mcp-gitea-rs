@@ -4,7 +4,7 @@ use rmcp::model::{MetaObject, Tool, ToolAnnotations};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-pub const TOOL_NAME: &str = "repository.secret.set_from_file";
+pub const TOOL_NAME: &str = "repository_secret_set";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

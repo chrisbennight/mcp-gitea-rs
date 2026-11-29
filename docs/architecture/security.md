@@ -13,11 +13,11 @@
 ## Gitea credentials
 
 - Normal calls use the service's personal access token.
-- `access_token.create`, `access_token.list`, and `access_token.revoke` use a
+- `access_token_create`, `access_token_list`, and `access_token_revoke` use a
   separate username and password, because Gitea requires them for token
   management. They are optional. Setting only one of the two is a startup error.
   Without them the token tools stay listed and report the missing setting.
-- `repository.bootstrap` checks whether it needs those credentials before
+- `repository_bootstrap` checks whether it needs those credentials before
   sending anything to Gitea.
 - A caller can never choose or supply a Gitea credential.
 
@@ -33,7 +33,7 @@
 
 ## Secret uploads
 
-`repository.secret.set_from_file` sets a repository secret without the value
+`repository_secret_set` sets a repository secret without the value
 passing through the model:
 
 1. The client gets a single-use upload grant: a URL plus a credential header,

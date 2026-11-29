@@ -11,21 +11,22 @@ python3 scripts/generate_api.py
 python3 scripts/generate_api.py --check
 ```
 
-`catalog.search` filters the operation catalog — the generated operations
+`catalog_search` filters the operation catalog — the generated operations
 and the hand-written tools — by keyword, domain, risk, and administrative
-flag, and `catalog.describe` returns one operation's contract — at `full`
-detail, its exact input schema — by tool name or upstream operation id. Both
+flag, and `catalog_describe` returns one operation's contract — at `full`
+detail, its exact input schema — by operation name, tool name, or upstream
+operation id. Both
 answer from the process-local registry without an upstream call, and both
 describe operations rather than the tool listing: the generated operations
 they describe are executed through the lanes, while the hand-written tools
-they describe — `server.version`, the access-token trio, and
-`repository.bootstrap` and `repository.secret.set_from_file` — are called
+they describe — `server_version`, the access-token trio, and
+`repository_bootstrap` and `repository_secret_set` — are called
 directly.
 
-A session lists thirteen tools: the four `api.read`, `api.mutate`,
-`api.destroy`, and `api.admin` execution lanes, the discovery pair, and the
-seven hand-written tools, including `result.select`. A lane runs any catalog operation named by tool name
-or upstream operation id, validated against that operation's generated schema
+A session lists thirteen tools: the four `api_read`, `api_mutate`,
+`api_destroy`, and `api_admin` execution lanes, the discovery pair, and the
+seven hand-written tools, including `result_select`. A lane runs any catalog
+operation named by operation name or upstream operation id, validated against that operation's generated schema
 before anything is sent, with lane routing enforced and the executed
 operation's identity in the result metadata. Catalog operations are not
 published individually, and an operation name handed to `tools/call` is refused
@@ -33,16 +34,17 @@ with the lane that runs it.
 
 Search and describe return `execution_tool`, the actual callable MCP tool.
 Generated operations also carry their canonical `operation_id`; pass that ID and
-the described arguments to the indicated lane. The existing `tool` field remains
-the operation's discovery name. Hand-written tools name themselves as the
-execution tool.
+the described arguments to the indicated lane. The `name` field is the
+operation name for a catalog operation and the tool name for a hand-written
+tool; hand-written tools name themselves as the execution tool. The catalog
+index resource uses the same `name` column.
 
 Search recognizes `CI` as Actions and `PR`/`PRs` as pull requests. These complete
 terms use reviewed meanings, so `PR` does not match unrelated substrings such as
 “property.” Generated agent guidance is searchable alongside names and summaries.
 Exact identifiers still rank first, and pagination remains deterministic.
 
-Use `catalog.describe` for the complete input contract. Search keeps its existing
+Use `catalog_describe` for the complete input contract. Search keeps its existing
 summary view and page limits. Complete bootstrap settings remain in the published
 tool and its full description.
 
@@ -51,10 +53,10 @@ descriptions, and lazily compiled validators are process-wide immutable state.
 The caches contain catalog contracts only. Request arguments, results, retained
 payloads, and credentials are never stored in them.
 
-Generated tool names use a searchable `<domain>.<operation>` shape, such as
+Catalog operation names use a searchable `<domain>.<operation>` shape, such as
 `repository.get`, `repository.create_branch`, and
-`organization.create_team`. Tool arguments are closed JSON Schema objects.
-High-use tools use domain-specific names where Gitea's operation IDs are
+`organization.create_team`. Operation arguments are closed JSON Schema objects.
+High-use operations use domain-specific names where Gitea's operation IDs are
 ambiguous, such as `repository.create_deploy_key`,
 `repository.update_pull_request_branch`, and
 `notification.mark_threads`. Their descriptions include compact use guidance,
@@ -67,7 +69,7 @@ errors. Rejected arguments and failed requests to Gitea are also tool results
 marked as errors, with an explanation in their text; see
 [how failures are reported](architecture/api.md#how-failures-are-reported).
 
-Successful paginated operations and `access_token.list` also return a
+Successful paginated operations and `access_token_list` also return a
 `pagination` object with `next_page`, `total_count`, and `complete`. A null
 value means that the upstream response did not establish that fact. A short
 page alone does not prove completeness. Recognized continuation links are
@@ -99,7 +101,7 @@ full — the result stays a success with `retained: false` and a detail saying
 why, and carries no URI, link, or excerpt, because there is nothing to follow.
 The call itself completed either way.
 
-Use `result.select` with a retained URI to retrieve evidence without loading the
+Use `result_select` with a retained URI to retrieve evidence without loading the
 whole result. Text mode accepts a UTF-8 byte offset and a byte limit. Search mode
 finds the next literal match with bounded surrounding lines; `next_offset`
 continues after that match, so repeated calls make progress even when context
@@ -117,7 +119,7 @@ metadata. A row too large to fit requires a narrower pointer or field selection.
 The original stays available through `resources/read` or the protected download
 extension described in [client compatibility](clients.md#file-transfers).
 
-For example, after retaining a job log, call `result.select` with
+For example, after retaining a job log, call `result_select` with
 `{"uri":"gitea-response:/OPAQUE_REFERENCE","mode":"search","text":"FAILED"}`,
 replacing the example URI with the returned handle. Continue with the returned
 `next_offset` to inspect later matches.
@@ -154,7 +156,7 @@ anything.
 operation giving its name, risk, domain, required arguments, and summary —
 roughly 42KB for the whole catalog, read on demand. It exists so an agent can
 find the right operation by scanning summaries rather than by loading every
-schema. The `catalog.search` and `catalog.describe` tools filter and expand
+schema. The `catalog_search` and `catalog_describe` tools filter and expand
 the same rows for a caller that wants an answer rather than the whole index;
 the three discovery views agree with each other because they derive from one
 catalog, and they describe that catalog rather than the session's tool

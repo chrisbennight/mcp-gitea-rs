@@ -4,8 +4,8 @@
 //! The catalog index resource hands a caller the whole operation catalog in
 //! one read. These tools answer the narrower question — which operation does
 //! X, and what exactly does it take — without the caller holding the index in
-//! context. `catalog.search` filters and ranks the same rows the index
-//! prints; `catalog.describe` expands one of them to its full contract. All
+//! context. `catalog_search` filters and ranks the same rows the index
+//! prints; `catalog_describe` expands one of them to its full contract. All
 //! three describe the operation catalog itself, not the session's tool
 //! listing: the operations are executed through the lanes rather than
 //! published individually, so discovery is how a caller reaches one at all.
@@ -73,13 +73,13 @@ impl SearchText {
     }
 }
 
-pub const SEARCH_TOOL: &str = "catalog.search";
-pub const DESCRIBE_TOOL: &str = "catalog.describe";
+pub const SEARCH_TOOL: &str = "catalog_search";
+pub const DESCRIBE_TOOL: &str = "catalog_describe";
 
 /// Default page size when the caller does not choose.
 const DEFAULT_SEARCH_LIMIT: usize = 25;
 
-/// How many near-miss names an unknown `catalog.describe` argument reports.
+/// How many near-miss names an unknown `catalog_describe` argument reports.
 const SUGGESTION_COUNT: usize = 3;
 
 /// Character bounds on the free-text arguments, published as `maxLength` and
@@ -93,7 +93,7 @@ pub(crate) const MAX_NAME_CHARS: usize = 128;
 const MAX_QUERY_CHARS: usize = 256;
 const MAX_DOMAIN_CHARS: usize = 64;
 
-/// Largest `limit` and `offset` for `catalog.search`. The catalog holds a few
+/// Largest `limit` and `offset` for `catalog_search`. The catalog holds a few
 /// hundred operations, so this leaves ample room while staying a small number.
 const MAX_SEARCH_COUNT: i64 = 100_000;
 const SEARCH_LIMIT_RANGE: crate::IntegerRange = crate::IntegerRange::new(1, MAX_SEARCH_COUNT);
@@ -129,7 +129,7 @@ pub struct DescribeArguments {
     pub detail: Option<DetailLevel>,
 }
 
-/// Field names callers commonly send in place of `catalog.describe`'s
+/// Field names callers commonly send in place of `catalog_describe`'s
 /// `operation_id`. These names are refused, and the refusal names
 /// `operation_id`.
 pub const DESCRIBE_MISNAMED_FIELDS: &[(&str, &str)] = &[
@@ -148,11 +148,11 @@ pub enum DetailLevel {
 
 /// Filter and rank the index rows.
 ///
-/// Every whitespace-separated query term must match somewhere — tool name,
+/// Every whitespace-separated query term must match somewhere — the row's name,
 /// operation id, domain, or summary, case-insensitively — so adding a term
 /// narrows rather than widens. Ranking puts an exact name first, then name
 /// matches, then everything that matched only through its summary; ties break
-/// on the tool name so a repeated call pages through a stable order.
+/// on the name so a repeated call pages through a stable order.
 ///
 /// A result with no matches at all names the available domains instead of
 /// returning a bare empty list, because the caller's next move is a different
@@ -215,7 +215,7 @@ pub fn search(arguments: &SearchArguments, entries: &[IndexEntry]) -> Result<Val
             Some((rank, entry))
         })
         .collect();
-    matches.sort_by(|left, right| (left.0, &left.1.tool).cmp(&(right.0, &right.1.tool)));
+    matches.sort_by(|left, right| (left.0, &left.1.name).cmp(&(right.0, &right.1.name)));
 
     let total = matches.len();
     let page: Vec<Value> = matches
@@ -298,7 +298,7 @@ fn validated_limit(arguments: &SearchArguments) -> Result<usize, McpError> {
 /// One search match, in the index row's vocabulary plus the operation id.
 fn match_row(entry: &IndexEntry) -> Value {
     let mut row = Map::from_iter([
-        ("tool".to_string(), json!(entry.tool)),
+        ("name".to_string(), json!(entry.name)),
         (
             "execution_tool".to_string(),
             json!(
@@ -306,7 +306,7 @@ fn match_row(entry: &IndexEntry) -> Value {
                     .operation_id
                     .as_deref()
                     .and_then(exposed_operation_by_id)
-                    .map_or(entry.tool.as_str(), |operation| crate::lanes::lane_of(
+                    .map_or(entry.name.as_str(), |operation| crate::lanes::lane_of(
                         operation
                     )
                     .tool_name())
@@ -325,7 +325,8 @@ fn match_row(entry: &IndexEntry) -> Value {
     Value::Object(row)
 }
 
-/// Describe one registered tool, by tool name or upstream operation id.
+/// Describe one catalog operation or published tool, by operation name, tool
+/// name, or upstream operation id.
 ///
 /// `full` returns the exact input schema the named tool validates against;
 /// `summary` stops at the contract a caller needs to decide whether to load it.
@@ -428,7 +429,7 @@ fn describe_generated(spec: &OperationSpec, detail: DetailLevel) -> Value {
 
 fn build_description(spec: &OperationSpec, detail: DetailLevel) -> Value {
     let mut result = Map::from_iter([
-        ("tool".to_string(), json!(spec.tool_name)),
+        ("name".to_string(), json!(spec.tool_name)),
         (
             "execution_tool".to_string(),
             json!(crate::lanes::lane_of(spec).tool_name()),
@@ -487,16 +488,12 @@ fn describe_hand_written(tool: &Tool, detail: DetailLevel) -> Value {
         "mutation"
     };
     let mut result = Map::from_iter([
-        ("tool".to_string(), json!(tool.name)),
+        ("name".to_string(), json!(tool.name)),
         ("execution_tool".to_string(), json!(tool.name)),
         ("risk".to_string(), json!(risk)),
         (
             "domain".to_string(),
-            json!(
-                tool.name
-                    .split_once('.')
-                    .map_or("server", |(domain, _)| domain)
-            ),
+            json!(crate::hand_written_domain(&tool.name)),
         ),
         (
             "administrative".to_string(),
@@ -641,18 +638,19 @@ fn discovery_meta() -> MetaObject {
 fn search_tool() -> Tool {
     let mut tool = Tool::new(
         Cow::Borrowed(SEARCH_TOOL),
-        Cow::Borrowed(
-            "Search the registered tool catalog by keyword, domain, risk, or administrative \
-             flag. Every query term must match; results are index rows naming the tool, its \
-             execution_tool, risk, and required arguments. CI and PR aliases are supported. \
-             Follow up with catalog.describe for one tool's schema. Read-only, local to the server.",
-        ),
+        Cow::Owned(format!(
+            "Search the catalog of Gitea operations and this server's own tools by keyword, \
+             domain, risk, or administrative flag. Every query term must match; results are \
+             index rows giving each entry's name, the execution_tool that runs it, its risk, \
+             and its required arguments. CI and PR aliases are supported. Follow up with \
+             {DESCRIBE_TOOL} for one entry's schema. Read-only, local to the server."
+        )),
         Arc::new(json_object_schema(
             json!({
                 "query": {
                     "type": "string",
                     "maxLength": MAX_QUERY_CHARS,
-                    "description": "whitespace-separated terms matched against tool name, \
+                    "description": "whitespace-separated terms matched against name, \
                                     operation id, domain, summary, and guidance; CI means Actions and PR means pull request"
                 },
                 "domain": {
@@ -685,7 +683,7 @@ fn search_tool() -> Tool {
                 "items": {
                     "type": "object",
                     "properties": {
-                        "tool": {"type": "string"},
+                        "name": {"type": "string"},
                         "execution_tool": {"type": "string"},
                         "operation_id": {"type": "string"},
                         "risk": {"type": "string"},
@@ -696,7 +694,7 @@ fn search_tool() -> Tool {
                         "summary": {"type": "string"}
                     },
                     "required": [
-                        "tool", "execution_tool", "risk", "domain", "administrative", "sensitive_result",
+                        "name", "execution_tool", "risk", "domain", "administrative", "sensitive_result",
                         "required", "summary"
                     ],
                     "additionalProperties": false
@@ -715,9 +713,9 @@ fn describe_tool() -> Tool {
     let mut tool = Tool::new(
         Cow::Borrowed(DESCRIBE_TOOL),
         Cow::Borrowed(
-            "Describe one callable operation by tool name or upstream operation id, \
-             including deprecated operations that no listing carries but that remain \
-             callable by exact name. Detail `summary` gives the contract without the \
+            "Describe one catalog operation by operation name or upstream operation id, or \
+             one of this server's tools by tool name. Deprecated operations, which no listing \
+             carries, remain callable by exact name and can be described. Detail `summary` gives the contract without the \
              schema; `full` (the default) includes the exact input schema the operation \
              validates against. An unknown name returns the nearest registered names. \
              Read-only, local to the server.",
@@ -727,8 +725,8 @@ fn describe_tool() -> Tool {
                 "operation_id": {
                     "type": "string",
                     "maxLength": MAX_NAME_CHARS,
-                    "description": "tool name such as repository.get, or upstream operation \
-                                    id such as repoGet"
+                    "description": "operation name such as repository.get, upstream operation \
+                                    id such as repoGet, or tool name such as access_token_create"
                 },
                 "detail": {"type": "string", "enum": ["summary", "full"]}
             }),
@@ -744,7 +742,7 @@ fn describe_tool() -> Tool {
     );
     tool.output_schema = Some(Arc::new(crate::displaceable_output_schema(
         json!({
-            "tool": {"type": "string"},
+            "name": {"type": "string"},
             "execution_tool": {"type": "string"},
             "operation_id": {"type": "string"},
             "risk": {"type": "string"},
@@ -770,7 +768,7 @@ fn describe_tool() -> Tool {
             "input_schema": {"type": "object"},
             "response_headers": {"type": "array", "items": {"type": "string"}}
         }),
-        &["tool", "execution_tool", "risk", "domain"],
+        &["name", "execution_tool", "risk", "domain"],
     )));
     tool.meta = Some(discovery_meta());
     tool
@@ -786,7 +784,7 @@ mod tests {
         let tools = crate::GiteaMcp::list_tools_payload().tools;
         let full = describe(
             &DescribeArguments {
-                name: "repository.bootstrap".into(),
+                name: "repository_bootstrap".into(),
                 detail: None,
             },
             &tools,
@@ -795,7 +793,7 @@ mod tests {
         assert!(full["input_schema"]["properties"]["branch_protections"].is_object());
         let published = tools
             .iter()
-            .find(|tool| tool.name == "repository.bootstrap")
+            .find(|tool| tool.name == "repository_bootstrap")
             .unwrap();
         assert_eq!(
             full["input_schema"],
@@ -817,7 +815,7 @@ mod tests {
         assert!(
             matches(&ci)
                 .iter()
-                .all(|row| row["execution_tool"] == "api.read")
+                .all(|row| row["execution_tool"] == "api_read")
         );
         let prs = search_value(&SearchArguments {
             query: Some("PR".into()),
@@ -832,7 +830,7 @@ mod tests {
                     .unwrap()
                     .to_lowercase()
                     .contains("pull request")
-                    || row["tool"].as_str().unwrap().contains("pull_request")
+                    || row["name"].as_str().unwrap().contains("pull_request")
             );
         }
     }
@@ -878,7 +876,7 @@ mod tests {
             query: Some("repository.get".to_string()),
             ..SearchArguments::default()
         });
-        assert_eq!(matches(&value)[0]["tool"], json!("repository.get"));
+        assert_eq!(matches(&value)[0]["name"], json!("repository.get"));
     }
 
     #[test]
@@ -887,7 +885,7 @@ mod tests {
             query: Some("repoGet".to_string()),
             ..SearchArguments::default()
         });
-        assert_eq!(matches(&value)[0]["tool"], json!("repository.get"));
+        assert_eq!(matches(&value)[0]["name"], json!("repository.get"));
         assert_eq!(matches(&value)[0]["operation_id"], json!("repoGet"));
     }
 
@@ -905,7 +903,7 @@ mod tests {
         assert!(
             matches(&narrow)
                 .iter()
-                .any(|row| row["tool"] == json!("repository.merge_pull_request"))
+                .any(|row| row["name"] == json!("repository.merge_pull_request"))
         );
     }
 
@@ -1080,7 +1078,7 @@ mod tests {
             &crate::GiteaMcp::list_tools_payload().tools,
         )
         .expect("exact name still answers for a dispatchable operation");
-        assert_eq!(described["tool"], json!("issue.delete_comment_deprecated"));
+        assert_eq!(described["name"], json!("issue.delete_comment_deprecated"));
     }
 
     #[test]
@@ -1130,7 +1128,7 @@ mod tests {
             &[],
         )
         .expect("known operation id");
-        assert_eq!(value["tool"], json!("repository.get"));
+        assert_eq!(value["name"], json!("repository.get"));
         assert!(value.get("input_schema").is_none());
         assert!(
             value["parameters"]
@@ -1144,7 +1142,7 @@ mod tests {
         let registered = crate::GiteaMcp::list_tools_payload().tools;
         let value = describe(
             &DescribeArguments {
-                name: "access_token.create".to_string(),
+                name: "access_token_create".to_string(),
                 detail: None,
             },
             &registered,
@@ -1162,11 +1160,11 @@ mod tests {
     fn describe_resolves_hand_written_operation_ids() {
         let registered = crate::GiteaMcp::list_tools_payload().tools;
         for (operation_id, tool) in [
-            ("userCreateToken", "access_token.create"),
-            ("userGetTokens", "access_token.list"),
-            ("userDeleteAccessToken", "access_token.revoke"),
-            ("repositoryBootstrap", "repository.bootstrap"),
-            ("getVersion", "server.version"),
+            ("userCreateToken", "access_token_create"),
+            ("userGetTokens", "access_token_list"),
+            ("userDeleteAccessToken", "access_token_revoke"),
+            ("repositoryBootstrap", "repository_bootstrap"),
+            ("getVersion", "server_version"),
         ] {
             let value = describe(
                 &DescribeArguments {
@@ -1176,7 +1174,7 @@ mod tests {
                 &registered,
             )
             .expect("operation id resolves to its replacement tool");
-            assert_eq!(value["tool"], json!(tool));
+            assert_eq!(value["name"], json!(tool));
             assert_eq!(value["operation_id"], json!(operation_id));
         }
     }
@@ -1188,23 +1186,23 @@ mod tests {
             limit: Some(100),
             ..SearchArguments::default()
         });
-        let tools: Vec<&Value> = matches(&value).iter().map(|row| &row["tool"]).collect();
-        assert!(tools.contains(&&json!("access_token.create")));
-        assert!(tools.contains(&&json!("repository.bootstrap")));
+        let tools: Vec<&Value> = matches(&value).iter().map(|row| &row["name"]).collect();
+        assert!(tools.contains(&&json!("access_token_create")));
+        assert!(tools.contains(&&json!("repository_bootstrap")));
         let negated = search_value(&SearchArguments {
             query: Some("access_token".to_string()),
             administrative: Some(false),
             ..SearchArguments::default()
         });
         for row in matches(&negated) {
-            assert_ne!(row["tool"], json!("access_token.create"));
+            assert_ne!(row["name"], json!("access_token_create"));
         }
     }
 
     #[test]
     fn search_rows_carry_hand_written_operation_ids() {
         let value = search_value(&SearchArguments {
-            query: Some("access_token.list".to_string()),
+            query: Some("access_token_list".to_string()),
             ..SearchArguments::default()
         });
         assert_eq!(matches(&value)[0]["operation_id"], json!("userGetTokens"));

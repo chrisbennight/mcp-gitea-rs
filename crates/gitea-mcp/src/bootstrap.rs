@@ -11,7 +11,7 @@ use serde_json::{Map, Value, json};
 
 mod extensions;
 
-pub const TOOL_NAME: &str = "repository.bootstrap";
+pub const TOOL_NAME: &str = "repository_bootstrap";
 const MAX_ITEMS: usize = 100;
 const MAX_TOKEN_SEARCH_PAGES: u32 = 20;
 
@@ -443,7 +443,7 @@ pub async fn execute(
     if arguments.requires_token_administration() && token_client.is_none() {
         result.failed_step(
             "access_token",
-            "access_token.create",
+            crate::ACCESS_TOKEN_CREATE_TOOL,
             None,
             "Token administration is not configured; no upstream request was sent",
         );
@@ -1014,7 +1014,7 @@ async fn create_access_token(
                 "access token created; value returned once",
             );
             result.compensations.push(Compensation {
-                tool: "access_token.revoke".to_string(),
+                tool: crate::ACCESS_TOKEN_REVOKE_TOOL.to_string(),
                 operation_id: "userDeleteAccessToken".to_string(),
                 arguments: Map::from_iter([("id".to_string(), json!(created.id))]),
                 reason: "revoke token created before failure".to_string(),

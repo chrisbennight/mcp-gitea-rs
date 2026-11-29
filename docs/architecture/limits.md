@@ -33,7 +33,7 @@ the sensitivity flag of the original result.
 
 ## Stored results
 
-- `result.select` returns part of a stored result: a byte range, a text search,
+- `result_select` returns part of a stored result: a byte range, a text search,
   or JSON fields, up to the reply limit or 8 KiB, whichever is smaller.
 - `resources/read` still returns a whole stored result. When file transfers are
   configured, a client can instead ask `files/authorizeDownload` for a

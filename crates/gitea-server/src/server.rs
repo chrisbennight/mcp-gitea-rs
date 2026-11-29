@@ -723,7 +723,7 @@ mod tests {
         let session = initialize_session(&app).await;
 
         let rejected = serde_json::json!({"jsonrpc":"2.0", "id":2, "method":"tools/call",
-            "params":{"name":"server.version", "arguments":{"unexpected":true}}});
+            "params":{"name":"server_version", "arguments":{"unexpected":true}}});
         let response = app
             .clone()
             .oneshot(rpc_request(&rejected, Some(&session)))
@@ -735,7 +735,7 @@ mod tests {
         assert!(body["result"].get("structuredContent").is_none(), "{body}");
         assert_eq!(
             body["result"]["content"][0]["text"],
-            "server.version does not accept arguments"
+            "server_version does not accept arguments"
         );
 
         let unknown = serde_json::json!({"jsonrpc":"2.0", "id":3, "method":"tools/call",
@@ -747,13 +747,13 @@ mod tests {
             .unwrap();
         let body = rpc_json(response).await;
         assert!(body.get("result").is_none(), "{body}");
-        assert_eq!(body["error"]["code"], -32601, "{body}");
+        assert_eq!(body["error"]["code"], -32602, "{body}");
 
         // Arguments that are not an object do not match the MCP call shape. The
         // MCP library chooses the error code; the contract is only that this is
         // a protocol error, not a tool result.
         let malformed = serde_json::json!({"jsonrpc":"2.0", "id":4, "method":"tools/call",
-            "params":{"name":"server.version", "arguments":"not-an-object"}});
+            "params":{"name":"server_version", "arguments":"not-an-object"}});
         let response = app
             .clone()
             .oneshot(rpc_request(&malformed, Some(&session)))
@@ -1042,7 +1042,7 @@ mod tests {
         let app = test_app(&settings);
         let session = initialize_session(&app).await;
         let other = initialize_session(&app).await;
-        let version = serde_json::json!({"jsonrpc":"2.0", "id":2, "method":"tools/call", "params":{"name":"server.version", "arguments":{}}});
+        let version = serde_json::json!({"jsonrpc":"2.0", "id":2, "method":"tools/call", "params":{"name":"server_version", "arguments":{}}});
         let first = app
             .clone()
             .oneshot(rpc_request(&version, Some(&session)))

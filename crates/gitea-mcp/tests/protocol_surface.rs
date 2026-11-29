@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gitea_api::{GiteaClient, TokenLifecycleClient};
-use gitea_mcp::{CATALOG_INDEX_URI, GiteaMcp, SERVER_INSTRUCTIONS};
+use gitea_mcp::{CATALOG_INDEX_URI, GiteaMcp, server_instructions};
 use rmcp::model::{ReadResourceRequestParams, ResourceContents};
 use rmcp::service::{RunningService, ServiceExt};
 use rmcp::{RoleClient, RoleServer};
@@ -62,7 +62,7 @@ async fn a_connected_client_is_handed_the_orientation_instructions() {
         .instructions
         .clone()
         .expect("the server sends instructions");
-    assert_eq!(instructions, SERVER_INSTRUCTIONS);
+    assert_eq!(instructions, server_instructions());
 
     peer.cancel().await.expect("client shuts down");
     server.cancel().await.expect("server shuts down");
@@ -90,7 +90,7 @@ async fn the_catalog_index_is_listed_and_readable_over_the_protocol() {
     match &read.contents[0] {
         ResourceContents::TextResourceContents { text, uri, .. } => {
             assert_eq!(uri, CATALOG_INDEX_URI);
-            assert!(text.starts_with("# tool"), "index header: {text:.40}");
+            assert!(text.starts_with("# name"), "index header: {text:.40}");
             // A line per exposed tool, so a client that read the index can name
             // one without a further round trip.
             let named = text
@@ -116,7 +116,7 @@ async fn a_connected_session_lists_the_published_surface() {
         .expect("tools/list")
         .tools;
     assert!(
-        tools.iter().any(|tool| tool.name == "api.read"),
+        tools.iter().any(|tool| tool.name == "api_read"),
         "a session lists the execution lanes"
     );
     assert!(
@@ -126,10 +126,10 @@ async fn a_connected_session_lists_the_published_surface() {
     assert!(
         tools
             .iter()
-            .any(|tool| tool.name == "repository.secret.set_from_file"),
+            .any(|tool| tool.name == "repository_secret_set"),
         "a session lists the governed secret-input workflow"
     );
-    assert!(tools.iter().any(|tool| tool.name == "result.select"));
+    assert!(tools.iter().any(|tool| tool.name == "result_select"));
     assert_eq!(tools.len(), 13);
 
     peer.cancel().await.expect("client shuts down");

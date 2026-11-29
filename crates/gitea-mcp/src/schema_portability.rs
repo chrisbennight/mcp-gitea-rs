@@ -426,10 +426,10 @@ mod tests {
             .tools
             .into_iter()
             .find(|tool| tool.name == crate::lanes::READ_TOOL)
-            .expect("api.read is published");
+            .expect("api_read is published");
         let schema = Value::Object(
             tool.output_schema
-                .expect("api.read has an output schema")
+                .expect("api_read has an output schema")
                 .as_ref()
                 .clone(),
         );

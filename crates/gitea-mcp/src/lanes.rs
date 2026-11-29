@@ -8,7 +8,7 @@
 //! risk, and flags ride in the call result's metadata channel.
 //!
 //! Lane routing is an enforced invariant, not advice. An administrative
-//! operation executes only through `api.admin`; everything else only through
+//! operation executes only through `api_admin`; everything else only through
 //! the lane matching its generated risk class. A mismatch is refused as an
 //! argument error naming the correct lane, never a silent redirect, so
 //! neither a caller nor an audit line can launder a destructive call through
@@ -30,13 +30,13 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::SENSITIVE_RESULT_META;
-use crate::discovery::{MAX_NAME_CHARS, exceeds_chars, nearest_names};
+use crate::discovery::{DESCRIBE_TOOL, MAX_NAME_CHARS, SEARCH_TOOL, exceeds_chars, nearest_names};
 use crate::json_object_schema;
 
-pub const READ_TOOL: &str = "api.read";
-pub const MUTATE_TOOL: &str = "api.mutate";
-pub const DESTROY_TOOL: &str = "api.destroy";
-pub const ADMIN_TOOL: &str = "api.admin";
+pub const READ_TOOL: &str = "api_read";
+pub const MUTATE_TOOL: &str = "api_mutate";
+pub const DESTROY_TOOL: &str = "api_destroy";
+pub const ADMIN_TOOL: &str = "api_admin";
 
 /// The four lanes, in the order they are published.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -286,39 +286,36 @@ pub fn tools() -> [Tool; 4] {
     [
         lane_tool(
             Lane::Read,
-            "Execute one read-only catalog operation by tool name or upstream operation id. \
-             Find identifiers with catalog.search and their exact argument schema with \
-             catalog.describe; arguments are validated against that schema before anything \
-             is sent. Read-only operations only — other lanes refuse them by name.",
+            "read-only catalog operation",
+            "Read-only operations only — the other API tools refuse them by name.",
         ),
         lane_tool(
             Lane::Mutate,
-            "Execute one non-destructive mutating catalog operation by tool name or upstream \
-             operation id. Find identifiers with catalog.search and their exact argument \
-             schema with catalog.describe; arguments are validated against that schema \
-             before anything is sent. Mutates Gitea.",
+            "non-destructive mutating catalog operation",
+            "Mutates Gitea.",
         ),
         lane_tool(
             Lane::Destroy,
-            "Execute one destructive catalog operation by tool name or upstream operation \
-             id. Find identifiers with catalog.search and their exact argument schema with \
-             catalog.describe; arguments are validated against that schema before anything \
-             is sent. Destructive Gitea mutation.",
+            "destructive catalog operation",
+            "Destructive Gitea mutation.",
         ),
         lane_tool(
             Lane::Admin,
-            "Execute one instance-administration catalog operation by tool name or upstream \
-             operation id, whatever its risk class. Find identifiers with catalog.search \
-             and their exact argument schema with catalog.describe; arguments are validated \
-             against that schema before anything is sent. Administrative; may mutate or \
-             destroy instance state.",
+            "instance-administration catalog operation, whatever its risk class,",
+            "Administrative; may mutate or destroy instance state.",
         ),
     ]
 }
 
 /// One lane tool, its hints derived from the operations it actually routes so
 /// a specification regeneration cannot leave them stale.
-fn lane_tool(lane: Lane, description: &'static str) -> Tool {
+fn lane_tool(lane: Lane, operations: &str, effect: &str) -> Tool {
+    let description = format!(
+        "Execute one {operations} by operation name or upstream operation id. Find \
+         operations with {SEARCH_TOOL} and their exact argument schema with \
+         {DESCRIBE_TOOL}; arguments are validated against that schema before anything \
+         is sent. {effect}"
+    );
     let members = || {
         operation_catalog()
             .operations
@@ -336,19 +333,20 @@ fn lane_tool(lane: Lane, description: &'static str) -> Tool {
     };
     let mut tool = Tool::new(
         Cow::Borrowed(lane.tool_name()),
-        Cow::Borrowed(description),
+        Cow::Owned(description),
         Arc::new(json_object_schema(
             json!({
                 "operation_id": {
                     "type": "string",
                     "maxLength": MAX_NAME_CHARS,
-                    "description": "tool name such as repository.get, or upstream operation \
-                                    id such as repoGet"
+                    "description": "operation name such as repository.get, or upstream \
+                                    operation id such as repoGet"
                 },
                 "arguments": {
                     "type": "object",
-                    "description": "the operation's arguments, exactly as catalog.describe \
-                                    publishes their schema"
+                    "description": format!(
+                        "the operation's arguments, exactly as {DESCRIBE_TOOL} publishes their schema"
+                    )
                 }
             }),
             &["operation_id"],

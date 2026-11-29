@@ -6,7 +6,7 @@ use serde_json::{Map, Value, json};
 
 use crate::resources::StoredResource;
 
-pub const TOOL: &str = "result.select";
+pub const TOOL: &str = "result_select";
 const MAX_REPLY_BYTES: usize = 8 * 1024;
 const MAX_JSON_BYTES: usize = 2 * 1024 * 1024;
 const MAX_WINDOW_BYTES: usize = 4096;

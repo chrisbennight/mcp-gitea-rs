@@ -25,20 +25,20 @@ async def main():
                 initialized = await session.initialize()
                 tools = await session.list_tools()
                 names = {tool.name for tool in tools.tools}
-                assert {"api.read", "catalog.search", "access_token.create"} <= names
+                assert {"api_read", "catalog_search", "access_token_create"} <= names
                 for tool in tools.tools:
                     schema = tool.input_schema
                     assert schema["type"] == "object"
                     assert not ({"oneOf", "anyOf", "allOf"} & schema.keys())
-                version = await session.call_tool("server.version", {})
+                version = await session.call_tool("server_version", {})
                 assert version.structured_content["version"] == "1.26.4"
-                found = await session.call_tool("catalog.search", {"query": "repository"})
+                found = await session.call_tool("catalog_search", {"query": "repository"})
                 assert not found.is_error
                 resources = await session.list_resources()
                 assert any(str(r.uri) == "gitea-catalog:/index" for r in resources.resources)
                 catalog = await session.read_resource("gitea-catalog:/index")
                 assert catalog.contents
-                logs = await session.call_tool("api.read", {
+                logs = await session.call_tool("api_read", {
                     "operation_id": "downloadActionsRunJobLogs",
                     "arguments": {"owner": "fixture", "repo": "fixture", "job_id": 1},
                 })
