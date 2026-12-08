@@ -44,6 +44,7 @@ pub struct Settings {
     pub max_concurrent_requests: usize,
     pub file_public_origin: Option<String>,
     pub identity: Option<crate::identity::IdentityVerifier>,
+    pub authentik: Option<crate::identity::AuthentikVerifier>,
     pub log_level: String,
 }
 
@@ -64,6 +65,10 @@ impl fmt::Debug for Settings {
             )
             .field("host", &self.host)
             .field("identity_verification_configured", &self.identity.is_some())
+            .field(
+                "authentik_verification_configured",
+                &self.authentik.is_some(),
+            )
             .field("port", &self.port)
             .field("allowed_hosts", &self.allowed_hosts)
             .field("allowed_origins", &self.allowed_origins)
@@ -155,6 +160,7 @@ impl Settings {
             .transpose()?;
         Ok(Self {
             identity: identity_from_env()?,
+            authentik: authentik_from_env()?,
             upstream_url,
             service_token,
             token_credentials,
@@ -198,6 +204,40 @@ fn identity_from_env() -> Result<Option<crate::identity::IdentityVerifier>, Sett
         }
     };
     Ok(identity)
+}
+
+const AUTHENTIK_SETTINGS: [&str; 4] = [
+    "GITEA_MCP_AUTHENTIK_ISSUER",
+    "GITEA_MCP_AUTHENTIK_JWKS_URL",
+    "GITEA_MCP_AUTHENTIK_AUDIENCE",
+    "GITEA_MCP_AUTHENTIK_ACTOR",
+];
+
+fn authentik_from_env() -> Result<Option<crate::identity::AuthentikVerifier>, SettingsError> {
+    authentik_from_values(AUTHENTIK_SETTINGS.map(optional))
+}
+
+/// Accept Authentik tokens only when all four settings are present; a partial
+/// set is a configuration error rather than a silently disabled feature.
+fn authentik_from_values(
+    values: [Option<String>; 4],
+) -> Result<Option<crate::identity::AuthentikVerifier>, SettingsError> {
+    match values {
+        [None, None, None, None] => Ok(None),
+        [Some(issuer), Some(jwks_url), Some(audience), Some(actor)] => {
+            crate::identity::AuthentikVerifier::new(&jwks_url, issuer, audience, actor)
+                .map(Some)
+                .map_err(|message| SettingsError::Invalid {
+                    name: "GITEA_MCP_AUTHENTIK_*",
+                    message: message.to_string(),
+                })
+        }
+        _ => Err(SettingsError::Invalid {
+            name: "GITEA_MCP_AUTHENTIK_*",
+            message: "configure ISSUER, JWKS_URL, AUDIENCE, and ACTOR together or omit all four"
+                .to_string(),
+        }),
+    }
 }
 
 fn optional(name: &str) -> Option<String> {
@@ -350,6 +390,34 @@ mod tests {
     }
 
     #[test]
+    fn authentik_settings_are_all_or_none() {
+        let full = [
+            "https://auth.example.test/application/o/upstream/",
+            "https://auth.example.test/application/o/upstream/jwks/",
+            "http://gitea-mcp:8000/mcp",
+            "tyk-exchange",
+        ];
+        assert!(
+            authentik_from_values([None, None, None, None])
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            authentik_from_values(full.map(|value| Some(value.to_string())))
+                .unwrap()
+                .is_some()
+        );
+        for missing in 0..4 {
+            let mut values = full.map(|value| Some(value.to_string()));
+            values[missing] = None;
+            assert!(authentik_from_values(values).is_err(), "missing {missing}");
+        }
+        let mut invalid_url = full.map(|value| Some(value.to_string()));
+        invalid_url[1] = Some("http://auth.example.test/jwks/".to_string());
+        assert!(authentik_from_values(invalid_url).is_err());
+    }
+
+    #[test]
     fn rotation_bearers_share_the_same_minimum_strength() {
         assert!(validate_bearer("current", "0123456789abcdef0123456789abcdef").is_ok());
         assert!(validate_bearer("previous", "short").is_err());
@@ -390,6 +458,7 @@ mod tests {
             max_concurrent_requests: DEFAULT_MAX_CONCURRENT_REQUESTS,
             file_public_origin: None,
             identity: None,
+            authentik: None,
             log_level: "info".to_string(),
         };
 

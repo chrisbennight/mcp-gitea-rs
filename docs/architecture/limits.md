@@ -46,6 +46,8 @@ the sensitivity flag of the original result.
   are kept apart only when identity verification is configured (the
   `GITEA_MCP_IDENTITY_*` settings); each request must then carry a signed
   `X-MCP-Identity` header, and the caller is identified by issuer and subject.
+  An accepted Authentik bearer (the `GITEA_MCP_AUTHENTIK_*` settings) identifies
+  the caller by the Authentik issuer and subject instead.
 - The store limits each item and the total. Per-caller bookkeeping is limited
   separately. Stored data is freed only after its last reader finishes. File
   transfers limit concurrency and streaming time.

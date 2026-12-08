@@ -15,6 +15,10 @@ provider. No particular secret manager or gateway is required.
 | `GITEA_MCP_IDENTITY_JWKS_URL` | Optional gateway verification-key URL; configure with issuer and actor |
 | `GITEA_MCP_IDENTITY_ISSUER` | Exact expected issuer of signed gateway identity assertions |
 | `GITEA_MCP_IDENTITY_ACTOR` | Exact expected gateway `act.sub` claim |
+| `GITEA_MCP_AUTHENTIK_ISSUER` | Optional exact `iss` of Authentik access tokens accepted as the bearer; configure all four `AUTHENTIK` settings or none |
+| `GITEA_MCP_AUTHENTIK_JWKS_URL` | Authentik provider's verification-key URL |
+| `GITEA_MCP_AUTHENTIK_AUDIENCE` | Value the token's `aud` must contain, normally this server's MCP URL |
+| `GITEA_MCP_AUTHENTIK_ACTOR` | Exact expected outermost `act.sub`: the client that exchanged the token |
 | `GITEA_MCP_HOST` | Bind address, default `0.0.0.0` inside the container |
 | `GITEA_MCP_PORT` | Listen port, default `8000` |
 | `GITEA_MCP_ALLOWED_HOSTS` | Comma-separated Host allowlist; use the values in `.env.example` for the loopback Docker example |
@@ -35,7 +39,7 @@ Gitea credential as the ingress bearer.
 Without identity verification settings, both rotation bearers authenticate the
 same operator and share retained results across MCP sessions. An unverified
 `X-MCP-Identity` header cannot select a different owner. For gateway deployments,
-configure all three identity variables. Every MCP request then also requires a
+configure all three identity variables. Every MCP request with the ingress bearer then also requires a
 signed `X-MCP-Identity` assertion: Ed25519, audience `gitea`, the configured issuer
 and actor, and a recent issuance with at most a five-minute lifetime. Missing or
 invalid assertions are rejected, without falling back to the operator identity.
@@ -44,7 +48,21 @@ the retained-result owner; session IDs,
 bearer rotation, and assertion renewal do not change ownership. The gateway
 continues to own policy and permission enforcement for upstream operations.
 
-The JWKS URL must use HTTPS or HTTP on a trusted private/loopback boundary.
+A gateway that exchanges each caller's token at Authentik (OAuth 2.0 token
+exchange) can send the resulting access token as the bearer instead of the
+ingress bearer and `X-MCP-Identity`. Configure all four `AUTHENTIK` settings to
+accept such tokens; a partial set is a startup error, and without them nothing
+changes. A bearer that exactly matches a rotation bearer always takes the
+existing path. Any other bearer is accepted only if it is an RS256 token signed
+by an RSA key from the Authentik key URL, with exactly the configured issuer, an
+audience containing the configured value, an unexpired `exp` (30 seconds of
+clock allowance), a passed `nbf` when present, a non-empty `sub`, and an
+outermost `act.sub` equal to the configured actor. A request that sends such a
+token together with `X-MCP-Identity` is refused. The Authentik issuer and `sub`
+identify the retained-result owner, so results created through the other path
+are not visible through this one.
+
+Both JWKS URLs must use HTTPS or HTTP on a trusted private/loopback boundary.
 Redirects and proxy environment settings are disabled for key retrieval. Key
 responses are bounded to 64 KiB and 32 keys. A successful fetch is cached for
 60 seconds, and a failed fetch is retried after 5 seconds. Keys from the last
