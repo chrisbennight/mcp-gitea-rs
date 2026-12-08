@@ -295,6 +295,7 @@ fn apply_ingress_controls(router: Router, settings: &Settings) -> Router {
         .layer(BearerLayer::new(
             settings.gateway_bearer_current.clone(),
             settings.gateway_bearer_previous.clone(),
+            settings.authentik.clone(),
         ))
 }
 
@@ -390,6 +391,7 @@ mod tests {
             max_concurrent_requests: 1,
             file_public_origin: None,
             identity: None,
+            authentik: None,
             log_level: "info".to_string(),
         }
     }

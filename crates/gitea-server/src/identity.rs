@@ -12,7 +12,9 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use gitea_mcp::ResourceOwner;
-use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header, jwk::JwkSet};
+use jsonwebtoken::{
+    Algorithm, AlgorithmFamily, DecodingKey, Validation, decode, decode_header, jwk::JwkSet,
+};
 use serde::Deserialize;
 use tokio::{sync::Mutex, time::Instant};
 
@@ -30,6 +32,12 @@ const MAX_KEY_AGE: Duration = Duration::from_mins(5);
 pub struct IdentityVerifier {
     issuer: String,
     actor: String,
+    keys: KeySource,
+}
+
+/// One issuer's published verification keys, fetched on demand and cached.
+#[derive(Clone)]
+struct KeySource {
     jwks_url: url::Url,
     client: reqwest::Client,
     cache: Arc<Mutex<Option<CachedKeys>>>,
@@ -56,88 +64,41 @@ struct Actor {
     sub: String,
 }
 
+/// Verifies an Authentik access token that a token-exchanging gateway sends
+/// as the ingress bearer in place of the static bearer and `X-MCP-Identity`.
+#[derive(Clone)]
+pub struct AuthentikVerifier {
+    issuer: String,
+    audience: String,
+    actor: String,
+    keys: KeySource,
+}
+
+/// Marks a request whose caller was identified by an Authentik token, so the
+/// gateway assertion check does not run for it.
+#[derive(Clone, Copy)]
+pub(crate) struct AuthentikAuthenticated;
+
+#[derive(Deserialize)]
+struct AuthentikClaims {
+    sub: String,
+    act: Actor,
+}
+
 impl IdentityVerifier {
     /// Build a verifier for the configured gateway's Ed25519 assertions.
     ///
     /// # Errors
     /// Returns a fixed diagnostic for invalid configuration or client setup.
     pub fn new(jwks_url: &str, issuer: String, actor: String) -> Result<Self, &'static str> {
-        let jwks_url = url::Url::parse(jwks_url).map_err(|_| "invalid identity JWKS URL")?;
-        let private_http = match jwks_url.host() {
-            Some(url::Host::Ipv4(ip)) => ip.is_loopback() || ip.is_private(),
-            Some(url::Host::Ipv6(ip)) => ip.is_loopback() || ip.is_unique_local(),
-            Some(url::Host::Domain(host)) => !host.contains('.'),
-            None => false,
-        };
-        if !(jwks_url.scheme() == "https" || jwks_url.scheme() == "http" && private_http)
-            || !jwks_url.username().is_empty()
-            || jwks_url.password().is_some()
-            || jwks_url.query().is_some()
-            || jwks_url.fragment().is_some()
-            || ResourceOwner::verified(&issuer, &actor).is_none()
-        {
+        if ResourceOwner::verified(&issuer, &actor).is_none() {
             return Err("invalid identity issuer, actor, or JWKS URL");
         }
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(5))
-            .build()
-            .map_err(|_| "could not initialize identity verifier")?;
         Ok(Self {
+            keys: KeySource::new(jwks_url)?,
             issuer,
             actor,
-            jwks_url,
-            client,
-            cache: Arc::new(Mutex::new(None)),
         })
-    }
-
-    async fn keys(&self) -> Option<JwkSet> {
-        // Serialize refreshes and space out failed ones too. Unknown key IDs
-        // and an unavailable key service cannot force unbounded requests to it.
-        let mut cache = self.cache.lock().await;
-        if cache
-            .as_ref()
-            .is_none_or(|cached| Instant::now() >= cached.next_refresh)
-        {
-            let fetched = self.fetch_keys().await;
-            let now = Instant::now();
-            let (keys, delay) = match fetched {
-                Some(keys) => (Some((keys, now)), CACHE_TTL),
-                // Keep the last good keys; MAX_KEY_AGE bounds how long they verify.
-                None => (
-                    cache.take().and_then(|cached| cached.keys),
-                    RETRY_AFTER_FAILURE,
-                ),
-            };
-            *cache = Some(CachedKeys {
-                keys,
-                next_refresh: now + delay,
-            });
-        }
-        let (keys, refreshed) = cache.as_ref()?.keys.as_ref()?;
-        (refreshed.elapsed() < MAX_KEY_AGE).then(|| keys.clone())
-    }
-
-    async fn fetch_keys(&self) -> Option<JwkSet> {
-        let mut response = self.client.get(self.jwks_url.clone()).send().await.ok()?;
-        if !response.status().is_success()
-            || response
-                .content_length()
-                .is_some_and(|size| size > MAX_JWKS_BYTES as u64)
-        {
-            return None;
-        }
-        let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.ok()? {
-            if chunk.len() > MAX_JWKS_BYTES.saturating_sub(body.len()) {
-                return None;
-            }
-            body.extend_from_slice(&chunk);
-        }
-        let keys: JwkSet = serde_json::from_slice(&body).ok()?;
-        (keys.keys.len() <= 32).then_some(keys)
     }
 
     async fn verify(&self, token: &str) -> Option<ResourceOwner> {
@@ -152,7 +113,7 @@ impl IdentityVerifier {
         if kid.len() > 256 {
             return None;
         }
-        let keys = self.keys().await?;
+        let keys = self.keys.keys().await?;
         let key = DecodingKey::from_jwk(keys.find(&kid)?).ok()?;
         let mut validation = Validation::new(Algorithm::EdDSA);
         validation.set_issuer(&[&self.issuer]);
@@ -178,11 +139,168 @@ impl IdentityVerifier {
     }
 }
 
+impl AuthentikVerifier {
+    /// Build a verifier for RS256 tokens from one Authentik provider.
+    ///
+    /// # Errors
+    /// Returns a fixed diagnostic for invalid configuration or client setup.
+    pub fn new(
+        jwks_url: &str,
+        issuer: String,
+        audience: String,
+        actor: String,
+    ) -> Result<Self, &'static str> {
+        let bounded = |value: &str| {
+            !value.is_empty() && value.len() <= 512 && !value.chars().any(char::is_control)
+        };
+        if ![&issuer, &audience, &actor]
+            .iter()
+            .all(|value| bounded(value))
+        {
+            return Err("invalid Authentik issuer, audience, actor, or JWKS URL");
+        }
+        Ok(Self {
+            keys: KeySource::new(jwks_url)?,
+            issuer,
+            audience,
+            actor,
+        })
+    }
+
+    /// Return the caller named by a valid token, or `None` for any token that
+    /// is not RS256 from a published RSA key with the configured issuer,
+    /// audience, and outermost actor, or that has expired.
+    pub(crate) async fn verify(&self, token: &str) -> Option<ResourceOwner> {
+        if token.len() > 16 * 1024 {
+            return None;
+        }
+        let header = decode_header(token).ok()?;
+        if header.alg != Algorithm::RS256 {
+            return None;
+        }
+        let kid = header.kid?;
+        if kid.len() > 256 {
+            return None;
+        }
+        let keys = self.keys.keys().await?;
+        let key = DecodingKey::from_jwk(keys.find(&kid)?).ok()?;
+        if key.family() != AlgorithmFamily::Rsa {
+            return None;
+        }
+        let mut validation = Validation::new(Algorithm::RS256);
+        validation.set_issuer(&[&self.issuer]);
+        validation.set_audience(&[&self.audience]);
+        validation.set_required_spec_claims(&["iss", "sub", "aud", "exp"]);
+        validation.validate_nbf = true;
+        validation.leeway = 30;
+        let claims = decode::<AuthentikClaims>(token, &key, &validation)
+            .ok()?
+            .claims;
+        // Only the outermost actor is compared; nested actors record earlier
+        // delegation and are ignored.
+        if claims.act.sub != self.actor {
+            return None;
+        }
+        ResourceOwner::verified(&self.issuer, &claims.sub)
+    }
+}
+
+impl KeySource {
+    fn new(jwks_url: &str) -> Result<Self, &'static str> {
+        let jwks_url = url::Url::parse(jwks_url).map_err(|_| "invalid identity JWKS URL")?;
+        let private_http = match jwks_url.host() {
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback() || ip.is_private(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback() || ip.is_unique_local(),
+            Some(url::Host::Domain(host)) => !host.contains('.'),
+            None => false,
+        };
+        if !(jwks_url.scheme() == "https" || jwks_url.scheme() == "http" && private_http)
+            || !jwks_url.username().is_empty()
+            || jwks_url.password().is_some()
+            || jwks_url.query().is_some()
+            || jwks_url.fragment().is_some()
+        {
+            return Err("invalid identity issuer, actor, or JWKS URL");
+        }
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(5))
+            .build()
+            .map_err(|_| "could not initialize identity verifier")?;
+        Ok(Self {
+            jwks_url,
+            client,
+            cache: Arc::new(Mutex::new(None)),
+        })
+    }
+
+    async fn keys(&self) -> Option<JwkSet> {
+        // Serialize refreshes and space out failed ones too. Unknown key IDs
+        // and an unavailable key service cannot force unbounded requests to it.
+        let mut cache = self.cache.lock().await;
+        if cache
+            .as_ref()
+            .is_none_or(|cached| Instant::now() >= cached.next_refresh)
+        {
+            // Record the retry delay before fetching, so a caller that is
+            // cancelled mid-fetch still spaces out the next attempt. Keep the
+            // last good keys; MAX_KEY_AGE bounds how long they verify.
+            let previous = cache.take().and_then(|cached| cached.keys);
+            let cached = cache.insert(CachedKeys {
+                keys: previous,
+                next_refresh: Instant::now() + RETRY_AFTER_FAILURE,
+            });
+            let fetched = self.fetch_keys().await;
+            let now = Instant::now();
+            match fetched {
+                Some(keys) => {
+                    cached.keys = Some((keys, now));
+                    cached.next_refresh = now + CACHE_TTL;
+                }
+                // A slow failure waits the full delay from when it ended.
+                None => cached.next_refresh = now + RETRY_AFTER_FAILURE,
+            }
+        }
+        let (keys, refreshed) = cache.as_ref()?.keys.as_ref()?;
+        (refreshed.elapsed() < MAX_KEY_AGE).then(|| keys.clone())
+    }
+
+    async fn fetch_keys(&self) -> Option<JwkSet> {
+        let mut response = self.client.get(self.jwks_url.clone()).send().await.ok()?;
+        if !response.status().is_success()
+            || response
+                .content_length()
+                .is_some_and(|size| size > MAX_JWKS_BYTES as u64)
+        {
+            return None;
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.ok()? {
+            if chunk.len() > MAX_JWKS_BYTES.saturating_sub(body.len()) {
+                return None;
+            }
+            body.extend_from_slice(&chunk);
+        }
+        let keys: JwkSet = serde_json::from_slice(&body).ok()?;
+        (keys.keys.len() <= 32).then_some(keys)
+    }
+}
+
 pub(crate) async fn authenticate(
     State(verifier): State<Option<IdentityVerifier>>,
     mut request: Request,
     next: Next,
 ) -> Response {
+    // The ingress layer already verified an Authentik token and recorded its
+    // owner; such a request carries no gateway assertion.
+    if request
+        .extensions()
+        .get::<AuthentikAuthenticated>()
+        .is_some()
+    {
+        return next.run(request).await;
+    }
     if let Some(verifier) = verifier {
         let mut headers = request.headers().get_all("x-mcp-identity").iter();
         let token = headers.next().and_then(|value| value.to_str().ok());
@@ -246,6 +364,7 @@ mod tests {
     #[derive(Default)]
     struct KeyService {
         unavailable: AtomicBool,
+        slow: AtomicBool,
         requests: AtomicUsize,
     }
 
@@ -261,6 +380,9 @@ mod tests {
 
     async fn jwks(State(service): State<Arc<KeyService>>) -> Response {
         service.requests.fetch_add(1, Ordering::SeqCst);
+        if service.slow.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
         if service.unavailable.load(Ordering::SeqCst) {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
@@ -271,11 +393,70 @@ mod tests {
         verifier_for(Arc::default()).await
     }
 
+    const AUTHENTIK_ISSUER: &str = "https://auth.test/application/o/tyk-upstream-gitea/";
+    const AUTHENTIK_AUDIENCE: &str = "http://gitea-mcp:8000/mcp";
+    /// Public modulus of the test-only key in `testdata/authentik-fixture-rsa.der`.
+    const AUTHENTIK_MODULUS: &str = "0q71o24tqXDeBnmqRUlVPp0gpZUmMHE28bV5v4T2xUl5fIGObcM_1dbNjd1u3IGFr1J5HV6hCjXyfJueL6Z5PO19ohNlux3ImlW4cK5IWbA-9bwEIBVP84VhCK7FSKkaKECLdSB5-hqa3MMfH96cvHedeoEIkLZb8Wgo59BYuCFP1UekgUKC4qhUSYF-YxG5BqIzlnZZUIq4iyzPNLbYh_FbAOBwnQOIib63HGNY8MwPyjCQdR0zKTNRmEmx8_lLUCjrO8y1Zt5W-9VxkGDeXLZmmRjGcYPTPxrVZwwAfk2kakk5QXw6dmzfsE0LNLoONUrkXxeb81KyEHnisciO7Q";
+
+    /// Authentik-style key set: the RSA signing key, plus an Ed25519 key that
+    /// must not verify RS256 tokens even when a token names it.
+    async fn authentik_jwks() -> Json<Value> {
+        Json(json!({"keys":[
+            {"kty":"RSA", "alg":"RS256", "use":"sig", "kid":"authentik", "n":AUTHENTIK_MODULUS, "e":"AQAB"},
+            {"kty":"OKP", "crv":"Ed25519", "alg":"EdDSA", "use":"sig", "kid":"fixture", "x":"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"},
+        ]}))
+    }
+
+    /// An Authentik token as Tyk receives it from token exchange. A `null`
+    /// override removes the claim.
+    fn authentik_token(subject: &str, changes: Value) -> String {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut claims = json!({"iss":AUTHENTIK_ISSUER, "sub":subject, "aud":AUTHENTIK_AUDIENCE, "iat":now, "exp":now+240, "act":{"sub":"tyk-exchange"}, "scope":"tyk"});
+        let Value::Object(changes) = changes else {
+            panic!("fixture overrides must be an object");
+        };
+        for (name, value) in changes {
+            if value.is_null() {
+                claims.as_object_mut().unwrap().remove(&name);
+            } else {
+                claims[name] = value;
+            }
+        }
+        let mut header = Header::new(Algorithm::RS256);
+        header.kid = Some("authentik".into());
+        header.typ = Some("JWT".into());
+        let key =
+            EncodingKey::from_rsa_der(include_bytes!("../testdata/authentik-fixture-rsa.der"));
+        encode(&header, &claims, &key).unwrap()
+    }
+
+    fn authentik_verifier(origin: &str) -> AuthentikVerifier {
+        AuthentikVerifier::new(
+            &format!("{origin}/authentik/jwks"),
+            AUTHENTIK_ISSUER.into(),
+            AUTHENTIK_AUDIENCE.into(),
+            "tyk-exchange".into(),
+        )
+        .unwrap()
+    }
+
+    async fn key_origin(service: Arc<KeyService>) -> (String, tokio::task::JoinHandle<()>) {
+        serve(
+            Router::new()
+                .route("/jwks", get(jwks))
+                .route("/authentik/jwks", get(authentik_jwks))
+                .with_state(service),
+        )
+        .await
+    }
+
     async fn verifier_for(
         service: Arc<KeyService>,
     ) -> (IdentityVerifier, tokio::task::JoinHandle<()>) {
-        let (origin, task) =
-            serve(Router::new().route("/jwks", get(jwks)).with_state(service)).await;
+        let (origin, task) = key_origin(service).await;
         (
             IdentityVerifier::new(
                 &format!("{origin}/jwks"),
@@ -324,6 +505,89 @@ mod tests {
                 .is_none()
         );
         assert!(verifier.verify("invalid").await.is_none());
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn authentik_tokens_need_rs256_issuer_audience_expiry_and_exchange_actor() {
+        let (origin, task) = key_origin(Arc::default()).await;
+        let verifier = authentik_verifier(&origin);
+        let alice = ResourceOwner::verified(AUTHENTIK_ISSUER, "alice");
+        for accepted in [
+            json!({}),
+            json!({"aud":["other", AUTHENTIK_AUDIENCE]}),
+            json!({"nbf":0}),
+            // Only the outermost actor counts.
+            json!({"act":{"sub":"tyk-exchange", "act":{"sub":"earlier"}}}),
+        ] {
+            assert_eq!(
+                verifier
+                    .verify(&authentik_token("alice", accepted.clone()))
+                    .await,
+                alice,
+                "{accepted}"
+            );
+        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        for refused in [
+            json!({"iss":"https://auth.test/application/o/other/"}),
+            json!({"iss":AUTHENTIK_ISSUER.trim_end_matches('/')}),
+            json!({"iss":null}),
+            json!({"aud":"http://other-mcp:8000/mcp"}),
+            json!({"aud":null}),
+            json!({"exp":now - 60}),
+            json!({"exp":null}),
+            json!({"nbf":now + 600}),
+            json!({"act":null}),
+            json!({"act":{"sub":"tyk"}}),
+            json!({"act":{"sub":"earlier", "act":{"sub":"tyk-exchange"}}}),
+            json!({"sub":""}),
+            json!({"sub":null}),
+        ] {
+            assert!(
+                verifier
+                    .verify(&authentik_token("alice", refused.clone()))
+                    .await
+                    .is_none(),
+                "{refused}"
+            );
+        }
+        // A gateway assertion is EdDSA; an HMAC token could be forged from a
+        // published key; and an RS256 header naming a non-RSA key is refused.
+        let claims = json!({"iss":AUTHENTIK_ISSUER, "sub":"alice", "aud":AUTHENTIK_AUDIENCE, "exp":now+240, "act":{"sub":"tyk-exchange"}});
+        let mut hmac = Header::new(Algorithm::HS256);
+        hmac.kid = Some("authentik".into());
+        let rsa =
+            EncodingKey::from_rsa_der(include_bytes!("../testdata/authentik-fixture-rsa.der"));
+        let mut wrong_key = Header::new(Algorithm::RS256);
+        wrong_key.kid = Some("fixture".into());
+        for token in [
+            token(
+                "alice",
+                json!({"iss":AUTHENTIK_ISSUER, "aud":AUTHENTIK_AUDIENCE, "act":{"sub":"tyk-exchange"}}),
+            ),
+            encode(
+                &hmac,
+                &claims,
+                &EncodingKey::from_secret(AUTHENTIK_MODULUS.as_bytes()),
+            )
+            .unwrap(),
+            encode(&wrong_key, &claims, &rsa).unwrap(),
+        ] {
+            assert!(verifier.verify(&token).await.is_none());
+        }
+        let mut tampered = authentik_token("alice", json!({})).into_bytes();
+        let index = tampered.iter().rposition(|byte| *byte == b'.').unwrap() + 1;
+        tampered[index] = if tampered[index] == b'A' { b'B' } else { b'A' };
+        assert!(
+            verifier
+                .verify(std::str::from_utf8(&tampered).unwrap())
+                .await
+                .is_none()
+        );
         task.abort();
     }
 
@@ -380,6 +644,43 @@ mod tests {
         elapse(RETRY_AFTER_FAILURE).await;
         assert!(verifier.verify(&signed).await.is_none());
         assert_eq!(service.requests(), 3);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn a_slow_failed_fetch_delays_the_next_one_from_its_end() {
+        let service = Arc::new(KeyService::default());
+        service.slow.store(true, Ordering::SeqCst);
+        service.set_unavailable(true);
+        let (verifier, task) = verifier_for(service.clone()).await;
+        let signed = token("alice", json!({}));
+        assert!(verifier.verify(&signed).await.is_none());
+        assert_eq!(service.requests(), 1);
+        service.slow.store(false, Ordering::SeqCst);
+        elapse(RETRY_AFTER_FAILURE.saturating_sub(Duration::from_secs(1))).await;
+        assert!(verifier.verify(&signed).await.is_none());
+        assert_eq!(service.requests(), 1);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_fetch_still_delays_the_next_one() {
+        let service = Arc::new(KeyService::default());
+        service.slow.store(true, Ordering::SeqCst);
+        let (verifier, task) = verifier_for(service.clone()).await;
+        let signed = token("alice", json!({}));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), verifier.verify(&signed))
+                .await
+                .is_err()
+        );
+        assert_eq!(service.requests(), 1);
+        service.slow.store(false, Ordering::SeqCst);
+        assert!(verifier.verify(&signed).await.is_none());
+        assert_eq!(service.requests(), 1);
+        elapse(RETRY_AFTER_FAILURE).await;
+        assert!(verifier.verify(&signed).await.is_some());
+        assert_eq!(service.requests(), 2);
         task.abort();
     }
 
@@ -458,6 +759,19 @@ mod tests {
             &self,
             identity: &str,
             method: &str,
+            params: Value,
+        ) -> (StatusCode, reqwest::header::HeaderMap, Value) {
+            self.call_sessionless_as(BEARER, Some(identity), method, params)
+                .await
+        }
+
+        /// A sessionless request with any bearer and an optional gateway
+        /// assertion. A refused request yields a null body.
+        async fn call_sessionless_as(
+            &self,
+            bearer: &str,
+            identity: Option<&str>,
+            method: &str,
             mut params: Value,
         ) -> (StatusCode, reqwest::header::HeaderMap, Value) {
             params["_meta"] = json!({
@@ -467,11 +781,13 @@ mod tests {
             let mut request = self
                 .client
                 .post(&self.endpoint)
-                .bearer_auth(BEARER)
-                .header("x-mcp-identity", identity)
+                .bearer_auth(bearer)
                 .header("accept", "application/json, text/event-stream")
                 .header("mcp-protocol-version", "2026-07-28")
                 .header("mcp-method", method);
+            if let Some(identity) = identity {
+                request = request.header("x-mcp-identity", identity);
+            }
             if let Some(name) = params
                 .get("name")
                 .or_else(|| params.get("uri"))
@@ -488,6 +804,9 @@ mod tests {
             let status = response.status();
             let headers = response.headers().clone();
             let text = response.text().await.unwrap();
+            if status == StatusCode::UNAUTHORIZED {
+                return (status, headers, Value::Null);
+            }
             let value = serde_json::from_str(&text).unwrap_or_else(|_| {
                 text.lines()
                     .filter_map(|line| line.strip_prefix("data:"))
@@ -533,7 +852,14 @@ mod tests {
     }
 
     async fn fixture() -> Fixture {
-        let (identity, keys_task) = verifier().await;
+        let (origin, keys_task) = key_origin(Arc::default()).await;
+        let identity = IdentityVerifier::new(
+            &format!("{origin}/jwks"),
+            "https://gateway.test".into(),
+            "gateway.test".into(),
+        )
+        .unwrap();
+        let authentik = authentik_verifier(&origin);
         let (upstream, upstream_task) = serve(Router::new().route(
             "/api/v1/repos/fixture/fixture/actions/jobs/1/logs",
             get(|| async { "fixture log line\n".repeat(8192) }),
@@ -555,6 +881,7 @@ mod tests {
             max_concurrent_requests: 8,
             file_public_origin: Some("http://127.0.0.1".into()),
             identity: Some(identity),
+            authentik: Some(authentik),
             log_level: "info".into(),
         };
         let client = Arc::new(
@@ -739,5 +1066,54 @@ mod tests {
             )
             .await;
         assert_eq!(read["error"]["code"], -32002, "{read}");
+    }
+    #[tokio::test]
+    async fn authentik_bearer_stands_in_for_the_static_bearer_and_gateway_assertion() {
+        let fixture = fixture().await;
+        let rpc = &fixture.rpc;
+        let authentik = authentik_token("alice", json!({}));
+        let waygate = token("alice", json!({}));
+        let produce = json!({"name":"api_read", "arguments":{"operation_id":"downloadActionsRunJobLogs", "arguments":{"owner":"fixture", "repo":"fixture", "job_id":1}}});
+        let (status, _, result) = rpc
+            .call_sessionless_as(&authentik, None, "tools/call", produce.clone())
+            .await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        let uri = result["result"]["structuredContent"]["payload"]["resource_uri"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        // The result belongs to the Authentik issuer and subject, so the same
+        // subject through the gateway assertion does not own it.
+        let read = json!({"uri":uri});
+        let (_, _, own) = rpc
+            .call_sessionless_as(&authentik, None, "resources/read", read.clone())
+            .await;
+        assert!(own["result"]["contents"].is_array(), "{own}");
+        let (_, _, other) = rpc
+            .call_sessionless(&waygate, "resources/read", read.clone())
+            .await;
+        assert_eq!(other["error"]["code"], -32602, "{other}");
+        // The static path is unchanged: the bearer still needs an assertion.
+        let (status, _, unchanged) = rpc
+            .call_sessionless(&waygate, "tools/call", produce.clone())
+            .await;
+        assert_eq!(status, StatusCode::OK, "{unchanged}");
+        for (bearer, identity) in [
+            // Two identities for one request are refused.
+            (authentik.as_str(), Some(waygate.as_str())),
+            (BEARER, None),
+            (waygate.as_str(), None),
+            ("not-a-token", None),
+        ] {
+            let (status, _, _) = rpc
+                .call_sessionless_as(bearer, identity, "tools/call", produce.clone())
+                .await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
+        let expired = authentik_token("alice", json!({"exp":1}));
+        let (status, _, _) = rpc
+            .call_sessionless_as(&expired, None, "resources/read", read)
+            .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
 }

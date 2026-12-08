@@ -4,6 +4,9 @@
 
 - Every `/mcp` request needs the ingress bearer token. During rotation the
   previous token also works.
+- When the `GITEA_MCP_AUTHENTIK_*` settings are configured, an Authentik access
+  token from a token-exchanging gateway can stand in for the ingress bearer
+  and `X-MCP-Identity`; see [configuration](../configuration.md).
 - The service has one operator. Per-user identity, policy, approval, and audit
   belong in an external gateway.
 - Browser `Origin` headers must match an explicit list; an empty list refuses
