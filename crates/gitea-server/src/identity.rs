@@ -243,20 +243,19 @@ impl KeySource {
             .as_ref()
             .is_none_or(|cached| Instant::now() >= cached.next_refresh)
         {
-            let fetched = self.fetch_keys().await;
-            let now = Instant::now();
-            let (keys, delay) = match fetched {
-                Some(keys) => (Some((keys, now)), CACHE_TTL),
-                // Keep the last good keys; MAX_KEY_AGE bounds how long they verify.
-                None => (
-                    cache.take().and_then(|cached| cached.keys),
-                    RETRY_AFTER_FAILURE,
-                ),
-            };
-            *cache = Some(CachedKeys {
-                keys,
-                next_refresh: now + delay,
+            // Record the retry delay before fetching, so a caller that is
+            // cancelled mid-fetch still spaces out the next attempt. Keep the
+            // last good keys; MAX_KEY_AGE bounds how long they verify.
+            let previous = cache.take().and_then(|cached| cached.keys);
+            let cached = cache.insert(CachedKeys {
+                keys: previous,
+                next_refresh: Instant::now() + RETRY_AFTER_FAILURE,
             });
+            if let Some(keys) = self.fetch_keys().await {
+                let now = Instant::now();
+                cached.keys = Some((keys, now));
+                cached.next_refresh = now + CACHE_TTL;
+            }
         }
         let (keys, refreshed) = cache.as_ref()?.keys.as_ref()?;
         (refreshed.elapsed() < MAX_KEY_AGE).then(|| keys.clone())
@@ -360,6 +359,7 @@ mod tests {
     #[derive(Default)]
     struct KeyService {
         unavailable: AtomicBool,
+        slow: AtomicBool,
         requests: AtomicUsize,
     }
 
@@ -375,6 +375,9 @@ mod tests {
 
     async fn jwks(State(service): State<Arc<KeyService>>) -> Response {
         service.requests.fetch_add(1, Ordering::SeqCst);
+        if service.slow.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
         if service.unavailable.load(Ordering::SeqCst) {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
@@ -636,6 +639,27 @@ mod tests {
         elapse(RETRY_AFTER_FAILURE).await;
         assert!(verifier.verify(&signed).await.is_none());
         assert_eq!(service.requests(), 3);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_fetch_still_delays_the_next_one() {
+        let service = Arc::new(KeyService::default());
+        service.slow.store(true, Ordering::SeqCst);
+        let (verifier, task) = verifier_for(service.clone()).await;
+        let signed = token("alice", json!({}));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), verifier.verify(&signed))
+                .await
+                .is_err()
+        );
+        assert_eq!(service.requests(), 1);
+        service.slow.store(false, Ordering::SeqCst);
+        assert!(verifier.verify(&signed).await.is_none());
+        assert_eq!(service.requests(), 1);
+        elapse(RETRY_AFTER_FAILURE).await;
+        assert!(verifier.verify(&signed).await.is_some());
+        assert_eq!(service.requests(), 2);
         task.abort();
     }
 

@@ -55,12 +55,14 @@ accept such tokens; a partial set is a startup error, and without them nothing
 changes. A bearer that exactly matches a rotation bearer always takes the
 existing path. Any other bearer is accepted only if it is an RS256 token signed
 by an RSA key from the Authentik key URL, with exactly the configured issuer, an
-audience containing the configured value, an unexpired `exp` (30 seconds of
-clock allowance), a passed `nbf` when present, a non-empty `sub`, and an
+audience containing the configured value, an `exp` that has not passed and an
+`nbf` (when present) that has passed, each with 30 seconds of clock allowance,
+a non-empty `sub`, and an
 outermost `act.sub` equal to the configured actor. A request that sends such a
 token together with `X-MCP-Identity` is refused. The Authentik issuer and `sub`
-identify the retained-result owner, so results created through the other path
-are not visible through this one.
+identify the retained-result owner, so results created through a gateway
+assertion are not visible through an Authentik token unless the assertion names
+the same issuer and subject.
 
 Both JWKS URLs must use HTTPS or HTTP on a trusted private/loopback boundary.
 Redirects and proxy environment settings are disabled for key retrieval. Key
