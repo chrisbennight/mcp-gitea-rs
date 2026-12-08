@@ -43,11 +43,12 @@ the sensitivity flag of the original result.
 - Stored results belong to the authenticated caller, not to the MCP session.
   They last until they expire, are evicted, or the process restarts. By default
   every caller is the one operator identity and shares stored results. Callers
-  are kept apart only when identity verification is configured (the
-  `GITEA_MCP_IDENTITY_*` settings); each request must then carry a signed
-  `X-MCP-Identity` header, and the caller is identified by issuer and subject.
-  An accepted Authentik bearer (the `GITEA_MCP_AUTHENTIK_*` settings) identifies
-  the caller by the Authentik issuer and subject instead.
+  are kept apart only when identity verification is configured. With the
+  `GITEA_MCP_IDENTITY_*` settings, each request that uses the ingress bearer
+  must carry a signed `X-MCP-Identity` header, and the caller is identified by
+  issuer and subject. With the `GITEA_MCP_AUTHENTIK_*` settings, an Authentik
+  access token sent as the bearer, without `X-MCP-Identity`, identifies the
+  caller by the Authentik issuer and subject.
 - The store limits each item and the total. Per-caller bookkeeping is limited
   separately. Stored data is freed only after its last reader finishes. File
   transfers limit concurrency and streaming time.

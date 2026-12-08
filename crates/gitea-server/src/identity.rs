@@ -251,10 +251,15 @@ impl KeySource {
                 keys: previous,
                 next_refresh: Instant::now() + RETRY_AFTER_FAILURE,
             });
-            if let Some(keys) = self.fetch_keys().await {
-                let now = Instant::now();
-                cached.keys = Some((keys, now));
-                cached.next_refresh = now + CACHE_TTL;
+            let fetched = self.fetch_keys().await;
+            let now = Instant::now();
+            match fetched {
+                Some(keys) => {
+                    cached.keys = Some((keys, now));
+                    cached.next_refresh = now + CACHE_TTL;
+                }
+                // A slow failure waits the full delay from when it ended.
+                None => cached.next_refresh = now + RETRY_AFTER_FAILURE,
             }
         }
         let (keys, refreshed) = cache.as_ref()?.keys.as_ref()?;
@@ -639,6 +644,22 @@ mod tests {
         elapse(RETRY_AFTER_FAILURE).await;
         assert!(verifier.verify(&signed).await.is_none());
         assert_eq!(service.requests(), 3);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn a_slow_failed_fetch_delays_the_next_one_from_its_end() {
+        let service = Arc::new(KeyService::default());
+        service.slow.store(true, Ordering::SeqCst);
+        service.set_unavailable(true);
+        let (verifier, task) = verifier_for(service.clone()).await;
+        let signed = token("alice", json!({}));
+        assert!(verifier.verify(&signed).await.is_none());
+        assert_eq!(service.requests(), 1);
+        service.slow.store(false, Ordering::SeqCst);
+        elapse(RETRY_AFTER_FAILURE.saturating_sub(Duration::from_secs(1))).await;
+        assert!(verifier.verify(&signed).await.is_none());
+        assert_eq!(service.requests(), 1);
         task.abort();
     }
 
