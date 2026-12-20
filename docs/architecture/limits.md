@@ -64,7 +64,7 @@ Gitea, so memory use does not grow with file size. The operator sets:
 | `GITEA_MCP_PACKAGE_MAX_PENDING` | 4 | Uploads authorized, arriving, staged, or being sent |
 | `GITEA_MCP_PACKAGE_MAX_DISK_BYTES` | Twice the largest file | Total declared size of pending uploads, reserved when the grant is issued |
 | `GITEA_MCP_PACKAGE_RECEIVE_TIMEOUT_SECONDS` | 1800 | Receiving one file's body |
-| `GITEA_MCP_PACKAGE_SEND_TIMEOUT_SECONDS` | 1800 | Sending one file to Gitea |
+| `GITEA_MCP_PACKAGE_SEND_TIMEOUT_SECONDS` | 1800 | Opening one staged file, and separately sending it to Gitea |
 
 A grant must be used within 60 seconds, and a received file within 60 seconds
 of arriving. An upload that does not fit the pending count or disk total is

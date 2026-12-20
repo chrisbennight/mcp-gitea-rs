@@ -707,10 +707,11 @@ mod tests {
             Self { directory, files }
         }
 
+        /// Entries deleted while they are being listed are skipped.
         fn staged(&self) -> Vec<std::fs::Metadata> {
             std::fs::read_dir(&self.directory)
                 .unwrap()
-                .map(|entry| entry.unwrap().metadata().unwrap())
+                .filter_map(|entry| entry.ok()?.metadata().ok())
                 .collect()
         }
 

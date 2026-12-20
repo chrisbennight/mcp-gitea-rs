@@ -107,7 +107,7 @@ pub enum FileError {
     Expired,
     #[error("too many file transfers are outstanding")]
     TooManyOutstanding,
-    #[error("the declared secret exceeds the upload limit")]
+    #[error("the declared file exceeds the upload limit")]
     TooLarge,
     #[error("the uploaded size does not match the declaration")]
     SizeMismatch,
