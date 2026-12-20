@@ -117,7 +117,11 @@ pub(crate) fn write_outcome(
     result: Result<gitea_api::OperationResponse, gitea_api::ApiError>,
 ) -> (&'static str, Option<u16>) {
     match result {
-        Ok(response) if response.success => ("stored", Some(response.status)),
+        // Gitea documents 201 for a new secret and 204 for a replaced one.
+        // Any other success status does not confirm the write.
+        Ok(response) if response.success && matches!(response.status, 201 | 204) => {
+            ("stored", Some(response.status))
+        }
         Ok(response) if definitely_refused(response.status) => ("refused", Some(response.status)),
         Ok(response) => ("unknown", Some(response.status)),
         Err(error) => match error.call_outcome() {
@@ -340,8 +344,14 @@ mod tests {
     fn secret_targets_are_bounded_and_distinct() {
         let scopes = ["write:repository"];
         assert!(arguments(&scopes, &[]).validate().is_err());
-        let many: Vec<(&str, &str, &str)> = (0..=MAX_SECRETS).map(|_| ("o", "r", "N")).collect();
+        let repos: Vec<String> = (0..=MAX_SECRETS).map(|index| format!("r{index}")).collect();
+        let many: Vec<(&str, &str, &str)> =
+            repos.iter().map(|repo| ("o", repo.as_str(), "N")).collect();
         assert!(arguments(&scopes, &many).validate().is_err());
+        assert!(
+            arguments(&scopes, &many[..MAX_SECRETS]).validate().is_ok(),
+            "the limit itself is allowed"
+        );
         assert!(
             arguments(
                 &scopes,

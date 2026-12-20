@@ -918,11 +918,7 @@ impl GiteaMcp {
         audit.event = "create_failed";
         let created = match token_client.create_for(&arguments.username, &request).await {
             Ok(created) => created,
-            Err(error) => {
-                return self
-                    .token_create_failure(token_client, arguments, &error, audit)
-                    .await;
-            }
+            Err(error) => return self.token_create_failure(arguments, &error),
         };
         audit.token_id = Some(created.id);
         let secret_value = zeroize::Zeroizing::new(created.token);
@@ -970,35 +966,22 @@ impl GiteaMcp {
         Ok(response)
     }
 
-    /// Report a failed token creation, first revoking a token that Gitea
-    /// created but whose reply was lost.
-    async fn token_create_failure(
+    /// Report a failed token creation.
+    ///
+    /// When Gitea answered with success but its reply could not be read, the
+    /// token exists with an unknown ID. It is not revoked by name: between the
+    /// reply and the cleanup the name could come to belong to another token,
+    /// one a workflow already uses. The error names the token instead, so a
+    /// person can find and revoke it.
+    fn token_create_failure(
         &self,
-        token_client: &TokenLifecycleClient,
         arguments: &token_to_secrets::Arguments,
         error: &ApiError,
-        audit: &mut token_to_secrets::Audit,
     ) -> Result<CallToolResult, McpError> {
-        // Gitea answered with success, so the token exists, but its reply
-        // could not be read and the ID and value are unknown. The name is
-        // unique per account and was just taken by this token, so revoke it
-        // by name rather than leave an unused credential behind. A request
-        // whose outcome is unknown is not cleaned up this way: if it never
-        // ran, the name could belong to an older token.
+        let mut result = upstream_failure(self, error)?;
         if matches!(error.call_outcome(), CallOutcome::Completed { status } if (200..300).contains(&status))
         {
-            audit.revocation = token_to_secrets::revocation_outcome(
-                token_client
-                    .revoke_for(
-                        &arguments.username,
-                        &AccessTokenSelector::Name(arguments.name.clone()),
-                    )
-                    .await,
-            );
-        }
-        let mut result = upstream_failure(self, error)?;
-        if audit.revocation != "not_needed" {
-            // A failure is one explanation, so the cleanup joins it.
+            // A failure is one explanation, so the warning joins it.
             let explanation = result
                 .content
                 .first()
@@ -1006,8 +989,8 @@ impl GiteaMcp {
                 .map(|text| text.text.clone())
                 .unwrap_or_default();
             result.content = vec![ContentBlock::text(format!(
-                "{explanation}. The token was created but its reply could not be read; revoking it by name: {}.",
-                audit.revocation
+                "{explanation}. A token named {:?} may now exist for {:?} and is in no secret; revoke it in Gitea.",
+                arguments.name, arguments.username
             ))];
         }
         Ok(result)
@@ -5632,6 +5615,113 @@ mod tests {
         }
     }
 
+    /// Collects formatted log output for assertions.
+    #[derive(Clone, Default)]
+    struct LogBuffer(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogBuffer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("log buffer").extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl LogBuffer {
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().expect("log buffer")).into_owned()
+        }
+
+        fn subscriber(&self) -> impl tracing::Subscriber + Send + Sync {
+            let writer = self.clone();
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish()
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn token_to_secrets_audits_the_caller_and_never_the_value() {
+        let logs = LogBuffer::default();
+        let _guard = tracing::subscriber::set_default(logs.subscriber());
+        let (url, upstream) = loopback_script(vec![
+            (
+                "GET /api/v1/users/release-bot HTTP/1.1",
+                true,
+                "200 OK",
+                ELIGIBLE_ACCOUNT,
+            ),
+            (
+                "POST /api/v1/users/release-bot/tokens HTTP/1.1",
+                true,
+                "201 Created",
+                CREATED_TOKEN,
+            ),
+            (
+                "PUT /api/v1/repos/owner/one/actions/secrets/RELEASE_TOKEN HTTP/1.1",
+                false,
+                "201 Created",
+                "",
+            ),
+        ])
+        .await;
+        let mcp = token_to_secrets_server(&url)
+            .for_owner(ResourceOwner::verified("https://gateway.test", "alice").unwrap())
+            .expect("caller");
+        mcp.invoke_tool(token_to_secrets_request(
+            json!(["write:repository"]),
+            json!([{"owner": "owner", "repo": "one", "name": "RELEASE_TOKEN"}]),
+        ))
+        .await
+        .expect("delegated token");
+        upstream.await.expect("upstream task");
+        // A schema refusal is audited too, without its arguments.
+        mcp.invoke_tool(token_to_secrets_request(
+            json!(["write:admin"]),
+            json!([{"owner": "owner", "repo": "one", "name": "RELEASE_TOKEN"}]),
+        ))
+        .await
+        .expect_rejection("admin scope");
+
+        let text = logs.text();
+        let events: Vec<&str> = text
+            .lines()
+            .filter(|line| line.contains("delegated access token"))
+            .collect();
+        assert_eq!(events.len(), 2, "{text}");
+        for expected in [
+            "gitea_server::diagnostics",
+            "event=\"stored\"",
+            "actor_subject=\"alice\"",
+            "target_user=\"release-bot\"",
+            "token_name=\"release-tags\"",
+            "token_id=Some(31)",
+            "scopes=write:repository",
+            "secrets_stored=1",
+        ] {
+            assert!(
+                events[0].contains(expected),
+                "{expected} missing: {}",
+                events[0]
+            );
+        }
+        assert!(
+            events[1].contains("event=\"refused_arguments\""),
+            "{}",
+            events[1]
+        );
+        assert!(
+            events[1].contains("actor_subject=\"alice\""),
+            "{}",
+            events[1]
+        );
+        assert!(!text.contains("delegated-secret-value"), "{text}");
+    }
+
     #[tokio::test]
     async fn token_to_secrets_refuses_ineligible_accounts_before_creating_a_token() {
         for account in [
@@ -5711,7 +5801,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn token_to_secrets_revokes_a_created_token_whose_reply_was_unreadable() {
+    async fn token_to_secrets_names_a_created_token_whose_reply_was_unreadable() {
         let (url, upstream) = loopback_script(vec![
             (
                 "GET /api/v1/users/release-bot HTTP/1.1",
@@ -5725,12 +5815,6 @@ mod tests {
                 "201 Created",
                 "{}",
             ),
-            (
-                "DELETE /api/v1/users/release-bot/tokens/release-tags HTTP/1.1",
-                true,
-                "204 No Content",
-                "",
-            ),
         ])
         .await;
         let error = token_to_secrets_server(&url)
@@ -5741,7 +5825,8 @@ mod tests {
             .await
             .expect_rejection("unreadable creation reply");
         upstream.await.expect("upstream task");
-        assert!(error.contains("revoking it by name: revoked"), "{error}");
+        // No revocation by name: the script has no DELETE and fails on one.
+        assert!(error.contains("\"release-tags\" may now exist"), "{error}");
     }
 
     #[tokio::test]

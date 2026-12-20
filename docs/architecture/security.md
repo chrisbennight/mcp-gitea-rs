@@ -56,10 +56,11 @@ model, a transcript, or an uploaded file.
   any write may have landed, the token is kept, because that
   secret may hold it, and `revocation` is `not_needed`.
 - If Gitea reports success for the token but its reply cannot be read, the
-  token exists with an unknown ID, so it is revoked by name and the error says
-  whether that worked. A token request whose outcome is unknown is not cleaned
-  up this way, because if it never ran, the name could belong to an older
-  token.
+  token exists with an unknown ID. It is not revoked by name, because by then
+  the name could belong to another token that a workflow uses. The error names
+  the token and account so a person can revoke it.
+- A write counts as stored only on 201 (created) or 204 (replaced), the
+  statuses Gitea documents for this operation.
 - Every call logs exactly one event at `info` level: the caller's identity,
   the target account, the token name, ID, and scopes, how many secrets were
   stored, the revocation result, and how the call ended, including refusals. A
