@@ -69,7 +69,8 @@ pub(crate) fn tool() -> Tool {
         Cow::Borrowed(TOOL_NAME),
         Cow::Borrowed(
             "Publish one file to Gitea's generic package registry from an uploaded file. Pass \
-             data_file as an MCP file upload, never as inline text. The file is sent to Gitea \
+             data_file as an MCP file upload, never as inline text; the file must be larger \
+             than 64 KiB, with its size and SHA-256 declared. The file is sent to Gitea \
              once with the server's own credential and is never returned. Gitea refuses a file \
              name that already exists in that package version with HTTP 409.",
         ),

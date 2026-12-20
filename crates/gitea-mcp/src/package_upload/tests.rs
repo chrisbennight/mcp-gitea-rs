@@ -139,6 +139,15 @@ impl Staging {
         std::fs::read_dir(&self.directory).unwrap().count()
     }
 
+    /// Deletion runs on a blocking thread, so wait for it to finish.
+    async fn staged_files_after_cleanup(&self) -> usize {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while self.staged_files() > 0 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        self.staged_files()
+    }
+
     /// Upload `chunks` chunks of generated content without ever holding the
     /// whole file, the way the upload route does, and return the reference.
     async fn stage_generated(&self, chunks: usize, seed: u8) -> (String, u64, String) {
@@ -272,7 +281,11 @@ async fn a_large_file_streams_from_disk_to_gitea_once() {
         (request.size, request.sha256.as_str()),
         (size, sha256.as_str())
     );
-    assert_eq!(staging.staged_files(), 0, "deleted after use");
+    assert_eq!(
+        staging.staged_files_after_cleanup().await,
+        0,
+        "deleted after use"
+    );
 }
 
 #[tokio::test]
@@ -325,7 +338,7 @@ async fn gitea_refuses_a_duplicate_file_with_409_and_it_is_not_retried() {
     assert_eq!(outcome["status"], json!(409));
     assert_eq!(outcome["safe_to_retry"], json!(false));
     assert_eq!(registry.received.lock().unwrap().len(), 2);
-    assert_eq!(staging.staged_files(), 0);
+    assert_eq!(staging.staged_files_after_cleanup().await, 0);
 }
 
 #[tokio::test]
@@ -358,7 +371,7 @@ async fn a_dropped_connection_is_an_unknown_outcome_and_is_not_retried() {
     assert_eq!(outcome["outcome"], json!("sent_outcome_unknown"));
     assert_eq!(outcome["safe_to_retry"], json!(false));
     assert_eq!(accepted.await.unwrap(), 1, "the upload was not retried");
-    assert_eq!(staging.staged_files(), 0);
+    assert_eq!(staging.staged_files_after_cleanup().await, 0);
 }
 
 #[tokio::test]
@@ -417,20 +430,25 @@ async fn a_package_reference_cannot_set_a_secret() {
 }
 
 #[tokio::test]
-async fn a_small_upload_is_published_from_memory() {
+async fn a_secret_reference_cannot_be_published() {
     let (upstream, registry) = fake_registry().await;
-    let staging = Staging::new("small");
-    let uri = staging.stage_small(b"checksum file contents\n");
+    let staging = Staging::new("secret");
+    let uri = staging.stage_small(b"fixture-value-never-production");
     let result = mcp(&upstream, &staging.files)
-        .invoke_tool(call(&arguments("SHA256SUMS", &uri)))
+        .invoke_tool(call(&arguments("leak.txt", &uri)))
         .await
         .unwrap();
-    assert_eq!(result.is_error, Some(false), "{result:?}");
-    let received = registry.received.lock().unwrap().clone();
-    assert_eq!(received[0].size, 23);
+    let text = error_text(&result);
+    assert!(!text.contains("fixture-value-never-production"), "{text}");
     assert_eq!(
-        received[0].sha256,
-        crate::package_upload::hex(&Sha256::digest(b"checksum file contents\n"))
+        error_detail(&result, crate::ERROR_DETAIL_META)["code"],
+        json!("gitea_file_wrong_tool")
+    );
+    assert!(registry.received.lock().unwrap().is_empty());
+    assert_eq!(
+        staging.files.take_secret(&uri).unwrap().as_str(),
+        "fixture-value-never-production",
+        "the refusal did not consume the secret"
     );
 }
 

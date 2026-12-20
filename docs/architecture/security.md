@@ -57,8 +57,9 @@ value inline, remains available through the API tools for completeness.
 way, without the file passing through the model and without a Gitea credential
 reaching the caller:
 
-1. The client asks for an upload grant and declares the file's size, and
-   ideally its SHA-256. A declared size above 64 KiB makes it a package upload.
+1. The client asks for an upload grant and declares the file's size and
+   SHA-256. A declared size above 64 KiB makes it a package upload, and its
+   digest is required.
 2. It uploads the file to the grant's URL. The server writes the body to a
    file in the operator's staging directory as it arrives, and keeps the file
    only if the whole body matches the declared size and digest.
@@ -74,19 +75,18 @@ Package uploads differ from secret uploads:
 | Reference | `gitea-secret://staged/...` | `gitea-package://staged/...` |
 | Body time limit | `GITEA_MCP_HTTP_TIMEOUT_SECONDS` | `GITEA_MCP_PACKAGE_RECEIVE_TIMEOUT_SECONDS` |
 
-A package reference cannot set a secret: `repository_secret_set` refuses it
-without consuming it, so no package file is ever treated as a secret value.
-The upload grant does not say which tool will use it, so a declared size of 64
-KiB or less always takes the memory path. `package_upload` accepts such a
-small upload too, so that small files can be published; this means a reference
-uploaded for a secret could be published as a package if a caller passed it to
-`package_upload`. A gateway that obtains a new grant for each tool call and
-puts the reference into that call alone, as the MCP gateway does, prevents
-this.
+Neither tool accepts the other's reference, and a refused reference is not
+consumed. The upload grant does not say which tool will use it, so the declared
+size decides: 64 KiB or less, or no size, is a secret upload; anything larger
+is a package upload. `package_upload` therefore refuses every upload of 64 KiB
+or less, so a secret value can never be published as a package. Package files
+of 64 KiB or less cannot be published with this tool.
 
 Staged files have random names and are deleted when used, when they expire 60
 seconds after arriving, when an upload fails, and at startup. Only names this
-server creates are deleted. A deletion that fails is logged with its error kind
+server creates are deleted, and startup stops if one cannot be deleted. Files
+are created and deleted off the request threads, so a slow network file system
+delays only the upload involved. A deletion that fails is logged with its error kind
 and no file name; the file's size stays counted against the disk total, and
 the next startup removes the file. Package uploads are
 off until `GITEA_MCP_PACKAGE_STAGING_DIR` is set; the tool stays listed and

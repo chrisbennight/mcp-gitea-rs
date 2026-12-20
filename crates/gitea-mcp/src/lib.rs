@@ -869,16 +869,9 @@ impl GiteaMcp {
             })?;
         let (size, sha256) = (package.size, package.sha256);
         let (body, guard) = package.into_parts();
-        let body = match body {
-            files::StagedBody::Memory(bytes) => gitea_api::PackageBody::Memory(bytes),
-            files::StagedBody::Disk(file) => gitea_api::PackageBody::File {
-                file,
-                chunk_bytes: files::SEND_CHUNK_BYTES,
-            },
-        };
         let uploaded = self
             .client
-            .upload_generic_package(&arguments.target(), body, size, send_timeout)
+            .upload_generic_package(&arguments.target(), body.0, size, send_timeout)
             .await;
         // The staged file is deleted only after the request has finished with it.
         drop(guard);

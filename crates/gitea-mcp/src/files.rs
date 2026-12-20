@@ -3,7 +3,8 @@
 //! An upload whose declared size is at most [`MAX_SECRET_BYTES`] is held only
 //! in memory and zeroed after use, which is how secret values arrive. A larger
 //! declared upload is a package file: it is written to the operator's staging
-//! directory and is never held whole in memory; see [`packages`].
+//! directory and is never held whole in memory; see [`PackageStaging`]. Each
+//! kind of reference is refused by the other kind's tool.
 
 use std::{
     collections::HashMap,
@@ -22,8 +23,8 @@ mod downloads;
 mod packages;
 pub use downloads::{AUTHORIZE_DOWNLOAD, AuthorizeDownloadParams, AuthorizeDownloadResult};
 pub use packages::{
-    DEFAULT_PACKAGE_MAX_BYTES, PACKAGE_STAGED_PREFIX, PackageReceiver, PackageStaging,
-    SEND_CHUNK_BYTES, StagedBody, StagedFileGuard, StagedPackage,
+    DEFAULT_PACKAGE_MAX_BYTES, PACKAGE_STAGED_PREFIX, PackageReceiver, PackageStaging, StagedBody,
+    StagedFileGuard, StagedPackage,
 };
 
 pub const AUTHORIZE_UPLOAD: &str = "files/authorizeUpload";
@@ -130,8 +131,14 @@ pub enum FileError {
     StorageFull,
     #[error("the staged package file could not be stored or read")]
     StorageFailed,
-    #[error("this upload reference belongs to a package upload and cannot set a secret")]
+    #[error(
+        "this upload reference is for a different tool: secrets use uploads of at most 64 KiB, package files use larger ones"
+    )]
     WrongTool,
+    #[error("files larger than 64 KiB need package uploads, which this server has not enabled")]
+    PackagesDisabled,
+    #[error("a package upload must declare its SHA-256 digest")]
+    DigestRequired,
 }
 
 impl FileError {
@@ -152,6 +159,8 @@ impl FileError {
             Self::StorageFull => "gitea_file_storage_full",
             Self::StorageFailed => "gitea_file_storage_failed",
             Self::WrongTool => "gitea_file_wrong_tool",
+            Self::PackagesDisabled => "gitea_file_packages_disabled",
+            Self::DigestRequired => "gitea_file_digest_required",
         }
     }
 }
@@ -251,7 +260,10 @@ impl FilePlane {
         if let Some(size) = params.size.filter(|size| *size > MAX_SECRET_BYTES as u64) {
             // Only a declared size above the secret limit selects disk
             // staging, so every secret upload keeps the memory-only path.
-            let packages = self.packages.as_ref().ok_or(FileError::TooLarge)?;
+            let packages = self.packages.as_ref().ok_or(FileError::PackagesDisabled)?;
+            // The digest is what lets the server prove, before anything is
+            // sent to Gitea, that the staged file is the one the client meant.
+            let digest = digest.ok_or(FileError::DigestRequired)?;
             let (upload_id, staged_id, credential) = packages.authorize(size, digest, self.ttl)?;
             return Ok(self.upload_result(
                 params,
@@ -352,28 +364,31 @@ impl FilePlane {
             .begin(id, credential, content_length, self.ttl)
     }
 
-    /// Take an uploaded file for `package_upload`, exactly once.
+    /// Take a staged package file for `package_upload`, exactly once, open
+    /// for reading.
     ///
-    /// A staged package file is opened for reading; an upload of at most 64
-    /// KiB is taken from memory. The authorization request carries no
-    /// destination, so a small upload cannot be told apart from a secret.
+    /// An upload of at most 64 KiB is held in memory and cannot be told apart
+    /// from a secret, because the authorization request does not name the
+    /// tool. It is refused without being consumed, so a secret value can never
+    /// be published as a package.
     ///
     /// # Errors
     ///
-    /// Returns an error for an unknown, expired, or already used reference.
+    /// Returns an error for a memory upload or an unknown, expired, or already
+    /// used reference.
     pub async fn take_package(&self, uri: &str) -> Result<StagedPackage, FileError> {
-        if let Some(id) = uri.strip_prefix(PACKAGE_STAGED_PREFIX) {
-            if !packages::is_token(id) {
-                return Err(FileError::Unavailable);
-            }
-            return self
-                .packages
-                .as_ref()
-                .ok_or(FileError::Unavailable)?
-                .take(id)
-                .await;
+        if uri.starts_with(STAGED_PREFIX) {
+            return Err(FileError::WrongTool);
         }
-        self.take_memory(uri).map(StagedPackage::from_memory)
+        let id = uri
+            .strip_prefix(PACKAGE_STAGED_PREFIX)
+            .filter(|id| packages::is_token(id))
+            .ok_or(FileError::Unavailable)?;
+        self.packages
+            .as_ref()
+            .ok_or(FileError::Unavailable)?
+            .take(id)
+            .await
     }
 
     /// Consume one upload ticket and stage its verified bytes in memory.

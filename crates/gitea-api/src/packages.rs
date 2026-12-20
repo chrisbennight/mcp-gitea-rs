@@ -13,7 +13,6 @@ use std::{
 use bytes::{Bytes, BytesMut};
 use http_body::Frame;
 use reqwest::header::{CONTENT_LENGTH, CONTENT_TYPE};
-use zeroize::{Zeroize, Zeroizing};
 
 use crate::{ApiError, GiteaClient, read_error_message};
 
@@ -34,7 +33,8 @@ impl GenericPackageFile<'_> {
     /// Apply Gitea's own rules for generic packages, so a call Gitea would
     /// refuse is refused here before anything is sent.
     ///
-    /// The rules mirror Gitea 1.26's generic registry: package names use ASCII
+    /// The rules mirror Gitea 1.26: owners use ASCII letters, digits, and
+    /// `-_.`; in the generic registry, package names use ASCII
     /// letters, digits, and `-_+.`; a one-character name is a letter or digit;
     /// file names use ASCII letters, digits, spaces, and
     /// `-_+=:;.()[]{}~!@#$%^&` with no space at either end; a version has no
@@ -55,8 +55,17 @@ impl GenericPackageFile<'_> {
                 return Err(message);
             }
         }
-        if matches!(self.owner, "." | "..") {
-            return Err("owner is not a valid path segment");
+        // Gitea user and organization names use ASCII letters, digits, and
+        // `-_.`; anything else cannot name an owner.
+        if !self
+            .owner
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+            || matches!(self.owner, "." | "..")
+        {
+            return Err(
+                "owner must be a Gitea user or organization name: ASCII letters, digits, and - _ .",
+            );
         }
         let name_bytes = self.name.as_bytes();
         if !name_bytes
@@ -109,30 +118,8 @@ impl GenericPackageFile<'_> {
     }
 }
 
-/// The bytes of one package file.
-pub enum PackageBody {
-    /// A small upload held in memory; zeroed after it is sent.
-    Memory(Zeroizing<Vec<u8>>),
-    /// A staged file, read in chunks of `chunk_bytes` while it is sent.
-    File {
-        file: tokio::fs::File,
-        chunk_bytes: usize,
-    },
-}
-
-struct ZeroizedOnDrop(Vec<u8>);
-
-impl AsRef<[u8]> for ZeroizedOnDrop {
-    fn as_ref(&self) -> &[u8] {
-        &self.0
-    }
-}
-
-impl Drop for ZeroizedOnDrop {
-    fn drop(&mut self) {
-        self.0.zeroize();
-    }
-}
+/// Size of each read when a staged file is sent to Gitea.
+const SEND_CHUNK_BYTES: usize = 256 * 1024;
 
 /// Streams a file as a request body, one chunk at a time, so the file is
 /// never held whole in memory.
@@ -164,7 +151,8 @@ impl http_body::Body for FileBody {
 }
 
 impl GiteaClient {
-    /// Upload one file to the generic package registry.
+    /// Upload one file to the generic package registry, streaming it from
+    /// `file` so it is never held whole in memory.
     ///
     /// The request is sent once with `Content-Length: length`, and `timeout`
     /// replaces the client's usual timeout because a large file takes longer.
@@ -179,7 +167,7 @@ impl GiteaClient {
     pub async fn upload_generic_package(
         &self,
         target: &GenericPackageFile<'_>,
-        body: PackageBody,
+        file: tokio::fs::File,
         length: u64,
         timeout: Duration,
     ) -> Result<u16, ApiError> {
@@ -187,16 +175,11 @@ impl GiteaClient {
             .validate()
             .map_err(|_| ApiError::InvalidArguments("package target".to_owned()))?;
         let url = self.generic_package_url(target)?;
-        let body = match body {
-            PackageBody::Memory(mut bytes) => reqwest::Body::from(Bytes::from_owner(
-                ZeroizedOnDrop(std::mem::take(&mut *bytes)),
-            )),
-            PackageBody::File { file, chunk_bytes } => reqwest::Body::wrap(FileBody {
-                file,
-                buffer: BytesMut::new(),
-                chunk_bytes: chunk_bytes.max(1),
-            }),
-        };
+        let body = reqwest::Body::wrap(FileBody {
+            file,
+            buffer: BytesMut::new(),
+            chunk_bytes: SEND_CHUNK_BYTES,
+        });
         let response = self
             .http
             .put(url)
@@ -288,6 +271,14 @@ mod tests {
             target("ok", "1", "a/b"),
             target("ok", "1", "a\\b"),
             target("ok", "1", "é"),
+            GenericPackageFile {
+                owner: "alice/repo",
+                ..target("ok", "1", "f")
+            },
+            GenericPackageFile {
+                owner: "   ",
+                ..target("ok", "1", "f")
+            },
             target(&"n".repeat(256), "1", "f"),
         ] {
             assert!(invalid.validate().is_err(), "{invalid:?}");

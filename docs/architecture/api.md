@@ -52,7 +52,8 @@ called directly.
 (`PUT /api/packages/{owner}/generic/{name}/{version}/{filename}`). That
 address is not in Gitea's OpenAPI document, so no catalog operation covers it.
 The tool checks the owner, package name, version, and file name against
-Gitea's rules before it uses the file reference, sends the file once with the
+Gitea's rules before it uses the file reference (owners use ASCII letters,
+digits, and `-_.`), sends the file once with the
 service token, and returns Gitea's status with the file's size and SHA-256.
 Gitea refuses a file name that already exists in that version with HTTP 409;
 it compares package and file names without regard to case. Other package

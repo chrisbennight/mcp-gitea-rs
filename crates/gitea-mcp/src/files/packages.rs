@@ -28,8 +28,6 @@ pub const DEFAULT_PACKAGE_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const FILE_PREFIX: &str = "upload-";
 const FILE_SUFFIX: &str = ".part";
 const PROBE_PREFIX: &str = "probe-";
-/// Size of each read when a staged file is sent to Gitea.
-pub const SEND_CHUNK_BYTES: usize = 256 * 1024;
 
 /// Operator limits for staged package files.
 #[derive(Debug, Clone)]
@@ -63,13 +61,17 @@ impl PackageStaging {
             .map_err(|error| format!("cannot create the directory ({})", error.kind()))?;
         let entries = fs::read_dir(&self.directory)
             .map_err(|error| format!("cannot list the directory ({})", error.kind()))?;
-        for entry in entries.flatten() {
+        // A leftover file that stays would use disk the limits do not count,
+        // so failing to list or delete one stops startup.
+        for entry in entries {
+            let entry =
+                entry.map_err(|error| format!("cannot list the directory ({})", error.kind()))?;
             let name = entry.file_name();
             let Some(name) = name.to_str() else {
                 continue;
             };
-            if is_staged_name(name) || is_probe_name(name) {
-                let _ = remove_staged_file(&entry.path());
+            if (is_staged_name(name) || is_probe_name(name)) && !remove_staged_file(&entry.path()) {
+                return Err("a file left by an earlier run cannot be deleted".to_owned());
             }
         }
         let probe = self.directory.join(format!(
@@ -140,6 +142,16 @@ fn create_private_file(path: &Path) -> io::Result<fs::File> {
     options.open(path)
 }
 
+/// Create a staged file without blocking an async worker, so a slow network
+/// file system delays only this upload, within its time limit.
+async fn create_private_file_async(path: &Path) -> io::Result<tokio::fs::File> {
+    let mut options = tokio::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    options.open(path).await
+}
+
 /// Delete a staged file and report whether it is gone. A file that is
 /// already gone is fine; any other failure is logged without the file's name,
 /// because the name contains the upload reference, and startup deletes what
@@ -176,16 +188,33 @@ pub(super) struct Reservation {
     path: PathBuf,
 }
 
-impl Drop for Reservation {
-    fn drop(&mut self) {
+impl Reservation {
+    fn release(usage: &Mutex<Usage>, bytes: u64, path: &Path) {
         // A file that could not be deleted still occupies the disk, so its
         // share of the disk total stays counted until the next startup
         // deletes it.
-        let deleted = remove_staged_file(&self.path);
-        let mut usage = lock(&self.usage);
+        let deleted = remove_staged_file(path);
+        let mut usage = lock(usage);
         usage.pending = usage.pending.saturating_sub(1);
         if deleted {
-            usage.bytes = usage.bytes.saturating_sub(self.bytes);
+            usage.bytes = usage.bytes.saturating_sub(bytes);
+        }
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        let usage = Arc::clone(&self.usage);
+        let bytes = self.bytes;
+        let path = std::mem::take(&mut self.path);
+        // Deleting a file can stall on a network file system. Inside the async
+        // runtime it runs on a blocking thread so it cannot hold up other
+        // requests; the expiry thread deletes directly.
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn_blocking(move || Self::release(&usage, bytes, &path));
+            }
+            Err(_) => Self::release(&usage, bytes, &path),
         }
     }
 }
@@ -194,7 +223,7 @@ pub(super) struct PackageTicket {
     credential_hash: [u8; 32],
     staged_id: String,
     size: u64,
-    digest: Option<[u8; 32]>,
+    digest: [u8; 32],
     pub(super) expires_at: Instant,
     reservation: Reservation,
 }
@@ -255,7 +284,7 @@ impl Packages {
     pub(super) fn authorize(
         &self,
         size: u64,
-        digest: Option<[u8; 32]>,
+        digest: [u8; 32],
         ttl: Duration,
     ) -> Result<(String, String, String), FileError> {
         if size > self.config.max_file_bytes {
@@ -310,7 +339,7 @@ impl Packages {
         Ok(())
     }
 
-    /// Claim a grant and create the file its body is written to.
+    /// Claim a grant for its body. The file is created by the first write.
     ///
     /// A wrong credential, or a declared length that differs from the grant,
     /// is refused without consuming the grant. Once claimed, the grant cannot
@@ -339,16 +368,8 @@ impl Packages {
             }
             tickets.remove(id).ok_or(FileError::Unauthorized)?
         };
-        let file = create_private_file(&ticket.reservation.path).map_err(|error| {
-            tracing::warn!(
-                target: "gitea_server::diagnostics",
-                kind = %error.kind(),
-                "could not create a staged package file"
-            );
-            FileError::StorageFailed
-        })?;
         Ok(PackageReceiver {
-            file: tokio::fs::File::from_std(file),
+            file: None,
             hasher: Sha256::new(),
             written: 0,
             size: ticket.size,
@@ -382,8 +403,8 @@ impl Packages {
         Ok(StagedPackage {
             size: staged.size,
             sha256: staged.digest,
-            body: StagedBody::Disk(file),
-            reservation: Some(staged.reservation),
+            body: StagedBody(file),
+            reservation: staged.reservation,
         })
     }
 }
@@ -399,11 +420,11 @@ fn credential_matches(hash: &[u8; 32], credential: &str) -> bool {
 /// declared size and any declared digest. Dropping the receiver before then,
 /// for example when the body fails or times out, deletes the file.
 pub struct PackageReceiver {
-    file: tokio::fs::File,
+    file: Option<tokio::fs::File>,
     hasher: Sha256,
     written: u64,
     size: u64,
-    digest: Option<[u8; 32]>,
+    digest: [u8; 32],
     staged_id: String,
     reservation: Reservation,
     staged: Arc<Mutex<HashMap<String, StagedPackageFile>>>,
@@ -422,7 +443,22 @@ impl PackageReceiver {
             return Err(FileError::SizeMismatch);
         }
         self.hasher.update(chunk);
-        self.file.write_all(chunk).await.map_err(|error| {
+        let file = match &mut self.file {
+            Some(file) => file,
+            None => self.file.insert(
+                create_private_file_async(&self.reservation.path)
+                    .await
+                    .map_err(|error| {
+                        tracing::warn!(
+                            target: "gitea_server::diagnostics",
+                            kind = %error.kind(),
+                            "could not create a staged package file"
+                        );
+                        FileError::StorageFailed
+                    })?,
+            ),
+        };
+        file.write_all(chunk).await.map_err(|error| {
             tracing::warn!(
                 target: "gitea_server::diagnostics",
                 kind = %error.kind(),
@@ -444,11 +480,13 @@ impl PackageReceiver {
             return Err(FileError::SizeMismatch);
         }
         self.file
+            .as_mut()
+            .ok_or(FileError::SizeMismatch)?
             .flush()
             .await
             .map_err(|_| FileError::StorageFailed)?;
         let digest: [u8; 32] = std::mem::take(&mut self.hasher).finalize().into();
-        if self.digest.is_some_and(|declared| declared != digest) {
+        if digest != self.digest {
             return Err(FileError::DigestMismatch);
         }
         let PackageReceiver {
@@ -480,19 +518,10 @@ pub struct StagedPackage {
     pub size: u64,
     pub sha256: [u8; 32],
     pub body: StagedBody,
-    reservation: Option<Reservation>,
+    reservation: Reservation,
 }
 
 impl StagedPackage {
-    pub(super) fn from_memory(bytes: Zeroizing<Vec<u8>>) -> Self {
-        Self {
-            size: bytes.len() as u64,
-            sha256: sha256(&bytes),
-            body: StagedBody::Memory(bytes),
-            reservation: None,
-        }
-    }
-
     /// Split the body from the guard that deletes the staged file. Keep the
     /// guard until the body has been sent.
     #[must_use]
@@ -508,16 +537,11 @@ impl StagedPackage {
 
 /// Deletes the staged file and returns its share of the limits when dropped.
 pub struct StagedFileGuard {
-    _reservation: Option<Reservation>,
+    _reservation: Reservation,
 }
 
-/// Where a taken package file's bytes are.
-pub enum StagedBody {
-    /// An upload of at most 64 KiB, held in memory like a secret upload.
-    Memory(Zeroizing<Vec<u8>>),
-    /// A staged file, open at its start.
-    Disk(tokio::fs::File),
-}
+/// A taken package file, open at its start.
+pub struct StagedBody(pub tokio::fs::File);
 
 #[cfg(test)]
 mod tests {
@@ -562,6 +586,15 @@ mod tests {
             .expect("directory")
             .map(|entry| entry.expect("entry").file_name().into_string().unwrap())
             .collect()
+    }
+
+    /// Deletion runs on a blocking thread inside the runtime, so wait for it.
+    async fn wait_until_empty(directory: &Path) -> Vec<String> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !staged_names(directory).is_empty() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        staged_names(directory)
     }
 
     async fn stage(plane: &FilePlane, bytes: &[u8]) -> String {
@@ -628,7 +661,7 @@ mod tests {
         let (_, guard) = package.into_parts();
         assert_eq!(staged_names(&directory).len(), 1, "kept while sending");
         drop(guard);
-        assert!(staged_names(&directory).is_empty());
+        assert!(wait_until_empty(&directory).await.is_empty());
         fs::remove_dir_all(&directory).unwrap();
     }
 
@@ -666,6 +699,7 @@ mod tests {
         let authorized = plane
             .authorize_upload(AuthorizeUploadParams {
                 size: Some(bytes.len() as u64),
+                digest: Some(digest_of(&bytes)),
                 ..AuthorizeUploadParams::default()
             })
             .unwrap();
@@ -684,7 +718,7 @@ mod tests {
             ),
             "a claimed grant cannot be reused"
         );
-        assert!(staged_names(&directory).is_empty());
+        assert!(wait_until_empty(&directory).await.is_empty());
         fs::remove_dir_all(&directory).unwrap();
     }
 
@@ -694,6 +728,7 @@ mod tests {
         let plane = plane(&directory);
         let request = |size: u64| AuthorizeUploadParams {
             size: Some(size),
+            digest: Some(digest_of(b"declared")),
             ..AuthorizeUploadParams::default()
         };
         assert!(matches!(
@@ -729,14 +764,11 @@ mod tests {
         .unwrap();
         stage(&plane, &vec![3_u8; 100 * 1024]).await;
         assert_eq!(staged_names(&directory).len(), 1);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !staged_names(&directory).is_empty() && Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert!(staged_names(&directory).is_empty());
+        assert!(wait_until_empty(&directory).await.is_empty());
         plane
             .authorize_upload(AuthorizeUploadParams {
                 size: Some(1024 * 1024),
+                digest: Some(digest_of(b"declared")),
                 ..AuthorizeUploadParams::default()
             })
             .expect("expiry returned the disk share");
@@ -753,6 +785,47 @@ mod tests {
             .take_package(&uri)
             .await
             .expect("the refusal did not consume the package file");
+
+        let secret = b"secret value";
+        let authorized = plane
+            .authorize_upload(AuthorizeUploadParams {
+                size: Some(secret.len() as u64),
+                ..AuthorizeUploadParams::default()
+            })
+            .unwrap();
+        let id = authorized.upload.url.rsplit('/').next().unwrap();
+        let credential = &authorized.upload.headers[TRANSFER_CREDENTIAL_HEADER];
+        plane.receive(id, credential, secret).unwrap();
+        assert!(matches!(
+            plane.take_package(&authorized.file.uri).await,
+            Err(FileError::WrongTool)
+        ));
+        assert_eq!(
+            plane.take_secret(&authorized.file.uri).unwrap().as_str(),
+            "secret value",
+            "the refusal did not consume the secret"
+        );
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_package_grant_needs_a_digest_and_enabled_staging() {
+        let directory = staging_directory("grant");
+        let plane = plane(&directory);
+        let large = AuthorizeUploadParams {
+            size: Some(100 * 1024),
+            ..AuthorizeUploadParams::default()
+        };
+        assert!(matches!(
+            plane.authorize_upload(large.clone()),
+            Err(FileError::DigestRequired)
+        ));
+        let memory_only =
+            FilePlane::new("https://gitea.example.test", Duration::from_mins(1)).unwrap();
+        assert!(matches!(
+            memory_only.authorize_upload(large),
+            Err(FileError::PackagesDisabled)
+        ));
         fs::remove_dir_all(&directory).unwrap();
     }
 }

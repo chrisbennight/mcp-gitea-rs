@@ -251,7 +251,9 @@ fn refused_upload(error: &FileError) -> Response {
         FileError::DigestMismatch
         | FileError::UnsupportedDigest
         | FileError::InvalidMetadata
-        | FileError::InvalidSecret => StatusCode::BAD_REQUEST,
+        | FileError::InvalidSecret
+        | FileError::DigestRequired
+        | FileError::PackagesDisabled => StatusCode::BAD_REQUEST,
     };
     tracing::warn!(target: "gitea_server::diagnostics", code = error.code(), "refused a file upload");
     file_refusal(status, error.code())
@@ -712,6 +714,15 @@ mod tests {
                 .collect()
         }
 
+        /// Deletion runs on a blocking thread, so wait for it to finish.
+        async fn staged_after_cleanup(&self) -> usize {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !self.staged().is_empty() && std::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            self.staged().len()
+        }
+
         fn authorize(
             &self,
             size: u64,
@@ -836,7 +847,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(wrong_digest.status(), StatusCode::BAD_REQUEST);
-        assert!(fixture.staged().is_empty(), "the partial file was deleted");
+        assert_eq!(
+            fixture.staged_after_cleanup().await,
+            0,
+            "the partial file was deleted"
+        );
         let replay = app
             .oneshot(package_request(&authorized, Some(size), package_body(4)))
             .await
@@ -849,7 +864,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
-        assert!(fixture.staged().is_empty());
+        assert_eq!(fixture.staged_after_cleanup().await, 0);
     }
 
     #[tokio::test]
@@ -869,17 +884,17 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
-        assert!(fixture.staged().is_empty());
+        assert_eq!(fixture.staged_after_cleanup().await, 0);
     }
 
     #[tokio::test]
-    async fn without_a_staging_directory_large_uploads_are_refused_as_before() {
+    async fn without_a_staging_directory_large_uploads_are_refused() {
         let files = FilePlane::new("https://gitea.example.test", Duration::from_mins(1)).unwrap();
         let refused = files.authorize_upload(gitea_mcp::files::AuthorizeUploadParams {
             size: Some((MAX_SECRET_BYTES + 1) as u64),
             ..gitea_mcp::files::AuthorizeUploadParams::default()
         });
-        assert!(matches!(refused, Err(FileError::TooLarge)));
+        assert!(matches!(refused, Err(FileError::PackagesDisabled)));
     }
 
     #[tokio::test]

@@ -70,10 +70,11 @@ file reference. Neither SDK check above exercises that extension. Existing
 server tests cover its authorization, expiry, one-time consumption, and secret
 handling.
 
-For `package_upload`, declare the file's `size` (required above 64 KiB) and
-`digest` (SHA-256) in `files/authorizeUpload`, then `PUT` the raw file with the
-returned header, preferably with `Content-Length`; any `Content-Type` is
-accepted. Call the tool within 60 seconds of the upload finishing. The file is
+For `package_upload`, declare the file's `size` and `digest` (SHA-256) in
+`files/authorizeUpload`; both are required, and the file must be larger than
+64 KiB, because smaller uploads are reserved for secrets. Then `PUT` the raw
+file with the returned header, preferably with `Content-Length`; any
+`Content-Type` is accepted. Call the tool within 60 seconds of the upload finishing. The file is
 checked against the declared size and digest before the tool can use it, and
 `x-mcp-file.maxSize` gives the operator's largest file. A reference works once;
 if the tool reports `sent_outcome_unknown`, list the version's files with
