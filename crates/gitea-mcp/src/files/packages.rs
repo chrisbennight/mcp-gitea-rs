@@ -526,34 +526,60 @@ impl PackageReceiver {
         if digest != self.digest {
             return Err(FileError::DigestMismatch);
         }
-        let PackageReceiver {
-            file,
-            size,
-            staged_id,
-            reservation,
-            staged,
-            ttl,
-            ..
-        } = self;
-        // Closing can wait for a network file system to write back, so it
-        // runs on a blocking thread too.
-        if let Some(file) = file {
-            let file = file.into_std().await;
-            tokio::task::spawn_blocking(move || drop(file))
-                .await
-                .map_err(|_| FileError::StorageFailed)?;
-        }
-        lock(&staged).insert(
-            staged_id,
+        let file = self.file.take().ok_or(FileError::StorageFailed)?;
+        let reservation = self.reservation.take().ok_or(FileError::StorageFailed)?;
+        let reservation = close_then_return(file, reservation)
+            .await
+            .map_err(|_| FileError::StorageFailed)?
+            .map_err(|_| FileError::StorageFailed)?;
+        lock(&self.staged).insert(
+            std::mem::take(&mut self.staged_id),
             StagedPackageFile {
-                size,
+                size: self.size,
                 digest,
-                expires_at: Instant::now() + ttl,
-                reservation: reservation.ok_or(FileError::StorageFailed)?,
+                expires_at: Instant::now() + self.ttl,
+                reservation,
             },
         );
         Ok(())
     }
+}
+
+impl Drop for PackageReceiver {
+    /// An unfinished upload's file is closed, after any write still in
+    /// progress, before its reservation deletes it. An unlinked file that is
+    /// still open keeps its disk space, so releasing the share earlier would
+    /// let another upload claim space that is still in use.
+    fn drop(&mut self) {
+        let (Some(file), Some(reservation)) = (self.file.take(), self.reservation.take()) else {
+            return;
+        };
+        if tokio::runtime::Handle::try_current().is_ok() {
+            drop(close_then_return(file, reservation));
+        } else {
+            drop(file);
+            drop(reservation);
+        }
+    }
+}
+
+/// Close `file` in the background, waiting for any write in progress and
+/// closing on a blocking thread, because closing can wait for a network file
+/// system to write back. The task owns the reservation and returns it once the
+/// file is closed; if nobody waits for it, the reservation is dropped then,
+/// which deletes the file.
+fn close_then_return(
+    file: tokio::fs::File,
+    reservation: Reservation,
+) -> tokio::task::JoinHandle<Result<Reservation, tokio::task::JoinError>> {
+    tokio::spawn(async move {
+        let file = file.into_std().await;
+        tokio::task::spawn_blocking(move || {
+            drop(file);
+            reservation
+        })
+        .await
+    })
 }
 
 /// A file taken for `package_upload`, with the size and SHA-256 checked when it
@@ -824,13 +850,16 @@ mod tests {
             ..AuthorizeUploadParams::default()
         };
         let deadline = Instant::now() + Duration::from_secs(5);
-        while plane.authorize_upload(request(1024 * 1024)).is_err() {
-            assert!(Instant::now() < deadline, "the share was not returned");
+        let _first = plane
+            .authorize_upload(request(1024 * 1024))
+            .expect("room for one file");
+        while plane.authorize_upload(request(512 * 1024)).is_err() {
+            assert!(
+                Instant::now() < deadline,
+                "expiry did not return the whole disk share and slot"
+            );
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        plane
-            .authorize_upload(request(512 * 1024))
-            .expect("expiry returned the whole disk share and slot");
         fs::remove_dir_all(&directory).unwrap();
     }
 
