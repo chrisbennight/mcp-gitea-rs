@@ -114,6 +114,10 @@ impl Drop for Staging {
 
 impl Staging {
     fn new(label: &str) -> Self {
+        Self::with_send_timeout(label, Duration::from_mins(1))
+    }
+
+    fn with_send_timeout(label: &str, send_timeout: Duration) -> Self {
         let directory = std::env::temp_dir().join(format!(
             "mcp-gitea-rs-test-package-{label}-{}",
             std::process::id()
@@ -128,7 +132,7 @@ impl Staging {
                 max_pending: 4,
                 max_disk_bytes: 512 * 1024 * 1024,
                 receive_timeout: Duration::from_mins(1),
-                send_timeout: Duration::from_mins(1),
+                send_timeout,
             }),
         )
         .expect("file plane");
@@ -372,6 +376,47 @@ async fn a_dropped_connection_is_an_unknown_outcome_and_is_not_retried() {
     assert_eq!(outcome["safe_to_retry"], json!(false));
     assert_eq!(accepted.await.unwrap(), 1, "the upload was not retried");
     assert_eq!(staging.staged_files_after_cleanup().await, 0);
+}
+
+#[tokio::test]
+async fn the_configured_send_limit_ends_a_stalled_upload() {
+    // Gitea accepts the connection and never answers. The client's own
+    // timeout is one minute, so only the configured send limit can end this.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let held = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        drop(socket);
+    });
+    let staging = Staging::with_send_timeout("stalled-send", Duration::from_millis(300));
+    let (uri, _, _) = staging.stage_generated(2, 7).await;
+    let client = std::sync::Arc::new(
+        GiteaClient::new(
+            &format!("http://{address}"),
+            "test-token",
+            Duration::from_mins(1),
+        )
+        .unwrap(),
+    );
+    let server = GiteaMcp::new(
+        client,
+        None::<std::sync::Arc<gitea_api::TokenLifecycleClient>>,
+    )
+    .with_files(Some(std::sync::Arc::clone(&staging.files)));
+
+    let result = tokio::time::timeout(
+        Duration::from_secs(10),
+        server.invoke_tool(call(&arguments("weights.bin", &uri))),
+    )
+    .await
+    .expect("the send limit ended the call")
+    .unwrap();
+
+    let outcome = error_detail(&result, OUTCOME_META);
+    assert_eq!(outcome["outcome"], json!("sent_outcome_unknown"));
+    assert_eq!(staging.staged_files_after_cleanup().await, 0);
+    held.abort();
 }
 
 #[tokio::test]

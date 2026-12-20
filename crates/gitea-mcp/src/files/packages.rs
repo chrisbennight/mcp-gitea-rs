@@ -50,8 +50,9 @@ impl PackageStaging {
     /// Create the directory if needed, delete files left by an earlier
     /// process, and check that a file can be created and deleted there.
     ///
-    /// Only names this module creates are deleted, so a directory shared by
-    /// mistake loses nothing else.
+    /// Only names in this server's own pattern are deleted: `upload-` or
+    /// `probe-`, an exact 32-byte token, and `.part`. Other files are left
+    /// alone, but the directory should still belong to this server alone.
     ///
     /// # Errors
     ///
