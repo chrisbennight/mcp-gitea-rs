@@ -26,6 +26,7 @@ zeroize.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
+futures-util.workspace = true
 reqwest.workspace = true
 # Tests read the audit events this crate writes.
 tracing-subscriber.workspace = true

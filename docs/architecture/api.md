@@ -45,8 +45,20 @@ informational only.
 
 `server_version`, `access_token_create`, `access_token_list`,
 `access_token_revoke`, `access_token_to_secrets`, `repository_bootstrap`,
-`repository_secret_set`, and `result_select` are written in this repository
-and called directly.
+`repository_secret_set`, `package_upload`, and `result_select` are written in
+this repository and called directly.
+
+`package_upload` sends one file to Gitea's generic package registry
+(`PUT /api/packages/{owner}/generic/{name}/{version}/{filename}`). That
+address is not in Gitea's OpenAPI document, so no catalog operation covers it.
+The tool checks the owner, package name, version, and file name against
+Gitea's rules before it uses the file reference (owners use ASCII letters,
+digits, and `-_.`), sends the file once with the
+service token, and returns Gitea's status with the file's size and SHA-256.
+Gitea refuses a file name that already exists in that version with HTTP 409;
+it compares package and file names without regard to case. Other package
+formats and package downloads are not part of this tool. See
+[package uploads](security.md#package-uploads).
 
 ## Tool and operation names
 
@@ -250,7 +262,8 @@ unsupported version is refused with the list of supported ones.
 Nothing the server keeps between requests depends on a session. Stored results,
 and the download grants issued for them, belong to the authenticated caller. An
 upload grant is bound to its own single-use credential and reference, as
-described in [secret uploads](security.md#secret-uploads).
+described in [secret uploads](security.md#secret-uploads) and
+[package uploads](security.md#package-uploads).
 
 The MCP library implements the 2026-07-28 rules, and the server does not
 override them:

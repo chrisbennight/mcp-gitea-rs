@@ -23,11 +23,17 @@ provider. No particular secret manager or gateway is required.
 | `GITEA_MCP_PORT` | Listen port, default `8000` |
 | `GITEA_MCP_ALLOWED_HOSTS` | Comma-separated Host allowlist; use the values in `.env.example` for the loopback Docker example |
 | `GITEA_MCP_ALLOWED_ORIGINS` | Optional comma-separated HTTP(S) browser origins; unset rejects every present Origin header while allowing native clients without one |
-| `GITEA_MCP_HTTP_TIMEOUT_SECONDS` | Upstream/upload timeout; default 30, allowed 1–300 |
+| `GITEA_MCP_HTTP_TIMEOUT_SECONDS` | Upstream and secret-upload timeout; default 30, allowed 1–300. Package uploads use their own limits below |
 | `GITEA_MCP_BODY_TIMEOUT_SECONDS` | MCP request-body deadline; default 30, allowed 1–300 |
 | `GITEA_MCP_MAX_REQUEST_BYTES` | MCP request body limit; default 8 MiB, allowed 1 KiB–64 MiB |
 | `GITEA_MCP_MAX_CONCURRENT_REQUESTS` | Shared MCP execution capacity and separate HTTP admission capacity; default 8, allowed 1–64 |
 | `GITEA_MCP_FILE_PUBLIC_ORIGIN` | Optional bare HTTP(S) origin reachable by file-transfer clients; unset disables uploads and downloads |
+| `GITEA_MCP_PACKAGE_STAGING_DIR` | Optional absolute directory for staged package files; unset turns `package_upload` off. Needs `GITEA_MCP_FILE_PUBLIC_ORIGIN` |
+| `GITEA_MCP_PACKAGE_MAX_BYTES` | Largest package file; default 2 GiB (2147483648), allowed 65537 to 2^53 - 1 |
+| `GITEA_MCP_PACKAGE_MAX_PENDING` | Package uploads authorized, arriving, staged, or being sent; default 4, allowed 1–64 |
+| `GITEA_MCP_PACKAGE_MAX_DISK_BYTES` | Total declared size of pending package uploads; default twice the largest file (at most 2^53 - 1), at least the largest file |
+| `GITEA_MCP_PACKAGE_RECEIVE_TIMEOUT_SECONDS` | Time to receive one package file; default 1800, allowed 1–86400 |
+| `GITEA_MCP_PACKAGE_SEND_TIMEOUT_SECONDS` | Time to send one package file to Gitea; default 1800, allowed 1–86400 |
 | `GITEA_MCP_LOG_LEVEL` | Verbosity filter for reviewed service diagnostics, default `info`; dependency payload events remain disabled |
 
 The ingress bearer variable retains its historical `GATEWAY` name for
@@ -127,10 +133,18 @@ Configured credentials are validated at startup; malformed credentials are not
 silently treated as an unavailable optional feature.
 
 File upload requires `files/authorizeUpload`, the `x-mcp-file` argument extension,
-and the returned upload URL/header contract. The value stays in bounded process
-memory, is consumed once, and is never returned. Use a bare origin without a path
+and the returned upload URL/header contract. A secret value stays in bounded
+process memory, is consumed once, and is never returned. Use a bare origin without a path
 prefix. Uploads and retained results are not durable across process restarts;
 multiple replicas require routing an identity and its file transfers to the same process.
+Package uploads stage files on disk in `GITEA_MCP_PACKAGE_STAGING_DIR`, which
+should be a volume with room for `GITEA_MCP_PACKAGE_MAX_DISK_BYTES`; a network
+file system works. The server creates the directory if it is missing, deletes
+the files it left there before, and checks at startup that it can create and
+delete a file there, stopping with an error naming the setting if it cannot.
+Give the directory to the server's user (uid 65532 in the image) and to nothing
+else. The service token needs the `write:package` scope, and Gitea's own
+package size and quota limits still apply to its account.
 Hosts can use `files/authorizeDownload` as the owning identity to obtain a
 short-lived grant for a retained result. Download authorization preserves size,
 digest, and sensitivity metadata; transfer headers stay inside the host runtime.

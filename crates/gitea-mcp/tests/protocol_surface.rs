@@ -129,8 +129,12 @@ async fn a_connected_session_lists_the_published_surface() {
             .any(|tool| tool.name == "repository_secret_set"),
         "a session lists the governed secret-input workflow"
     );
+    assert!(
+        tools.iter().any(|tool| tool.name == "package_upload"),
+        "a session lists the package upload workflow"
+    );
     assert!(tools.iter().any(|tool| tool.name == "result_select"));
-    assert_eq!(tools.len(), 14);
+    assert_eq!(tools.len(), 15);
 
     peer.cancel().await.expect("client shuts down");
     server.cancel().await.expect("server shuts down");
