@@ -93,12 +93,11 @@ pub struct AccessTokenPage {
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct TargetAccount {
     pub login: String,
-    #[serde(default)]
-    pub is_admin: bool,
-    #[serde(default)]
-    pub prohibit_login: bool,
-    #[serde(default)]
-    pub active: bool,
+    /// Optional in Gitea's published schema, so absence is kept distinct
+    /// from `false` and treated as unknown.
+    pub is_admin: Option<bool>,
+    pub prohibit_login: Option<bool>,
+    pub active: Option<bool>,
 }
 
 impl TargetAccount {
@@ -109,17 +108,18 @@ impl TargetAccount {
     /// authority whatever its scopes say about repositories. An account that
     /// cannot sign in, or is inactive, is refused because issuing a working
     /// credential would undo that decision. An unreadable account reads as
-    /// inactive, so it is refused too.
+    /// inactive, so it is refused too. A flag Gitea leaves out is unknown,
+    /// and an unknown flag is refused like a disqualifying one.
     #[must_use]
     pub fn ineligibility(&self) -> Option<&'static str> {
-        if self.is_admin {
-            Some("the target account is a site administrator")
-        } else if self.prohibit_login {
-            Some("the target account is prohibited from signing in")
-        } else if !self.active {
-            Some("the target account is inactive or its status cannot be read")
-        } else {
-            None
+        match (self.is_admin, self.prohibit_login, self.active) {
+            (Some(true), _, _) => Some("the target account is a site administrator"),
+            (_, Some(true), _) => Some("the target account is prohibited from signing in"),
+            (_, _, Some(false)) => {
+                Some("the target account is inactive or its status cannot be read")
+            }
+            (Some(false), Some(false), Some(true)) => None,
+            _ => Some("Gitea did not report the target account's status"),
         }
     }
 }
@@ -165,7 +165,7 @@ impl TokenLifecycleClient {
         &self,
         request: &CreateAccessToken,
     ) -> Result<AccessTokenCreated, ApiError> {
-        self.create_for(&self.username, request).await
+        self.create_as(&self.username, request).await
     }
 
     /// Create a scoped access token for another Gitea account.
@@ -183,8 +183,19 @@ impl TokenLifecycleClient {
         username: &str,
         request: &CreateAccessToken,
     ) -> Result<AccessTokenCreated, ApiError> {
-        validate_create_access_token(request)?;
         validate_target_username(username)?;
+        self.create_as(username, request).await
+    }
+
+    /// Create a token for `username`. The configured username is accepted as
+    /// configured; only a caller-named account is held to
+    /// [`validate_target_username`].
+    async fn create_as(
+        &self,
+        username: &str,
+        request: &CreateAccessToken,
+    ) -> Result<AccessTokenCreated, ApiError> {
+        validate_create_access_token(request)?;
         let response = self
             .authenticated(self.http.post(self.user_url(username, &["tokens"])?))
             .json(request)
@@ -275,7 +286,7 @@ impl TokenLifecycleClient {
     /// Returns a validation, transport, or upstream status error. A transport
     /// failure is ambiguous and is never retried.
     pub async fn revoke(&self, selector: &AccessTokenSelector) -> Result<(), ApiError> {
-        self.revoke_for(&self.username, selector).await
+        self.revoke_as(&self.username, selector).await
     }
 
     /// Revoke one access token that belongs to another Gitea account.
@@ -293,6 +304,14 @@ impl TokenLifecycleClient {
         selector: &AccessTokenSelector,
     ) -> Result<(), ApiError> {
         validate_target_username(username)?;
+        self.revoke_as(username, selector).await
+    }
+
+    async fn revoke_as(
+        &self,
+        username: &str,
+        selector: &AccessTokenSelector,
+    ) -> Result<(), ApiError> {
         let token = match selector {
             AccessTokenSelector::Id(id) if *id > 0 => id.to_string(),
             AccessTokenSelector::Id(_) => {
@@ -642,6 +661,76 @@ mod tests {
                 Duration::from_secs(1),
             )
             .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn the_configured_account_is_used_as_configured() {
+        // A caller-named account may not contain a slash, but the configured
+        // one is the operator's choice and keeps working as before.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener");
+        let address = listener.local_addr().expect("listener address");
+        let upstream = tokio::spawn(async move {
+            for (request_line, status, body) in [
+                (
+                    "POST /api/v1/users/team%2Fbot/tokens HTTP/1.1\r\n",
+                    "201 Created",
+                    r#"{"id":7,"name":"agent","scopes":["read:user"],"sha1":"value","token_last_eight":"value","created_at":null}"#,
+                ),
+                (
+                    "DELETE /api/v1/users/team%2Fbot/tokens/7 HTTP/1.1\r\n",
+                    "204 No Content",
+                    "",
+                ),
+            ] {
+                let (mut socket, _) = listener.accept().await.expect("request");
+                let mut request = vec![0_u8; 8_192];
+                let length = socket.read(&mut request).await.expect("read request");
+                let request = String::from_utf8_lossy(&request[..length]);
+                assert!(request.starts_with(request_line), "{request}");
+                let response = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket
+                    .write_all(response.as_bytes())
+                    .await
+                    .expect("write response");
+            }
+        });
+        let client = TokenLifecycleClient::new(
+            &format!("http://{address}"),
+            "team/bot",
+            "password",
+            Duration::from_secs(1),
+        )
+        .expect("client");
+        client
+            .create(&CreateAccessToken {
+                name: "agent".to_string(),
+                scopes: vec!["read:user".to_string()],
+            })
+            .await
+            .expect("create for the configured account");
+        client
+            .revoke(&AccessTokenSelector::Id(7))
+            .await
+            .expect("revoke for the configured account");
+        upstream.await.expect("upstream task");
+        assert!(
+            client
+                .create_for(
+                    "team/bot",
+                    &CreateAccessToken {
+                        name: "agent".to_string(),
+                        scopes: vec!["read:user".to_string()],
+                    },
+                )
+                .await
+                .is_err(),
+            "a caller-named account is still validated"
         );
     }
 

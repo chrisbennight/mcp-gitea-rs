@@ -81,15 +81,75 @@ pub(crate) fn delegable_scope(scope: &str) -> bool {
     scope != "all" && !scope.ends_with(":admin")
 }
 
+/// How one delegated-token call ended, for its single audit event.
+pub(crate) struct Audit {
+    pub(crate) event: &'static str,
+    pub(crate) token_id: Option<i64>,
+    pub(crate) secrets_stored: usize,
+    pub(crate) revocation: &'static str,
+}
+
+impl Default for Audit {
+    /// A call that stops before any later stage records itself is a refusal
+    /// of its arguments.
+    fn default() -> Self {
+        Self {
+            event: "refused_arguments",
+            token_id: None,
+            secrets_stored: 0,
+            revocation: "not_needed",
+        }
+    }
+}
+
+/// Whether an HTTP status proves the request was not carried out.
+///
+/// Gitea answers a request it will not perform with a 4xx status. Any other
+/// failure status may come from a proxy that forwarded the request and lost
+/// the reply, so the request may have run.
+fn definitely_refused(status: u16) -> bool {
+    (400..500).contains(&status)
+}
+
+/// Classify one secret write as `stored`, `refused`, or `unknown`, with the
+/// HTTP status when one arrived.
+pub(crate) fn write_outcome(
+    result: Result<gitea_api::OperationResponse, gitea_api::ApiError>,
+) -> (&'static str, Option<u16>) {
+    match result {
+        Ok(response) if response.success => ("stored", Some(response.status)),
+        Ok(response) if definitely_refused(response.status) => ("refused", Some(response.status)),
+        Ok(response) => ("unknown", Some(response.status)),
+        Err(error) => match error.call_outcome() {
+            gitea_api::CallOutcome::NotSent => ("refused", None),
+            gitea_api::CallOutcome::Completed { status } => ("unknown", Some(status)),
+            gitea_api::CallOutcome::Unknown => ("unknown", None),
+        },
+    }
+}
+
+/// Classify the cleanup of an unused token: `revoked`, `failed` (it
+/// definitely still exists), or `unknown`.
+pub(crate) fn revocation_outcome(result: Result<(), gitea_api::ApiError>) -> &'static str {
+    match result {
+        Ok(()) => "revoked",
+        Err(error) => match error.call_outcome() {
+            gitea_api::CallOutcome::NotSent => "failed",
+            gitea_api::CallOutcome::Completed { status } if definitely_refused(status) => "failed",
+            gitea_api::CallOutcome::Completed { .. } | gitea_api::CallOutcome::Unknown => "unknown",
+        },
+    }
+}
+
 /// What happened to one requested secret.
 #[derive(Serialize)]
 pub(crate) struct SecretOutcome {
     pub(crate) owner: String,
     pub(crate) repo: String,
     pub(crate) name: String,
-    /// `stored`, `refused` (Gitea answered with an error, or the request was
-    /// never sent), or `unknown` (the request went out and no answer came
-    /// back, so the secret may or may not have been written).
+    /// `stored`, `refused` (Gitea refused it with a 4xx status, or the request
+    /// was never sent), or `unknown` (any other failure: the secret may or may
+    /// not have been written).
     pub(crate) outcome: &'static str,
     pub(crate) status: Option<u16>,
 }
@@ -199,9 +259,13 @@ fn output_schema() -> Map<String, Value> {
                     "additionalProperties": false
                 }
             },
-            "revoked": {"type": "boolean"}
+            "revocation": {
+                "type": "string",
+                "enum": ["not_needed", "revoked", "failed", "unknown"],
+                "description": "Cleanup of a token no secret received: not_needed when any secret may hold it, otherwise revoked, failed (the token still exists), or unknown."
+            }
         }),
-        &["username", "token", "secrets", "revoked"],
+        &["username", "token", "secrets", "revocation"],
     )
 }
 

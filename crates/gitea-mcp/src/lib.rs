@@ -843,13 +843,8 @@ impl GiteaMcp {
     /// Create a token for another account and write it into repository
     /// secrets, returning only what happened to each.
     ///
-    /// Everything that can be checked is checked before the token exists:
-    /// arguments, scope policy, every secret target, and the target account.
-    /// Once the token exists it is written to each secret in turn and then
-    /// dropped. If no secret received it and every write was definitely
-    /// refused, the token is revoked so no unused credential is left behind;
-    /// when a write's outcome is unknown the token is kept, because the
-    /// secret may hold it.
+    /// Every call whose arguments parse leaves exactly one audit event,
+    /// whether it was refused, failed, or stored the token.
     async fn token_to_secrets_result(
         &self,
         raw_arguments: Option<Map<String, Value>>,
@@ -858,12 +853,31 @@ impl GiteaMcp {
             token_to_secrets::TOOL_NAME,
             raw_arguments,
         )?;
-        let (request, operation, targets) = validate_token_to_secrets(&arguments)?;
+        let mut audit = token_to_secrets::Audit::default();
+        let result = self.token_to_secrets_run(&arguments, &mut audit).await;
+        self.audit_delegated_token(&arguments, &audit);
+        result
+    }
+
+    /// Everything that can be checked is checked before the token exists:
+    /// arguments, scope policy, every secret target, and the target account.
+    /// Once the token exists it is written to each secret in turn and then
+    /// dropped. If every write was definitely refused, the token is revoked so
+    /// no unused credential is left behind; when any write's outcome is
+    /// unknown the token is kept, because that secret may hold it.
+    async fn token_to_secrets_run(
+        &self,
+        arguments: &token_to_secrets::Arguments,
+        audit: &mut token_to_secrets::Audit,
+    ) -> Result<CallToolResult, McpError> {
+        let (request, operation, targets) = validate_token_to_secrets(arguments)?;
         let token_client = self.token_client()?;
+        audit.event = "account_lookup_failed";
         let account = match token_client.target_account(&arguments.username).await {
             Ok(account) => account,
             Err(error) => return upstream_failure(self, &error),
         };
+        audit.event = "refused_target";
         if !account.login.eq_ignore_ascii_case(&arguments.username) {
             return Err(McpError::invalid_params(
                 "Gitea returned a different account than the one named; no token was created",
@@ -871,19 +885,17 @@ impl GiteaMcp {
             ));
         }
         if let Some(reason) = account.ineligibility() {
-            self.audit_delegated_token(&arguments, None, "refused_target", 0);
             return Err(McpError::invalid_params(
                 format!("{reason}; no token was created"),
                 None,
             ));
         }
+        audit.event = "create_failed";
         let created = match token_client.create_for(&arguments.username, &request).await {
             Ok(created) => created,
-            Err(error) => {
-                self.audit_delegated_token(&arguments, None, "create_failed", 0);
-                return upstream_failure(self, &error);
-            }
+            Err(error) => return upstream_failure(self, &error),
         };
+        audit.token_id = Some(created.id);
         let secret_value = zeroize::Zeroizing::new(created.token);
         let mut outcomes = Vec::with_capacity(targets.len());
         for (secret, operation_arguments) in arguments.secrets.iter().zip(targets) {
@@ -895,15 +907,7 @@ impl GiteaMcp {
                     zeroize::Zeroizing::new(secret_value.to_string()),
                 )
                 .await;
-            let (outcome, status) = match result {
-                Ok(response) if response.success => ("stored", Some(response.status)),
-                Ok(response) => ("refused", Some(response.status)),
-                Err(error) => match error.call_outcome() {
-                    CallOutcome::NotSent => ("refused", None),
-                    CallOutcome::Completed { status } => ("unknown", Some(status)),
-                    CallOutcome::Unknown => ("unknown", None),
-                },
-            };
+            let (outcome, status) = token_to_secrets::write_outcome(result);
             outcomes.push(token_to_secrets::SecretOutcome {
                 owner: secret.owner.clone(),
                 repo: secret.repo.clone(),
@@ -913,58 +917,58 @@ impl GiteaMcp {
             });
         }
         drop(secret_value);
-        let stored = outcomes.iter().filter(|o| o.outcome == "stored").count();
-        let all_refused = outcomes.iter().all(|o| o.outcome == "refused");
-        let revoked = all_refused
-            && token_client
-                .revoke_for(&arguments.username, &AccessTokenSelector::Id(created.id))
-                .await
-                .is_ok();
-        let event = if revoked {
-            "revoked_unused"
-        } else if stored == outcomes.len() {
-            "stored"
+        audit.secrets_stored = outcomes.iter().filter(|o| o.outcome == "stored").count();
+        let revocation = if outcomes.iter().all(|o| o.outcome == "refused") {
+            token_to_secrets::revocation_outcome(
+                token_client
+                    .revoke_for(&arguments.username, &AccessTokenSelector::Id(created.id))
+                    .await,
+            )
         } else {
-            "partially_stored"
+            "not_needed"
         };
-        self.audit_delegated_token(&arguments, Some(created.id), event, stored);
-        let complete = stored == outcomes.len();
+        let complete = audit.secrets_stored == outcomes.len();
+        audit.event = if complete { "stored" } else { "incomplete" };
+        audit.revocation = revocation;
         let value = json!({
             "username": account.login,
             "token": {"id": created.id, "name": created.name, "scopes": created.scopes},
             "secrets": outcomes,
-            "revoked": revoked,
+            "revocation": revocation,
         });
         let mut response = self.bound_value(token_to_secrets::TOOL_NAME, &value, false)?;
         response.is_error = Some(!complete);
         Ok(response)
     }
 
-    /// Record who asked for a delegated token, for whom, and with what
-    /// authority. The token value is never part of this event.
+    /// Record who asked for a delegated token, for whom, with what authority,
+    /// and how the call ended. The token value is never part of this event.
+    /// A caller is named only when the transport verified one; otherwise the
+    /// event says the caller is unverified rather than leaving it blank.
     fn audit_delegated_token(
         &self,
         arguments: &token_to_secrets::Arguments,
-        token_id: Option<i64>,
-        event: &str,
-        secrets_stored: usize,
+        audit: &token_to_secrets::Audit,
     ) {
         let (issuer, subject) = self
             .caller
             .as_ref()
-            .map_or(("", ""), |caller| (caller.issuer(), caller.subject()));
+            .map_or(("unverified", "unverified"), |caller| {
+                (caller.issuer(), caller.subject())
+            });
         tracing::info!(
             target: "gitea_server::diagnostics",
             tool = token_to_secrets::TOOL_NAME,
-            event,
+            event = audit.event,
             actor_issuer = issuer,
             actor_subject = subject,
             target_user = %arguments.username,
             token_name = %arguments.name,
-            token_id = ?token_id,
+            token_id = ?audit.token_id,
             scopes = %arguments.scopes.join(","),
             secrets_requested = arguments.secrets.len(),
-            secrets_stored,
+            secrets_stored = audit.secrets_stored,
+            revocation = audit.revocation,
             "delegated access token"
         );
     }
@@ -5433,6 +5437,14 @@ mod tests {
                     .await
                     .expect("write response");
             }
+            // Anything beyond the script is a request the code under test
+            // should not have made, such as an unwanted revocation.
+            assert!(
+                tokio::time::timeout(Duration::from_millis(500), listener.accept())
+                    .await
+                    .is_err(),
+                "a request arrived after the scripted exchanges"
+            );
             bodies
         });
         (format!("http://{address}"), upstream)
@@ -5518,7 +5530,7 @@ mod tests {
                     {"owner": "owner", "repo": "one", "name": "RELEASE_TOKEN", "outcome": "stored", "status": 201},
                     {"owner": "owner", "repo": "two", "name": "RELEASE_TOKEN", "outcome": "stored", "status": 204}
                 ],
-                "revoked": false
+                "revocation": "not_needed"
             }))
         );
         let rendered = format!("{result:?}");
@@ -5541,6 +5553,8 @@ mod tests {
             // What Gitea shows a caller that may not see the account's status.
             r#"{"login":"release-bot","is_admin":false,"prohibit_login":false,"active":false}"#,
             r#"{"login":"release-bot"}"#,
+            r#"{"login":"release-bot","prohibit_login":false,"active":true}"#,
+            r#"{"login":"release-bot","is_admin":false,"active":true}"#,
             r#"{"login":"someone-else","is_admin":false,"prohibit_login":false,"active":true}"#,
         ] {
             let (url, upstream) = loopback_script(vec![(
@@ -5627,7 +5641,7 @@ mod tests {
 
         assert_eq!(result.is_error, Some(true));
         let content = result.structured_content.expect("report");
-        assert_eq!(content["revoked"], json!(true));
+        assert_eq!(content["revocation"], json!("revoked"));
         assert_eq!(content["secrets"][0]["outcome"], json!("refused"));
         assert_eq!(content["secrets"][0]["status"], json!(404));
     }
@@ -5671,14 +5685,97 @@ mod tests {
             ))
             .await
             .expect("tool result");
-        // A revoke request would be a fifth exchange and fail the script.
+        // A revoke request would arrive after the script and fail it.
         upstream.await.expect("upstream task");
 
         assert_eq!(result.is_error, Some(true));
         let content = result.structured_content.expect("report");
-        assert_eq!(content["revoked"], json!(false));
+        assert_eq!(content["revocation"], json!("not_needed"));
         assert_eq!(content["secrets"][0]["outcome"], json!("stored"));
         assert_eq!(content["secrets"][1]["outcome"], json!("refused"));
+    }
+
+    #[tokio::test]
+    async fn token_to_secrets_keeps_a_token_when_a_write_may_have_landed() {
+        // A proxy's 502 can follow a request Gitea carried out, so the secret
+        // may hold the token and it must not be revoked.
+        let (url, upstream) = loopback_script(vec![
+            (
+                "GET /api/v1/users/release-bot HTTP/1.1",
+                true,
+                "200 OK",
+                ELIGIBLE_ACCOUNT,
+            ),
+            (
+                "POST /api/v1/users/release-bot/tokens HTTP/1.1",
+                true,
+                "201 Created",
+                CREATED_TOKEN,
+            ),
+            (
+                "PUT /api/v1/repos/owner/one/actions/secrets/RELEASE_TOKEN HTTP/1.1",
+                false,
+                "502 Bad Gateway",
+                r#"{"message":"bad gateway"}"#,
+            ),
+        ])
+        .await;
+        let result = token_to_secrets_server(&url)
+            .invoke_tool(token_to_secrets_request(
+                json!(["write:repository"]),
+                json!([{"owner": "owner", "repo": "one", "name": "RELEASE_TOKEN"}]),
+            ))
+            .await
+            .expect("tool result");
+        upstream.await.expect("upstream task");
+
+        assert_eq!(result.is_error, Some(true));
+        let content = result.structured_content.expect("report");
+        assert_eq!(content["secrets"][0]["outcome"], json!("unknown"));
+        assert_eq!(content["secrets"][0]["status"], json!(502));
+        assert_eq!(content["revocation"], json!("not_needed"));
+    }
+
+    #[tokio::test]
+    async fn token_to_secrets_reports_a_refused_revocation() {
+        let (url, upstream) = loopback_script(vec![
+            (
+                "GET /api/v1/users/release-bot HTTP/1.1",
+                true,
+                "200 OK",
+                ELIGIBLE_ACCOUNT,
+            ),
+            (
+                "POST /api/v1/users/release-bot/tokens HTTP/1.1",
+                true,
+                "201 Created",
+                CREATED_TOKEN,
+            ),
+            (
+                "PUT /api/v1/repos/owner/one/actions/secrets/RELEASE_TOKEN HTTP/1.1",
+                false,
+                "404 Not Found",
+                r#"{"message":"repository does not exist"}"#,
+            ),
+            (
+                "DELETE /api/v1/users/release-bot/tokens/31 HTTP/1.1",
+                true,
+                "403 Forbidden",
+                r#"{"message":"forbidden"}"#,
+            ),
+        ])
+        .await;
+        let result = token_to_secrets_server(&url)
+            .invoke_tool(token_to_secrets_request(
+                json!(["write:repository"]),
+                json!([{"owner": "owner", "repo": "one", "name": "RELEASE_TOKEN"}]),
+            ))
+            .await
+            .expect("tool result");
+        upstream.await.expect("upstream task");
+
+        let content = result.structured_content.expect("report");
+        assert_eq!(content["revocation"], json!("failed"));
     }
 
     async fn loopback_basic(

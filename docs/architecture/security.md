@@ -31,23 +31,35 @@ it straight into repository Actions secrets. It lets an automated caller give a
 workflow its own narrow identity without the token value passing through a
 model, a transcript, or an uploaded file.
 
-- Gitea allows this only when the token-administration account is a site
-  administrator. That account then has the power to create tokens for anyone;
-  this tool narrows what a caller can do with it.
+- For any account other than itself, Gitea allows this only when the
+  token-administration account is a site administrator. That account then has
+  the power to create tokens for anyone; this tool narrows what a caller can do
+  with it. A non-administrator token-administration account can still use the
+  tool to put a token for itself into secrets, which `access_token_create`
+  already allows, so a non-administrator account does not switch the tool off.
 - The target account is read first. The tool refuses an administrator, an
   account prohibited from signing in, and an inactive account. Gitea reports
   an account as inactive to a caller that may not see its status, so an
-  account whose status cannot be read is refused too.
+  account whose status cannot be read is refused too, as is an account whose
+  administrator or sign-in flag Gitea leaves out.
 - The `all` scope and both `admin` scopes are refused, so the token cannot
   carry site administration.
 - Every argument and every secret target is checked before the token exists.
 - The value is written to each secret and then dropped. It is never returned
   or logged.
-- If no secret received the token and every write was refused, the token is
-  revoked. If a write's outcome is unknown, the token is kept, because that
-  secret may hold it.
-- Each call logs the caller's verified identity, the target account, the token
-  name, ID, and scopes, and how many secrets were stored.
+- A write counts as refused only when it was never sent or Gitea answered with
+  a 4xx status. Any other failure, such as a proxy's 502, is reported as
+  `unknown`, because the request may have reached Gitea.
+- If every write was refused, the token is revoked, and `revocation` says
+  whether that worked: `revoked`, `failed` (the token still exists), or
+  `unknown`. If any write may have landed, the token is kept, because that
+  secret may hold it, and `revocation` is `not_needed`.
+- Every call whose arguments parse logs exactly one event: the caller's
+  identity, the target account, the token name, ID, and scopes, how many
+  secrets were stored, the revocation result, and how the call ended,
+  including refusals. The caller is named only when the transport verified one
+  (gateway identity assertion or Authentik token); with the shared bearer alone
+  the event records the caller as `unverified`.
 - An account could be made an administrator between the check and the token's
   creation. Gitea has no conditional token creation, so this short window
   remains; changing an account to administrator is itself an administrator
