@@ -44,8 +44,9 @@ informational only.
 ## Hand-written tools
 
 `server_version`, `access_token_create`, `access_token_list`,
-`access_token_revoke`, `repository_bootstrap`, `repository_secret_set`,
-and `result_select` are written in this repository and called directly.
+`access_token_revoke`, `access_token_to_secrets`, `repository_bootstrap`,
+`repository_secret_set`, and `result_select` are written in this repository
+and called directly.
 
 ## Tool and operation names
 

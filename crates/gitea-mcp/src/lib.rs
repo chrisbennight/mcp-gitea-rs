@@ -32,6 +32,7 @@ mod repository_secret;
 pub mod resources;
 mod schema_portability;
 mod selection;
+mod token_to_secrets;
 
 /// Marks a result whose body carries credential material, so a gateway can act
 /// on it without parsing the payload.
@@ -95,7 +96,9 @@ returned.\n\n\
 `{bootstrap}` prepares a repository in one call, and `{version}` reports \
 the upstream Gitea version. Access-token lifecycle operations use a separate \
 credential lane and are exposed as `{token_create}`, `{token_list}`, and \
-`{token_revoke}`. Callers cannot choose or supply upstream credentials.",
+`{token_revoke}`. Callers cannot supply upstream credentials. \
+`{token_to_secrets}` creates a token for another, non-administrator account \
+and stores it straight into repository Actions secrets without returning it.",
             search = discovery::SEARCH_TOOL,
             describe = discovery::DESCRIBE_TOOL,
             read = lanes::READ_TOOL,
@@ -110,6 +113,7 @@ credential lane and are exposed as `{token_create}`, `{token_list}`, and \
             token_create = ACCESS_TOKEN_CREATE_TOOL,
             token_list = ACCESS_TOKEN_LIST_TOOL,
             token_revoke = ACCESS_TOKEN_REVOKE_TOOL,
+            token_to_secrets = token_to_secrets::TOOL_NAME,
         )
     });
     &INSTRUCTIONS
@@ -196,6 +200,10 @@ pub struct GiteaMcp {
     owners: Arc<owners::OwnerStores>,
     files: Option<Arc<files::FilePlane>>,
     execution_slots: Arc<tokio::sync::Semaphore>,
+    /// The verified caller of the current request, recorded in the audit
+    /// event of a delegated token. `None` when the transport established no
+    /// identity.
+    caller: Option<ResourceOwner>,
 }
 
 impl GiteaMcp {
@@ -228,7 +236,7 @@ impl GiteaMcp {
     }
 
     fn for_owner(&self, owner: ResourceOwner) -> Result<Self, McpError> {
-        let store = self.owners.get(owner).ok_or_else(|| {
+        let store = self.owners.get(owner.clone()).ok_or_else(|| {
             McpError::internal_error(
                 "Retained-result identity capacity is busy; no upstream request was sent",
                 Some(json!({"code":"gitea_identity_capacity", "outcome":"not_sent"})),
@@ -236,6 +244,7 @@ impl GiteaMcp {
         })?;
         Ok(Self {
             store,
+            caller: Some(owner),
             ..self.clone()
         })
     }
@@ -267,6 +276,7 @@ impl GiteaMcp {
             budget,
             files: None,
             execution_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+            caller: None,
         }
     }
 
@@ -558,9 +568,10 @@ impl GiteaMcp {
     #[must_use]
     pub fn list_tools_payload() -> ListToolsResult {
         static TOOLS: LazyLock<ListToolsResult> = LazyLock::new(|| {
-            let mut tools = Vec::with_capacity(13);
+            let mut tools = Vec::with_capacity(14);
             tools.push(server_version_tool());
             tools.extend(access_token_tools());
+            tools.push(token_to_secrets::tool());
             tools.push(bootstrap::tool());
             tools.push(repository_secret::tool());
             tools.push(selection::tool());
@@ -692,6 +703,9 @@ impl GiteaMcp {
         }
         if params.name == repository_secret::TOOL_NAME {
             return self.repository_secret_result(params.arguments).await;
+        }
+        if params.name == token_to_secrets::TOOL_NAME {
+            return self.token_to_secrets_result(params.arguments).await;
         }
 
         if let Some(lane) = lanes::Lane::from_tool_name(&params.name) {
@@ -826,6 +840,135 @@ impl GiteaMcp {
         self.operation_result(response, false, None, Some(operation))
     }
 
+    /// Create a token for another account and write it into repository
+    /// secrets, returning only what happened to each.
+    ///
+    /// Everything that can be checked is checked before the token exists:
+    /// arguments, scope policy, every secret target, and the target account.
+    /// Once the token exists it is written to each secret in turn and then
+    /// dropped. If no secret received it and every write was definitely
+    /// refused, the token is revoked so no unused credential is left behind;
+    /// when a write's outcome is unknown the token is kept, because the
+    /// secret may hold it.
+    async fn token_to_secrets_result(
+        &self,
+        raw_arguments: Option<Map<String, Value>>,
+    ) -> Result<CallToolResult, McpError> {
+        let arguments = parse_arguments::<token_to_secrets::Arguments>(
+            token_to_secrets::TOOL_NAME,
+            raw_arguments,
+        )?;
+        let (request, operation, targets) = validate_token_to_secrets(&arguments)?;
+        let token_client = self.token_client()?;
+        let account = match token_client.target_account(&arguments.username).await {
+            Ok(account) => account,
+            Err(error) => return upstream_failure(self, &error),
+        };
+        if !account.login.eq_ignore_ascii_case(&arguments.username) {
+            return Err(McpError::invalid_params(
+                "Gitea returned a different account than the one named; no token was created",
+                None,
+            ));
+        }
+        if let Some(reason) = account.ineligibility() {
+            self.audit_delegated_token(&arguments, None, "refused_target", 0);
+            return Err(McpError::invalid_params(
+                format!("{reason}; no token was created"),
+                None,
+            ));
+        }
+        let created = match token_client.create_for(&arguments.username, &request).await {
+            Ok(created) => created,
+            Err(error) => {
+                self.audit_delegated_token(&arguments, None, "create_failed", 0);
+                return upstream_failure(self, &error);
+            }
+        };
+        let secret_value = zeroize::Zeroizing::new(created.token);
+        let mut outcomes = Vec::with_capacity(targets.len());
+        for (secret, operation_arguments) in arguments.secrets.iter().zip(targets) {
+            let result = self
+                .client
+                .execute_repository_secret(
+                    operation,
+                    operation_arguments,
+                    zeroize::Zeroizing::new(secret_value.to_string()),
+                )
+                .await;
+            let (outcome, status) = match result {
+                Ok(response) if response.success => ("stored", Some(response.status)),
+                Ok(response) => ("refused", Some(response.status)),
+                Err(error) => match error.call_outcome() {
+                    CallOutcome::NotSent => ("refused", None),
+                    CallOutcome::Completed { status } => ("unknown", Some(status)),
+                    CallOutcome::Unknown => ("unknown", None),
+                },
+            };
+            outcomes.push(token_to_secrets::SecretOutcome {
+                owner: secret.owner.clone(),
+                repo: secret.repo.clone(),
+                name: secret.name.clone(),
+                outcome,
+                status,
+            });
+        }
+        drop(secret_value);
+        let stored = outcomes.iter().filter(|o| o.outcome == "stored").count();
+        let all_refused = outcomes.iter().all(|o| o.outcome == "refused");
+        let revoked = all_refused
+            && token_client
+                .revoke_for(&arguments.username, &AccessTokenSelector::Id(created.id))
+                .await
+                .is_ok();
+        let event = if revoked {
+            "revoked_unused"
+        } else if stored == outcomes.len() {
+            "stored"
+        } else {
+            "partially_stored"
+        };
+        self.audit_delegated_token(&arguments, Some(created.id), event, stored);
+        let complete = stored == outcomes.len();
+        let value = json!({
+            "username": account.login,
+            "token": {"id": created.id, "name": created.name, "scopes": created.scopes},
+            "secrets": outcomes,
+            "revoked": revoked,
+        });
+        let mut response = self.bound_value(token_to_secrets::TOOL_NAME, &value, false)?;
+        response.is_error = Some(!complete);
+        Ok(response)
+    }
+
+    /// Record who asked for a delegated token, for whom, and with what
+    /// authority. The token value is never part of this event.
+    fn audit_delegated_token(
+        &self,
+        arguments: &token_to_secrets::Arguments,
+        token_id: Option<i64>,
+        event: &str,
+        secrets_stored: usize,
+    ) {
+        let (issuer, subject) = self
+            .caller
+            .as_ref()
+            .map_or(("", ""), |caller| (caller.issuer(), caller.subject()));
+        tracing::info!(
+            target: "gitea_server::diagnostics",
+            tool = token_to_secrets::TOOL_NAME,
+            event,
+            actor_issuer = issuer,
+            actor_subject = subject,
+            target_user = %arguments.username,
+            token_name = %arguments.name,
+            token_id = ?token_id,
+            scopes = %arguments.scopes.join(","),
+            secrets_requested = arguments.secrets.len(),
+            secrets_stored,
+            "delegated access token"
+        );
+    }
+
     /// Execute one catalog operation through a lane: same schema validation,
     /// same executor, and same ceilings as its flat tool, with the executed
     /// operation's identity inside the measured result metadata.
@@ -941,6 +1084,61 @@ impl RevokeTokenArguments {
             )),
         }
     }
+}
+
+/// A delegated-token request ready to send: the token request, the secret
+/// operation, and each secret's validated operation arguments.
+type ValidatedTokenToSecrets = (
+    CreateAccessToken,
+    &'static OperationSpec,
+    Vec<Map<String, Value>>,
+);
+
+/// Check everything about a delegated-token request that needs no upstream
+/// call, and build the token request and each secret's operation arguments.
+fn validate_token_to_secrets(
+    arguments: &token_to_secrets::Arguments,
+) -> Result<ValidatedTokenToSecrets, McpError> {
+    arguments
+        .validate()
+        .map_err(|message| McpError::invalid_params(message, None))?;
+    let request = CreateAccessToken {
+        name: arguments.name.clone(),
+        scopes: arguments.scopes.clone(),
+    };
+    gitea_api::validate_create_access_token(&request)
+        .and_then(|()| gitea_api::validate_target_username(&arguments.username))
+        .map_err(|error| match error {
+            ApiError::InvalidAccessTokenInput(message) => McpError::invalid_params(message, None),
+            other => McpError::invalid_params(other.to_string(), None),
+        })?;
+    let operation = gitea_api::catalog::exposed_operation_by_id("updateRepoSecret")
+        .ok_or_else(|| McpError::internal_error("repository secret operation is absent", None))?;
+    let mut targets = Vec::with_capacity(arguments.secrets.len());
+    for secret in &arguments.secrets {
+        for (name, value) in [
+            ("owner", secret.owner.as_str()),
+            ("repo", secret.repo.as_str()),
+            ("secretname", secret.name.as_str()),
+        ] {
+            gitea_api::validate_path_segment(name, value).map_err(|_| {
+                McpError::invalid_params(format!("{name} is not a valid path segment"), None)
+            })?;
+        }
+        // The placeholder has the shape of the secret body, so the whole
+        // request is schema-checked before any token exists.
+        let operation_arguments = Map::from_iter([
+            ("owner".to_owned(), Value::String(secret.owner.clone())),
+            ("repo".to_owned(), Value::String(secret.repo.clone())),
+            ("secretname".to_owned(), Value::String(secret.name.clone())),
+            (
+                "body".to_owned(),
+                json!({"data": "validated-secret-placeholder"}),
+            ),
+        ]);
+        targets.push(validate_arguments(operation, operation_arguments)?);
+    }
+    Ok((request, operation, targets))
 }
 
 /// Refuse commonly misnamed fields and name the published field for each.
@@ -1742,9 +1940,10 @@ pub(crate) fn index_entries() -> &'static [IndexEntry] {
 pub(crate) fn hand_written_domain(tool: &str) -> &'static str {
     match tool {
         SERVER_VERSION_TOOL => "server",
-        ACCESS_TOKEN_CREATE_TOOL | ACCESS_TOKEN_LIST_TOOL | ACCESS_TOKEN_REVOKE_TOOL => {
-            "access_token"
-        }
+        ACCESS_TOKEN_CREATE_TOOL
+        | ACCESS_TOKEN_LIST_TOOL
+        | ACCESS_TOKEN_REVOKE_TOOL
+        | token_to_secrets::TOOL_NAME => "access_token",
         bootstrap::TOOL_NAME | repository_secret::TOOL_NAME => "repository",
         selection::TOOL => "result",
         discovery::SEARCH_TOOL | discovery::DESCRIBE_TOOL => "catalog",
@@ -2298,7 +2497,7 @@ fn tool_meta(operation_id: &str, risk: &str, sensitive: bool) -> MetaObject {
     ]))
 }
 
-fn token_scopes() -> Vec<String> {
+pub(crate) fn token_scopes() -> Vec<String> {
     let mut scopes = vec!["all".to_string()];
     for access in ["read", "write"] {
         for domain in [
@@ -3311,6 +3510,7 @@ mod tests {
             "access_token_create",
             "access_token_list",
             "access_token_revoke",
+            "access_token_to_secrets",
             "repository_bootstrap",
             "repository_secret_set",
             "result_select",
@@ -3326,7 +3526,7 @@ mod tests {
         // Exactly those: no catalog operation is published as a tool of its
         // own, which is what keeps its risk class enforced by lane routing
         // rather than merely annotated.
-        assert_eq!(published.len(), 13, "published surface: {names:?}");
+        assert_eq!(published.len(), 14, "published surface: {names:?}");
         assert!(!names.contains(&"repository.get"));
     }
 
@@ -3364,6 +3564,7 @@ mod tests {
             (ACCESS_TOKEN_CREATE_TOOL, "access_token"),
             (ACCESS_TOKEN_LIST_TOOL, "access_token"),
             (ACCESS_TOKEN_REVOKE_TOOL, "access_token"),
+            (token_to_secrets::TOOL_NAME, "access_token"),
             (bootstrap::TOOL_NAME, "repository"),
             (repository_secret::TOOL_NAME, "repository"),
             (selection::TOOL, "result"),
@@ -5170,6 +5371,314 @@ mod tests {
                 .expect("write response");
         });
         (format!("http://{address}"), upstream)
+    }
+
+    /// One scripted exchange: the request line the server expects, whether
+    /// it must arrive on the Basic Auth lane (`true`) or the service token
+    /// lane, and the response to send.
+    type Exchange = (&'static str, bool, &'static str, &'static str);
+
+    /// Serve `script` in order on one loopback listener and hand back every
+    /// request body, so a test can see exactly what reached Gitea.
+    async fn loopback_script(
+        script: Vec<Exchange>,
+    ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener");
+        let address = listener.local_addr().expect("listener address");
+        let upstream = tokio::spawn(async move {
+            let mut bodies = Vec::new();
+            for (request_line, basic, status, body) in script {
+                let (mut socket, _) = listener.accept().await.expect("request");
+                let mut request = Vec::new();
+                let (header_end, length) = loop {
+                    let mut chunk = [0_u8; 4_096];
+                    let read = socket.read(&mut chunk).await.expect("read request");
+                    assert_ne!(read, 0, "request ended early");
+                    request.extend_from_slice(&chunk[..read]);
+                    if let Some(end) = request.windows(4).position(|part| part == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
+                        let length = head
+                            .lines()
+                            .find_map(|line| line.strip_prefix("content-length: "))
+                            .map_or(0, |value| value.trim().parse::<usize>().expect("length"));
+                        if request.len() >= end + 4 + length {
+                            break (end, length);
+                        }
+                    }
+                };
+                let head = String::from_utf8_lossy(&request[..header_end]).to_string();
+                assert!(head.starts_with(request_line), "{head}");
+                let expected_auth = if basic {
+                    "authorization: basic dG9rZW4tdXNlcjp0b2tlbi1wYXNzd29yZA=="
+                } else {
+                    "authorization: token test-token"
+                };
+                assert!(
+                    head.to_ascii_lowercase()
+                        .contains(expected_auth.to_ascii_lowercase().as_str()),
+                    "{head}"
+                );
+                bodies.push(
+                    String::from_utf8_lossy(&request[header_end + 4..header_end + 4 + length])
+                        .to_string(),
+                );
+                let response = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket
+                    .write_all(response.as_bytes())
+                    .await
+                    .expect("write response");
+            }
+            bodies
+        });
+        (format!("http://{address}"), upstream)
+    }
+
+    fn token_to_secrets_server(upstream_url: &str) -> GiteaMcp {
+        let client = Arc::new(
+            GiteaClient::new(upstream_url, "test-token", Duration::from_secs(1)).expect("client"),
+        );
+        let token_client = Arc::new(
+            TokenLifecycleClient::new(
+                upstream_url,
+                "token-user",
+                "token-password",
+                Duration::from_secs(1),
+            )
+            .expect("token client"),
+        );
+        GiteaMcp::new(client, token_client)
+    }
+
+    fn token_to_secrets_request(scopes: Value, secrets: Value) -> CallToolRequestParams {
+        CallToolRequestParams::new(token_to_secrets::TOOL_NAME).with_arguments(Map::from_iter([
+            ("username".to_owned(), json!("release-bot")),
+            ("name".to_owned(), json!("release-tags")),
+            ("scopes".to_owned(), scopes),
+            ("secrets".to_owned(), secrets),
+        ]))
+    }
+
+    const ELIGIBLE_ACCOUNT: &str =
+        r#"{"id":15,"login":"release-bot","is_admin":false,"prohibit_login":false,"active":true}"#;
+    const CREATED_TOKEN: &str = r#"{"id":31,"name":"release-tags","scopes":["write:repository"],"sha1":"delegated-secret-value","token_last_eight":"et-value","created_at":null}"#;
+
+    #[tokio::test]
+    async fn token_to_secrets_stores_the_token_without_returning_it() {
+        let (url, upstream) = loopback_script(vec![
+            (
+                "GET /api/v1/users/release-bot HTTP/1.1",
+                true,
+                "200 OK",
+                ELIGIBLE_ACCOUNT,
+            ),
+            (
+                "POST /api/v1/users/release-bot/tokens HTTP/1.1",
+                true,
+                "201 Created",
+                CREATED_TOKEN,
+            ),
+            (
+                "PUT /api/v1/repos/owner/one/actions/secrets/RELEASE_TOKEN HTTP/1.1",
+                false,
+                "201 Created",
+                "",
+            ),
+            (
+                "PUT /api/v1/repos/owner/two/actions/secrets/RELEASE_TOKEN HTTP/1.1",
+                false,
+                "204 No Content",
+                "",
+            ),
+        ])
+        .await;
+        let result = token_to_secrets_server(&url)
+            .invoke_tool(token_to_secrets_request(
+                json!(["write:repository"]),
+                json!([
+                    {"owner": "owner", "repo": "one", "name": "RELEASE_TOKEN"},
+                    {"owner": "owner", "repo": "two", "name": "RELEASE_TOKEN"}
+                ]),
+            ))
+            .await
+            .expect("delegated token");
+        let bodies = upstream.await.expect("upstream task");
+
+        assert_eq!(result.is_error, Some(false));
+        assert_eq!(
+            result.structured_content,
+            Some(json!({
+                "username": "release-bot",
+                "token": {"id": 31, "name": "release-tags", "scopes": ["write:repository"]},
+                "secrets": [
+                    {"owner": "owner", "repo": "one", "name": "RELEASE_TOKEN", "outcome": "stored", "status": 201},
+                    {"owner": "owner", "repo": "two", "name": "RELEASE_TOKEN", "outcome": "stored", "status": 204}
+                ],
+                "revoked": false
+            }))
+        );
+        let rendered = format!("{result:?}");
+        assert!(!rendered.contains("delegated-secret-value"), "{rendered}");
+        assert!(!rendered.contains("et-value"), "{rendered}");
+        assert_eq!(
+            bodies[1],
+            r#"{"name":"release-tags","scopes":["write:repository"]}"#
+        );
+        for body in &bodies[2..] {
+            assert_eq!(body, r#"{"data":"delegated-secret-value"}"#);
+        }
+    }
+
+    #[tokio::test]
+    async fn token_to_secrets_refuses_ineligible_accounts_before_creating_a_token() {
+        for account in [
+            r#"{"login":"release-bot","is_admin":true,"prohibit_login":false,"active":true}"#,
+            r#"{"login":"release-bot","is_admin":false,"prohibit_login":true,"active":true}"#,
+            // What Gitea shows a caller that may not see the account's status.
+            r#"{"login":"release-bot","is_admin":false,"prohibit_login":false,"active":false}"#,
+            r#"{"login":"release-bot"}"#,
+            r#"{"login":"someone-else","is_admin":false,"prohibit_login":false,"active":true}"#,
+        ] {
+            let (url, upstream) = loopback_script(vec![(
+                "GET /api/v1/users/release-bot HTTP/1.1",
+                true,
+                "200 OK",
+                account,
+            )])
+            .await;
+            let error = token_to_secrets_server(&url)
+                .invoke_tool(token_to_secrets_request(
+                    json!(["write:repository"]),
+                    json!([{"owner": "owner", "repo": "one", "name": "RELEASE_TOKEN"}]),
+                ))
+                .await
+                .expect_rejection("ineligible account");
+            assert!(error.contains("no token was created"), "{account}: {error}");
+            // The script has one exchange, so any token request would fail it.
+            upstream.await.expect("upstream task");
+        }
+    }
+
+    #[tokio::test]
+    async fn token_to_secrets_refuses_admin_scopes_without_contacting_gitea() {
+        // Nothing listens here; a request would fail as a transport error
+        // rather than the policy refusal asserted below.
+        let mcp = token_to_secrets_server("http://127.0.0.1:9");
+        for scopes in [
+            json!(["all"]),
+            json!(["write:admin"]),
+            json!(["read:admin", "read:user"]),
+        ] {
+            let error = mcp
+                .invoke_tool(token_to_secrets_request(
+                    scopes,
+                    json!([{"owner": "owner", "repo": "one", "name": "RELEASE_TOKEN"}]),
+                ))
+                .await
+                .expect_rejection("administrative scope");
+            assert!(
+                error.contains("cannot be given") || error.contains("tool schema"),
+                "{error}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn token_to_secrets_revokes_a_token_no_secret_received() {
+        let (url, upstream) = loopback_script(vec![
+            (
+                "GET /api/v1/users/release-bot HTTP/1.1",
+                true,
+                "200 OK",
+                ELIGIBLE_ACCOUNT,
+            ),
+            (
+                "POST /api/v1/users/release-bot/tokens HTTP/1.1",
+                true,
+                "201 Created",
+                CREATED_TOKEN,
+            ),
+            (
+                "PUT /api/v1/repos/owner/one/actions/secrets/RELEASE_TOKEN HTTP/1.1",
+                false,
+                "404 Not Found",
+                r#"{"message":"repository does not exist"}"#,
+            ),
+            (
+                "DELETE /api/v1/users/release-bot/tokens/31 HTTP/1.1",
+                true,
+                "204 No Content",
+                "",
+            ),
+        ])
+        .await;
+        let result = token_to_secrets_server(&url)
+            .invoke_tool(token_to_secrets_request(
+                json!(["write:repository"]),
+                json!([{"owner": "owner", "repo": "one", "name": "RELEASE_TOKEN"}]),
+            ))
+            .await
+            .expect("tool result");
+        upstream.await.expect("upstream task");
+
+        assert_eq!(result.is_error, Some(true));
+        let content = result.structured_content.expect("report");
+        assert_eq!(content["revoked"], json!(true));
+        assert_eq!(content["secrets"][0]["outcome"], json!("refused"));
+        assert_eq!(content["secrets"][0]["status"], json!(404));
+    }
+
+    #[tokio::test]
+    async fn token_to_secrets_keeps_a_token_some_secret_received() {
+        let (url, upstream) = loopback_script(vec![
+            (
+                "GET /api/v1/users/release-bot HTTP/1.1",
+                true,
+                "200 OK",
+                ELIGIBLE_ACCOUNT,
+            ),
+            (
+                "POST /api/v1/users/release-bot/tokens HTTP/1.1",
+                true,
+                "201 Created",
+                CREATED_TOKEN,
+            ),
+            (
+                "PUT /api/v1/repos/owner/one/actions/secrets/RELEASE_TOKEN HTTP/1.1",
+                false,
+                "201 Created",
+                "",
+            ),
+            (
+                "PUT /api/v1/repos/owner/two/actions/secrets/RELEASE_TOKEN HTTP/1.1",
+                false,
+                "403 Forbidden",
+                r#"{"message":"forbidden"}"#,
+            ),
+        ])
+        .await;
+        let result = token_to_secrets_server(&url)
+            .invoke_tool(token_to_secrets_request(
+                json!(["write:repository"]),
+                json!([
+                    {"owner": "owner", "repo": "one", "name": "RELEASE_TOKEN"},
+                    {"owner": "owner", "repo": "two", "name": "RELEASE_TOKEN"}
+                ]),
+            ))
+            .await
+            .expect("tool result");
+        // A revoke request would be a fifth exchange and fail the script.
+        upstream.await.expect("upstream task");
+
+        assert_eq!(result.is_error, Some(true));
+        let content = result.structured_content.expect("report");
+        assert_eq!(content["revoked"], json!(false));
+        assert_eq!(content["secrets"][0]["outcome"], json!("stored"));
+        assert_eq!(content["secrets"][1]["outcome"], json!("refused"));
     }
 
     async fn loopback_basic(

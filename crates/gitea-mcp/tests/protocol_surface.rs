@@ -130,7 +130,7 @@ async fn a_connected_session_lists_the_published_surface() {
         "a session lists the governed secret-input workflow"
     );
     assert!(tools.iter().any(|tool| tool.name == "result_select"));
-    assert_eq!(tools.len(), 13);
+    assert_eq!(tools.len(), 14);
 
     peer.cancel().await.expect("client shuts down");
     server.cancel().await.expect("server shuts down");

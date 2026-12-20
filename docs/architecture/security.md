@@ -24,6 +24,35 @@
   sending anything to Gitea.
 - A caller can never choose or supply a Gitea credential.
 
+## Tokens for other accounts
+
+`access_token_to_secrets` creates a token for another Gitea account and writes
+it straight into repository Actions secrets. It lets an automated caller give a
+workflow its own narrow identity without the token value passing through a
+model, a transcript, or an uploaded file.
+
+- Gitea allows this only when the token-administration account is a site
+  administrator. That account then has the power to create tokens for anyone;
+  this tool narrows what a caller can do with it.
+- The target account is read first. The tool refuses an administrator, an
+  account prohibited from signing in, and an inactive account. Gitea reports
+  an account as inactive to a caller that may not see its status, so an
+  account whose status cannot be read is refused too.
+- The `all` scope and both `admin` scopes are refused, so the token cannot
+  carry site administration.
+- Every argument and every secret target is checked before the token exists.
+- The value is written to each secret and then dropped. It is never returned
+  or logged.
+- If no secret received the token and every write was refused, the token is
+  revoked. If a write's outcome is unknown, the token is kept, because that
+  secret may hold it.
+- Each call logs the caller's verified identity, the target account, the token
+  name, ID, and scopes, and how many secrets were stored.
+- An account could be made an administrator between the check and the token's
+  creation. Gitea has no conditional token creation, so this short window
+  remains; changing an account to administrator is itself an administrator
+  action.
+
 ## Never in output
 
 - Credentials and new token values never appear in logs or errors.
