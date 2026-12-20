@@ -843,19 +843,27 @@ impl GiteaMcp {
     /// Create a token for another account and write it into repository
     /// secrets, returning only what happened to each.
     ///
-    /// Every call whose arguments parse leaves exactly one audit event,
-    /// whether it was refused, failed, or stored the token.
+    /// Every call leaves exactly one audit event, whether it was refused,
+    /// failed, or stored the token. A call refused by the published schema,
+    /// such as one asking for an `admin` scope, is recorded without its
+    /// arguments, because they were never read.
     async fn token_to_secrets_result(
         &self,
         raw_arguments: Option<Map<String, Value>>,
     ) -> Result<CallToolResult, McpError> {
-        let arguments = parse_arguments::<token_to_secrets::Arguments>(
+        let mut audit = token_to_secrets::Audit::default();
+        let arguments = match parse_arguments::<token_to_secrets::Arguments>(
             token_to_secrets::TOOL_NAME,
             raw_arguments,
-        )?;
-        let mut audit = token_to_secrets::Audit::default();
+        ) {
+            Ok(arguments) => arguments,
+            Err(error) => {
+                self.audit_delegated_token(None, &audit);
+                return Err(error);
+            }
+        };
         let result = self.token_to_secrets_run(&arguments, &mut audit).await;
-        self.audit_delegated_token(&arguments, &audit);
+        self.audit_delegated_token(Some(&arguments), &audit);
         result
     }
 
@@ -875,7 +883,18 @@ impl GiteaMcp {
         audit.event = "account_lookup_failed";
         let account = match token_client.target_account(&arguments.username).await {
             Ok(account) => account,
-            Err(error) => return upstream_failure(self, &error),
+            // Only a read has run, so unlike a failed token request this is
+            // always safe to repeat.
+            Err(ApiError::InvalidAccessTokenInput(message)) => {
+                return Err(McpError::invalid_params(message, None));
+            }
+            Err(error) => {
+                return Ok(self.failure_result(
+                    &format!("reading the target account failed: {error}"),
+                    "; no token was created, so the call can be retried",
+                    None,
+                ));
+            }
         };
         audit.event = "refused_target";
         if !account.login.eq_ignore_ascii_case(&arguments.username) {
@@ -947,9 +966,18 @@ impl GiteaMcp {
     /// event says the caller is unverified rather than leaving it blank.
     fn audit_delegated_token(
         &self,
-        arguments: &token_to_secrets::Arguments,
+        arguments: Option<&token_to_secrets::Arguments>,
         audit: &token_to_secrets::Audit,
     ) {
+        let (username, token_name, scopes, requested) =
+            arguments.map_or(("", "", String::new(), 0), |arguments| {
+                (
+                    arguments.username.as_str(),
+                    arguments.name.as_str(),
+                    arguments.scopes.join(","),
+                    arguments.secrets.len(),
+                )
+            });
         let (issuer, subject) = self
             .caller
             .as_ref()
@@ -962,11 +990,11 @@ impl GiteaMcp {
             event = audit.event,
             actor_issuer = issuer,
             actor_subject = subject,
-            target_user = %arguments.username,
-            token_name = %arguments.name,
+            target_user = username,
+            token_name,
             token_id = ?audit.token_id,
-            scopes = %arguments.scopes.join(","),
-            secrets_requested = arguments.secrets.len(),
+            scopes = %scopes,
+            secrets_requested = requested,
             secrets_stored = audit.secrets_stored,
             revocation = audit.revocation,
             "delegated access token"
@@ -5394,7 +5422,13 @@ mod tests {
         let upstream = tokio::spawn(async move {
             let mut bodies = Vec::new();
             for (request_line, basic, status, body) in script {
-                let (mut socket, _) = listener.accept().await.expect("request");
+                // A request the code skipped fails the test instead of
+                // hanging it.
+                let (mut socket, _) =
+                    tokio::time::timeout(Duration::from_secs(5), listener.accept())
+                        .await
+                        .unwrap_or_else(|_| panic!("expected request never came: {request_line}"))
+                        .expect("request");
                 let mut request = Vec::new();
                 let (header_end, length) = loop {
                     let mut chunk = [0_u8; 4_096];
@@ -5599,6 +5633,18 @@ mod tests {
                 "{error}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn token_to_secrets_says_a_failed_account_lookup_created_nothing() {
+        let error = token_to_secrets_server("http://127.0.0.1:9")
+            .invoke_tool(token_to_secrets_request(
+                json!(["write:repository"]),
+                json!([{"owner": "owner", "repo": "one", "name": "RELEASE_TOKEN"}]),
+            ))
+            .await
+            .expect_rejection("unreachable Gitea");
+        assert!(error.contains("no token was created"), "{error}");
     }
 
     #[tokio::test]

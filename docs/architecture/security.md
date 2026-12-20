@@ -52,12 +52,15 @@ model, a transcript, or an uploaded file.
   `unknown`, because the request may have reached Gitea.
 - If every write was refused, the token is revoked, and `revocation` says
   whether that worked: `revoked`, `failed` (the token still exists), or
-  `unknown`. If any write may have landed, the token is kept, because that
+  `unknown`. A 404 counts as revoked, because the token is already gone. If
+  any write may have landed, the token is kept, because that
   secret may hold it, and `revocation` is `not_needed`.
-- Every call whose arguments parse logs exactly one event: the caller's
-  identity, the target account, the token name, ID, and scopes, how many
-  secrets were stored, the revocation result, and how the call ended,
-  including refusals. The caller is named only when the transport verified one
+- Every call logs exactly one event at `info` level: the caller's identity,
+  the target account, the token name, ID, and scopes, how many secrets were
+  stored, the revocation result, and how the call ended, including refusals. A
+  call refused by the published schema, such as one asking for an `admin`
+  scope, is logged without its arguments. Setting `GITEA_MCP_LOG_LEVEL` above
+  `info` drops these events, so keep the default where they are needed. The caller is named only when the transport verified one
   (gateway identity assertion or Authentik token); with the shared bearer alone
   the event records the caller as `unverified`.
 - An account could be made an administrator between the check and the token's

@@ -132,7 +132,9 @@ pub(crate) fn write_outcome(
 /// definitely still exists), or `unknown`.
 pub(crate) fn revocation_outcome(result: Result<(), gitea_api::ApiError>) -> &'static str {
     match result {
-        Ok(()) => "revoked",
+        // A 404 means the token is already gone, which is what revocation
+        // was for.
+        Ok(()) | Err(gitea_api::ApiError::Upstream { status: 404, .. }) => "revoked",
         Err(error) => match error.call_outcome() {
             gitea_api::CallOutcome::NotSent => "failed",
             gitea_api::CallOutcome::Completed { status } if definitely_refused(status) => "failed",
@@ -318,6 +320,20 @@ mod tests {
             .collect();
         assert!(scopes.contains(&"write:repository"));
         assert!(!scopes.iter().any(|scope| !delegable_scope(scope)));
+    }
+
+    #[test]
+    fn a_token_already_gone_counts_as_revoked() {
+        let refusal = |status| {
+            Err(gitea_api::ApiError::Upstream {
+                status,
+                message: String::new(),
+            })
+        };
+        assert_eq!(revocation_outcome(Ok(())), "revoked");
+        assert_eq!(revocation_outcome(refusal(404)), "revoked");
+        assert_eq!(revocation_outcome(refusal(403)), "failed");
+        assert_eq!(revocation_outcome(refusal(502)), "unknown");
     }
 
     #[test]
