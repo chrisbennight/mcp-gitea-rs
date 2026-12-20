@@ -458,9 +458,11 @@ pub struct PackageReceiver {
 impl PackageReceiver {
     async fn create_file(&mut self) -> Result<tokio::fs::File, FileError> {
         let mut reservation = self.reservation.take().ok_or(FileError::StorageFailed)?;
-        reservation.created = true;
         let created = tokio::task::spawn_blocking(move || {
             let created = create_private_file(&reservation.path);
+            // Only a file that exists needs deleting; a failed create must not
+            // leave its share counted because a deletion then also failed.
+            reservation.created = created.is_ok();
             (reservation, created)
         })
         .await;
@@ -533,7 +535,14 @@ impl PackageReceiver {
             ttl,
             ..
         } = self;
-        drop(file);
+        // Closing can wait for a network file system to write back, so it
+        // runs on a blocking thread too.
+        if let Some(file) = file {
+            let file = file.into_std().await;
+            tokio::task::spawn_blocking(move || drop(file))
+                .await
+                .map_err(|_| FileError::StorageFailed)?;
+        }
         lock(&staged).insert(
             staged_id,
             StagedPackageFile {
@@ -806,13 +815,22 @@ mod tests {
         stage(&plane, &vec![3_u8; 100 * 1024]).await;
         assert_eq!(staged_names(&directory).len(), 1);
         assert!(wait_until_empty(&directory).await.is_empty());
+        // Both slots and the whole disk total fit again only if expiry
+        // returned the staged file's whole share. The share is returned just
+        // after the file is deleted, so allow a moment for it.
+        let request = |size: u64| AuthorizeUploadParams {
+            size: Some(size),
+            digest: Some(digest_of(b"declared")),
+            ..AuthorizeUploadParams::default()
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while plane.authorize_upload(request(1024 * 1024)).is_err() {
+            assert!(Instant::now() < deadline, "the share was not returned");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         plane
-            .authorize_upload(AuthorizeUploadParams {
-                size: Some(1024 * 1024),
-                digest: Some(digest_of(b"declared")),
-                ..AuthorizeUploadParams::default()
-            })
-            .expect("expiry returned the disk share");
+            .authorize_upload(request(512 * 1024))
+            .expect("expiry returned the whole disk share and slot");
         fs::remove_dir_all(&directory).unwrap();
     }
 

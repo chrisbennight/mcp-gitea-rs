@@ -31,7 +31,7 @@ provider. No particular secret manager or gateway is required.
 | `GITEA_MCP_PACKAGE_STAGING_DIR` | Optional absolute directory for staged package files; unset turns `package_upload` off. Needs `GITEA_MCP_FILE_PUBLIC_ORIGIN` |
 | `GITEA_MCP_PACKAGE_MAX_BYTES` | Largest package file; default 2 GiB (2147483648), allowed 65537 to 2^53 - 1 |
 | `GITEA_MCP_PACKAGE_MAX_PENDING` | Package uploads authorized, arriving, staged, or being sent; default 4, allowed 1–64 |
-| `GITEA_MCP_PACKAGE_MAX_DISK_BYTES` | Total declared size of pending package uploads; default twice the largest file, at least the largest file |
+| `GITEA_MCP_PACKAGE_MAX_DISK_BYTES` | Total declared size of pending package uploads; default twice the largest file (at most 2^53 - 1), at least the largest file |
 | `GITEA_MCP_PACKAGE_RECEIVE_TIMEOUT_SECONDS` | Time to receive one package file; default 1800, allowed 1–86400 |
 | `GITEA_MCP_PACKAGE_SEND_TIMEOUT_SECONDS` | Time to send one package file to Gitea; default 1800, allowed 1–86400 |
 | `GITEA_MCP_LOG_LEVEL` | Verbosity filter for reviewed service diagnostics, default `info`; dependency payload events remain disabled |

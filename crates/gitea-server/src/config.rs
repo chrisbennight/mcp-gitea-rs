@@ -116,11 +116,17 @@ impl Default for PackageUploadSettings {
             staging_dir: None,
             max_bytes,
             max_pending: DEFAULT_PACKAGE_MAX_PENDING,
-            max_disk_bytes: max_bytes.saturating_mul(2),
+            max_disk_bytes: default_disk_bytes(max_bytes),
             receive_timeout: Duration::from_secs(DEFAULT_PACKAGE_TIMEOUT_SECONDS),
             send_timeout: Duration::from_secs(DEFAULT_PACKAGE_TIMEOUT_SECONDS),
         }
     }
+}
+
+/// Twice the largest file, so one upload can arrive while another is sent,
+/// within the range a published integer allows.
+fn default_disk_bytes(max_bytes: u64) -> u64 {
+    max_bytes.saturating_mul(2).min(MAX_PACKAGE_BYTES_SETTING)
 }
 
 impl PackageUploadSettings {
@@ -153,7 +159,7 @@ impl PackageUploadSettings {
         )?;
         let max_disk_bytes = parsed_or(
             "GITEA_MCP_PACKAGE_MAX_DISK_BYTES",
-            max_bytes.saturating_mul(2),
+            default_disk_bytes(max_bytes),
         )?;
         let settings = Self {
             staging_dir,
@@ -582,6 +588,16 @@ mod tests {
         assert_eq!(defaults.max_bytes, 2 * 1024 * 1024 * 1024);
         assert_eq!(defaults.max_disk_bytes, 4 * 1024 * 1024 * 1024);
         assert!(defaults.staging().is_none(), "off until a directory is set");
+        let largest = MAX_PACKAGE_BYTES_SETTING / 2 + 1;
+        let settings = PackageUploadSettings {
+            max_bytes: largest,
+            max_disk_bytes: default_disk_bytes(largest),
+            ..PackageUploadSettings::default()
+        };
+        assert!(
+            settings.validate().is_ok(),
+            "the default disk total stays in range"
+        );
         for invalid in [
             PackageUploadSettings {
                 max_bytes: 64 * 1024,
