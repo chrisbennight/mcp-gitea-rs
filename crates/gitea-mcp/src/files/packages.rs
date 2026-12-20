@@ -58,6 +58,11 @@ impl PackageStaging {
     ///
     /// Returns a description of the failure that names no file.
     pub fn prepare(&self) -> Result<(), String> {
+        self.prepare_directory()
+            .map_err(|reason| format!("GITEA_MCP_PACKAGE_STAGING_DIR is unusable: {reason}"))
+    }
+
+    fn prepare_directory(&self) -> Result<(), String> {
         create_directory(&self.directory)
             .map_err(|error| format!("cannot create the directory ({})", error.kind()))?;
         let entries = fs::read_dir(&self.directory)

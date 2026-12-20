@@ -526,3 +526,17 @@ fn the_schema_publishes_the_configured_maximum_for_the_gateway() {
     assert_eq!(annotations.destructive_hint, Some(false));
     assert_eq!(annotations.read_only_hint, Some(false));
 }
+
+#[test]
+fn full_staging_is_reported_as_server_capacity_not_bad_arguments() {
+    for error in [
+        files::FileError::StorageFull,
+        files::FileError::TooManyOutstanding,
+    ] {
+        assert_eq!(
+            crate::file_authorization_error(&error).code,
+            rmcp::model::ErrorCode::INTERNAL_ERROR,
+            "{error:?}"
+        );
+    }
+}

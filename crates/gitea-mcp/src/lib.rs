@@ -2717,9 +2717,9 @@ impl ServerHandler for GiteaMcp {
 fn file_authorization_error(error: &files::FileError) -> McpError {
     let data = Some(json!({"code": error.code()}));
     match error {
-        files::FileError::TooManyOutstanding | files::FileError::EntropyUnavailable => {
-            McpError::internal_error(error.to_string(), data)
-        }
+        files::FileError::TooManyOutstanding
+        | files::FileError::StorageFull
+        | files::FileError::EntropyUnavailable => McpError::internal_error(error.to_string(), data),
         _ => McpError::invalid_params(error.to_string(), data),
     }
 }

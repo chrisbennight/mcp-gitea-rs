@@ -84,9 +84,7 @@ async fn run(cli: Cli, settings: Settings) -> anyhow::Result<()> {
                 std::time::Duration::from_mins(1),
                 settings.package_uploads.staging(),
             )
-            .map_err(|message| {
-                anyhow::anyhow!("GITEA_MCP_PACKAGE_STAGING_DIR is unusable: {message}")
-            })
+            .map_err(|message| anyhow::anyhow!("file transfers could not start: {message}"))
         })
         .transpose()?;
     let cancellation = CancellationToken::new();
