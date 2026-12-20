@@ -699,11 +699,13 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
+ "http-body",
  "reqwest",
  "serde",
  "serde_json",
  "thiserror",
  "tokio",
+ "tokio-util",
  "url",
  "zeroize",
 ]
@@ -714,6 +716,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
+ "futures-util",
  "getrandom 0.4.3",
  "gitea-api",
  "http",
@@ -726,6 +729,7 @@ dependencies = [
  "subtle",
  "thiserror",
  "tokio",
+ "tracing",
  "url",
  "zeroize",
 ]
@@ -736,6 +740,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "base64 0.22.1",
  "bytes",
  "clap",
  "futures-util",
@@ -746,6 +751,7 @@ dependencies = [
  "rmcp",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "subtle",
  "thiserror",
  "tokio",

@@ -53,6 +53,26 @@ the sensitivity flag of the original result.
   separately. Stored data is freed only after its last reader finishes. File
   transfers limit concurrency and streaming time.
 
+## Package uploads
+
+Package files are streamed to disk when they arrive and streamed from disk to
+Gitea, so memory use does not grow with file size. The operator sets:
+
+| Setting | Default | Bounds |
+| --- | --- | --- |
+| `GITEA_MCP_PACKAGE_MAX_BYTES` | 2 GiB | Largest file; published as `x-mcp-file.maxSize`, which a gateway enforces |
+| `GITEA_MCP_PACKAGE_MAX_PENDING` | 4 | Uploads authorized, arriving, staged, or being sent |
+| `GITEA_MCP_PACKAGE_MAX_DISK_BYTES` | Twice the largest file | Total declared size of pending uploads, reserved when the grant is issued |
+| `GITEA_MCP_PACKAGE_RECEIVE_TIMEOUT_SECONDS` | 1800 | Receiving one file's body |
+| `GITEA_MCP_PACKAGE_SEND_TIMEOUT_SECONDS` | 1800 | Opening one staged file, and separately sending it to Gitea |
+
+A grant must be used within 60 seconds, and a received file within 60 seconds
+of arriving. An upload that does not fit the pending count or disk total is
+refused when the grant is requested. A package upload holds one of the file
+transfer slots while its body arrives, and the tool call holds an execution
+slot while the file is sent. The existing HTTP and body timeouts do not apply
+to package bodies or to the request that sends a package file.
+
 ## Pagination
 
 - The next page number comes from the `rel="next"` entry of the `Link` header.

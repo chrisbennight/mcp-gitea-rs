@@ -16,8 +16,10 @@ accounts.
 
 - [Calling Gitea operations](api.md): which operations exist, how they are
   called, and how bad arguments are reported.
-- [Limits](limits.md): concurrency, response size, stored results, and caches.
-- [Security](security.md): access, credentials, secrets, and logging.
+- [Limits](limits.md): concurrency, response size, stored results, package
+  uploads, and caches.
+- [Security](security.md): access, credentials, secret and package uploads,
+  and logging.
 
 ## Scope
 

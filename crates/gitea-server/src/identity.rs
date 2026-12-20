@@ -880,6 +880,7 @@ mod tests {
             max_request_bytes: 1024 * 1024,
             max_concurrent_requests: 8,
             file_public_origin: Some("http://127.0.0.1".into()),
+            package_uploads: crate::config::PackageUploadSettings::default(),
             identity: Some(identity),
             authentik: Some(authentik),
             log_level: "info".into(),
