@@ -114,7 +114,10 @@ codes; dependency upgrades must pass the protocol logging regression tests.
 Gitea scopes and account permissions determine upstream authority. Start with
 read scopes for the domains you need, and enable write or administrative access
 only for intended tasks. Token lifecycle manages the configured account's PATs;
-callers cannot select another account or supply upstream credentials. Revocation
+callers cannot supply upstream credentials. The one exception to "the
+configured account" is `access_token_to_secrets`, which creates a token for
+another, non-administrator account and stores it only in repository secrets; see
+[tokens for other accounts](architecture/security.md#tokens-for-other-accounts). Revocation
 accepts exactly one numeric ID or unambiguous name. Token names cannot be
 numeric selectors, including signed forms.
 

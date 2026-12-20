@@ -28,6 +28,8 @@ zeroize.workspace = true
 axum.workspace = true
 futures-util.workspace = true
 reqwest.workspace = true
+# Tests read the audit events this crate writes.
+tracing-subscriber.workspace = true
 # The client role and the in-memory transport exist so that tests can drive the
 # protocol entry points through a real session instead of calling the inherent
 # helpers those entry points delegate to. Neither reaches the served binary:

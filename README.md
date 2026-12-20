@@ -176,6 +176,9 @@ default, to Gitea's generic package registry. Both require a client or gateway i
 file-transfer extension, and `package_upload` also needs a staging directory
 ([configuration](docs/configuration.md)). Ordinary MCP tool calls alone are
 insufficient. See [file transfers](docs/clients.md#file-transfers).
+`access_token_to_secrets` needs no upload: it creates a token for another,
+non-administrator account and stores it straight into repository secrets. See
+[tokens for other accounts](docs/architecture/security.md#tokens-for-other-accounts).
 
 ## Help and contributions
 

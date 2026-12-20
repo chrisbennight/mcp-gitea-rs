@@ -44,9 +44,9 @@ informational only.
 ## Hand-written tools
 
 `server_version`, `access_token_create`, `access_token_list`,
-`access_token_revoke`, `repository_bootstrap`, `repository_secret_set`,
-`package_upload`, and `result_select` are written in this repository and
-called directly.
+`access_token_revoke`, `access_token_to_secrets`, `repository_bootstrap`,
+`repository_secret_set`, `package_upload`, and `result_select` are written in
+this repository and called directly.
 
 `package_upload` sends one file to Gitea's generic package registry
 (`PUT /api/packages/{owner}/generic/{name}/{version}/{filename}`). That
@@ -228,13 +228,16 @@ is unknown must not be retried automatically. Other machine-readable detail of
 a rejection, such as the error code of a refused upload reference, is in
 `_meta` under `org.cacahuate/errorDetail`.
 
-Two failures keep a structured result that matches the tool's output schema.
+Three failures keep a structured result that matches the tool's output schema.
 An error response from Gitea to a catalog call carries its HTTP status and body
 like a successful call; the status shows that the call completed, and
 `org.cacahuate/callOutcome` is not added. A `repository_bootstrap` that stops
 partway returns its step report, which says for each step whether it ran, and
 `compensations`, the steps that undo what it created. Each names in `tool` the
-API tool to call with the step's `operation_id` and `arguments`.
+API tool to call with the step's `operation_id` and `arguments`. An
+`access_token_to_secrets` call that created a token but did not store it in
+every secret returns its full report — the token ID and what happened to each
+secret and to any revocation — marked as an error.
 
 This server defines only how failures are delivered. How a client or anything
 in front of the server logs, audits, or displays them is outside its scope.

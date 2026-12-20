@@ -16,7 +16,8 @@ pub use packages::{GenericPackageFile, MAX_PACKAGE_PART_CHARACTERS};
 pub use pagination::Pagination;
 pub use token::{
     AccessTokenCreated, AccessTokenMetadata, AccessTokenPage, AccessTokenSelector,
-    CreateAccessToken, MAX_TOKEN_RESULTS, TokenLifecycleClient, validate_create_access_token,
+    CreateAccessToken, MAX_TOKEN_RESULTS, TargetAccount, TokenLifecycleClient,
+    validate_create_access_token, validate_target_username,
 };
 
 const API_PREFIX: &str = "api/v1/";

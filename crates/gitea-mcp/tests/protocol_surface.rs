@@ -134,7 +134,7 @@ async fn a_connected_session_lists_the_published_surface() {
         "a session lists the package upload workflow"
     );
     assert!(tools.iter().any(|tool| tool.name == "result_select"));
-    assert_eq!(tools.len(), 14);
+    assert_eq!(tools.len(), 15);
 
     peer.cancel().await.expect("client shuts down");
     server.cancel().await.expect("server shuts down");
