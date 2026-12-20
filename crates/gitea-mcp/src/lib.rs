@@ -983,21 +983,25 @@ impl GiteaMcp {
         arguments: &token_to_secrets::Arguments,
         error: &ApiError,
     ) -> Result<CallToolResult, McpError> {
-        let mut result = upstream_failure(self, error)?;
-        if token_to_secrets::token_may_exist(error) {
-            // A failure is one explanation, so the warning joins it.
-            let explanation = result
-                .content
-                .first()
-                .and_then(|block| block.as_text())
-                .map(|text| text.text.clone())
-                .unwrap_or_default();
-            result.content = vec![ContentBlock::text(format!(
-                "{explanation}. A token named {:?} may now exist for {:?} and is in no secret; revoke it in Gitea.",
-                arguments.name, arguments.username
-            ))];
+        if !token_to_secrets::token_may_exist(error) {
+            return upstream_failure(self, error);
         }
-        Ok(result)
+        // Whatever the status says, whether a token exists is unknown, so the
+        // outcome is reported as unknown rather than settled. The recovery
+        // advice goes in the guidance, which the reply limit never shortens.
+        let meta = MetaObject(Map::from_iter([(
+            OUTCOME_META.to_string(),
+            outcome_data(CallOutcome::Unknown),
+        )]));
+        Ok(self.failure_result(
+            &format!("token creation may have succeeded: {error}"),
+            &format!(
+                "; a token named {:?} may now exist for {:?} with no secret holding it. \
+                 Before revoking a token by that name, confirm no other call created it.",
+                arguments.name, arguments.username
+            ),
+            Some(meta),
+        ))
     }
 
     /// Record who asked for a delegated token, for whom, with what authority,
@@ -5638,20 +5642,31 @@ mod tests {
         fn text(&self) -> String {
             String::from_utf8_lossy(&self.0.lock().expect("log buffer")).into_owned()
         }
-
-        fn subscriber(&self) -> impl tracing::Subscriber + Send + Sync {
-            let writer = self.clone();
-            tracing_subscriber::fmt()
-                .with_ansi(false)
-                .with_writer(move || writer.clone())
-                .finish()
-        }
     }
 
-    #[tokio::test(flavor = "current_thread")]
+    /// One process-wide log buffer. A thread-local subscriber is not enough
+    /// here: tests on other threads reach the same call sites without one,
+    /// and tracing's shared call-site cache can then disable the event for
+    /// every thread. Readers filter for their own lines.
+    fn process_logs() -> &'static LogBuffer {
+        static LOGS: LazyLock<LogBuffer> = LazyLock::new(|| {
+            let logs = LogBuffer::default();
+            let writer = logs.clone();
+            tracing::subscriber::set_global_default(
+                tracing_subscriber::fmt()
+                    .with_ansi(false)
+                    .with_writer(move || writer.clone())
+                    .finish(),
+            )
+            .expect("no other test installs a global subscriber");
+            logs
+        });
+        &LOGS
+    }
+
+    #[tokio::test]
     async fn token_to_secrets_audits_the_caller_and_never_the_value() {
-        let logs = LogBuffer::default();
-        let _guard = tracing::subscriber::set_default(logs.subscriber());
+        let logs = process_logs();
         let (url, upstream) = loopback_script(vec![
             (
                 "GET /api/v1/users/release-bot HTTP/1.1",
@@ -5674,7 +5689,7 @@ mod tests {
         ])
         .await;
         let mcp = token_to_secrets_server(&url)
-            .for_owner(ResourceOwner::verified("https://gateway.test", "alice").unwrap())
+            .for_owner(ResourceOwner::verified("https://gateway.test", "audit-caller").unwrap())
             .expect("caller");
         mcp.invoke_tool(token_to_secrets_request(
             json!(["write:repository"]),
@@ -5692,15 +5707,18 @@ mod tests {
         .expect_rejection("admin scope");
 
         let text = logs.text();
+        // Only this test calls as "audit-caller".
         let events: Vec<&str> = text
             .lines()
-            .filter(|line| line.contains("delegated access token"))
+            .filter(|line| {
+                line.contains("delegated access token") && line.contains("\"audit-caller\"")
+            })
             .collect();
         assert_eq!(events.len(), 2, "{text}");
         for expected in [
             "gitea_server::diagnostics",
             "event=\"stored\"",
-            "actor_subject=\"alice\"",
+            "actor_subject=\"audit-caller\"",
             "target_user=\"release-bot\"",
             "token_name=\"release-tags\"",
             "token_id=Some(31)",
@@ -5719,7 +5737,7 @@ mod tests {
             events[1]
         );
         assert!(
-            events[1].contains("actor_subject=\"alice\""),
+            events[1].contains("actor_subject=\"audit-caller\""),
             "{}",
             events[1]
         );
@@ -5831,6 +5849,10 @@ mod tests {
         upstream.await.expect("upstream task");
         // No revocation by name: the script has no DELETE and fails on one.
         assert!(error.contains("\"release-tags\" may now exist"), "{error}");
+        assert!(
+            error.contains("confirm no other call created it"),
+            "{error}"
+        );
     }
 
     #[tokio::test]

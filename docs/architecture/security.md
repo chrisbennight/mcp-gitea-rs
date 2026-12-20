@@ -58,12 +58,15 @@ model, a transcript, or an uploaded file.
 - If token creation fails without a clear refusal (Gitea's reply could not be
   read, or a proxy failed after forwarding the request), the token may exist
   with an unknown ID. It is not revoked by name, because by then the name could
-  belong to another token that a workflow uses. The error names the token and
-  account so a person can check for it and revoke it, and the audit event is
+  belong to another token that a workflow uses. The error reports the outcome
+  as unknown and names the token and account, so a person can check whether
+  this call created it before revoking it. The audit event is
   `create_outcome_unknown`.
 - A write counts as stored only on 201 (created) or 204 (replaced), the
   statuses Gitea documents for this operation.
-- Every call logs exactly one event at `info` level: the caller's identity,
+- Every call that runs logs exactly one event at `info` level (a call refused
+  because the server is at its execution capacity never runs and is not
+  logged): the caller's identity,
   the target account, the token name, ID, and scopes, how many secrets were
   stored, the revocation result, and how the call ended, including refusals. A
   call refused by the published schema, such as one asking for an `admin`
