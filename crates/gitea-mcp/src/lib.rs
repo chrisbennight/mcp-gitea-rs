@@ -918,7 +918,12 @@ impl GiteaMcp {
         audit.event = "create_failed";
         let created = match token_client.create_for(&arguments.username, &request).await {
             Ok(created) => created,
-            Err(error) => return self.token_create_failure(arguments, &error),
+            Err(error) => {
+                if token_to_secrets::token_may_exist(&error) {
+                    audit.event = "create_outcome_unknown";
+                }
+                return self.token_create_failure(arguments, &error);
+            }
         };
         audit.token_id = Some(created.id);
         let secret_value = zeroize::Zeroizing::new(created.token);
@@ -968,19 +973,18 @@ impl GiteaMcp {
 
     /// Report a failed token creation.
     ///
-    /// When Gitea answered with success but its reply could not be read, the
-    /// token exists with an unknown ID. It is not revoked by name: between the
-    /// reply and the cleanup the name could come to belong to another token,
-    /// one a workflow already uses. The error names the token instead, so a
-    /// person can find and revoke it.
+    /// Unless Gitea clearly refused, the token may exist with an unknown ID:
+    /// its reply could not be read, or a proxy failed after forwarding the
+    /// request. It is not revoked by name: by then the name could belong to
+    /// another token, one a workflow already uses. The error names the token
+    /// instead, so a person can check for it and revoke it.
     fn token_create_failure(
         &self,
         arguments: &token_to_secrets::Arguments,
         error: &ApiError,
     ) -> Result<CallToolResult, McpError> {
         let mut result = upstream_failure(self, error)?;
-        if matches!(error.call_outcome(), CallOutcome::Completed { status } if (200..300).contains(&status))
-        {
+        if token_to_secrets::token_may_exist(error) {
             // A failure is one explanation, so the warning joins it.
             let explanation = result
                 .content

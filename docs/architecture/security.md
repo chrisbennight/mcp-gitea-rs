@@ -55,10 +55,12 @@ model, a transcript, or an uploaded file.
   `unknown`. A 404 counts as revoked, because the token is already gone. If
   any write may have landed, the token is kept, because that
   secret may hold it, and `revocation` is `not_needed`.
-- If Gitea reports success for the token but its reply cannot be read, the
-  token exists with an unknown ID. It is not revoked by name, because by then
-  the name could belong to another token that a workflow uses. The error names
-  the token and account so a person can revoke it.
+- If token creation fails without a clear refusal (Gitea's reply could not be
+  read, or a proxy failed after forwarding the request), the token may exist
+  with an unknown ID. It is not revoked by name, because by then the name could
+  belong to another token that a workflow uses. The error names the token and
+  account so a person can check for it and revoke it, and the audit event is
+  `create_outcome_unknown`.
 - A write counts as stored only on 201 (created) or 204 (replaced), the
   statuses Gitea documents for this operation.
 - Every call logs exactly one event at `info` level: the caller's identity,

@@ -132,6 +132,16 @@ pub(crate) fn write_outcome(
     }
 }
 
+/// Whether a failed token request may still have created the token: true
+/// unless it was never sent or Gitea refused it with a 4xx status.
+pub(crate) fn token_may_exist(error: &gitea_api::ApiError) -> bool {
+    match error.call_outcome() {
+        gitea_api::CallOutcome::NotSent => false,
+        gitea_api::CallOutcome::Completed { status } => !definitely_refused(status),
+        gitea_api::CallOutcome::Unknown => true,
+    }
+}
+
 /// Classify the cleanup of an unused token: `revoked`, `failed` (it
 /// definitely still exists), or `unknown`.
 pub(crate) fn revocation_outcome(result: Result<(), gitea_api::ApiError>) -> &'static str {
@@ -324,6 +334,39 @@ mod tests {
             .collect();
         assert!(scopes.contains(&"write:repository"));
         assert!(!scopes.iter().any(|scope| !delegable_scope(scope)));
+    }
+
+    #[test]
+    fn only_documented_success_statuses_confirm_a_secret_write() {
+        let response = |status, success| {
+            Ok(gitea_api::OperationResponse {
+                operation_id: "updateRepoSecret".to_owned(),
+                status,
+                success,
+                content_type: None,
+                headers: Map::new(),
+                pagination: None,
+                data: Value::Null,
+            })
+        };
+        assert_eq!(write_outcome(response(201, true)), ("stored", Some(201)));
+        assert_eq!(write_outcome(response(204, true)), ("stored", Some(204)));
+        assert_eq!(write_outcome(response(202, true)), ("unknown", Some(202)));
+        assert_eq!(write_outcome(response(404, false)), ("refused", Some(404)));
+        assert_eq!(write_outcome(response(502, false)), ("unknown", Some(502)));
+    }
+
+    #[test]
+    fn only_a_clear_refusal_rules_out_a_created_token() {
+        let upstream = |status| gitea_api::ApiError::Upstream {
+            status,
+            message: String::new(),
+        };
+        assert!(!token_may_exist(&upstream(409)));
+        assert!(token_may_exist(&upstream(502)));
+        assert!(token_may_exist(
+            &gitea_api::ApiError::ResponseTooLarge.delivered_with(201)
+        ));
     }
 
     #[test]
