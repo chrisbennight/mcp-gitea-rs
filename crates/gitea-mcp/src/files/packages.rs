@@ -416,34 +416,30 @@ impl Packages {
             ..
         } = staged;
         let opening = tokio::task::spawn_blocking(move || {
-            let opened = fs::File::open(&reservation.path)
-                .and_then(|file| file.metadata().map(|metadata| (file, metadata.len())));
-            // A file of the wrong size is closed here, on this blocking thread.
-            // The file comes before the reservation so that, if nobody waits
-            // for this result, the file is closed before the reservation
-            // deletes it.
-            let checked = match opened {
-                Ok((file, length)) if length == size => Ok(file),
-                Ok((file, _)) => {
-                    close_staged_file(file);
-                    Err(FileError::SizeMismatch)
-                }
-                Err(_) => Err(FileError::StorageFailed),
+            // The open file goes straight into a body that owns the
+            // reservation, so wherever it is dropped, including a result
+            // nobody waits for and a file of the wrong size, it is closed in
+            // the background before it is deleted.
+            let (file, length) = fs::File::open(&reservation.path)
+                .and_then(|file| file.metadata().map(|metadata| (file, metadata.len())))?;
+            let body = StagedBody {
+                file: Some(tokio::fs::File::from_std(file)),
+                reservation: Some(reservation),
             };
-            (checked, reservation)
+            io::Result::Ok((body, length))
         });
-        let (checked, reservation) = tokio::time::timeout(self.config.send_timeout, opening)
+        let (body, length) = tokio::time::timeout(self.config.send_timeout, opening)
             .await
             .map_err(|_| FileError::StorageFailed)?
+            .map_err(|_| FileError::StorageFailed)?
             .map_err(|_| FileError::StorageFailed)?;
-        let file = checked?;
+        if length != size {
+            return Err(FileError::SizeMismatch);
+        }
         Ok(StagedPackage {
             size,
             sha256: digest,
-            body: StagedBody {
-                file: Some(tokio::fs::File::from_std(file)),
-                reservation: Some(reservation),
-            },
+            body,
         })
     }
 }
@@ -953,9 +949,11 @@ mod tests {
             Err(FileError::SizeMismatch)
         ));
 
+        // The file is closed before it is deleted, so once it is gone its
+        // close is recorded.
+        assert!(wait_until_empty(&directory).await.is_empty());
         let closed_on = closing_thread(inode, since).expect("closed through the staged-file close");
         assert_ne!(closed_on, std::thread::current().id());
-        assert!(wait_until_empty(&directory).await.is_empty());
         fs::remove_dir_all(&directory).unwrap();
     }
 
