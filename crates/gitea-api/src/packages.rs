@@ -123,13 +123,13 @@ const SEND_CHUNK_BYTES: usize = 256 * 1024;
 
 /// Streams a file as a request body, one chunk at a time, so the file is
 /// never held whole in memory.
-struct FileBody {
-    file: tokio::fs::File,
+struct FileBody<R> {
+    file: R,
     buffer: BytesMut,
     chunk_bytes: usize,
 }
 
-impl http_body::Body for FileBody {
+impl<R: tokio::io::AsyncRead + Unpin> http_body::Body for FileBody<R> {
     type Data = Bytes;
     type Error = io::Error;
 
@@ -154,6 +154,10 @@ impl GiteaClient {
     /// Upload one file to the generic package registry, streaming it from
     /// `file` so it is never held whole in memory.
     ///
+    /// `file` is dropped when the request is finished with it, which can be
+    /// after this call returns and on any runtime thread. A reader whose
+    /// closing can block should close itself in the background when dropped.
+    ///
     /// The request is sent once with `Content-Length: length`, and `timeout`
     /// replaces the client's usual timeout because a large file takes longer.
     /// Returns Gitea's status, which is 201 for a new file.
@@ -167,7 +171,7 @@ impl GiteaClient {
     pub async fn upload_generic_package(
         &self,
         target: &GenericPackageFile<'_>,
-        file: tokio::fs::File,
+        file: impl tokio::io::AsyncRead + Send + Sync + Unpin + 'static,
         length: u64,
         timeout: Duration,
     ) -> Result<u16, ApiError> {

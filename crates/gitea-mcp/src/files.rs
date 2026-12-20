@@ -24,7 +24,7 @@ mod packages;
 pub use downloads::{AUTHORIZE_DOWNLOAD, AuthorizeDownloadParams, AuthorizeDownloadResult};
 pub use packages::{
     DEFAULT_PACKAGE_MAX_BYTES, PACKAGE_STAGED_PREFIX, PackageReceiver, PackageStaging, StagedBody,
-    StagedFileGuard, StagedPackage,
+    StagedPackage,
 };
 
 pub const AUTHORIZE_UPLOAD: &str = "files/authorizeUpload";
