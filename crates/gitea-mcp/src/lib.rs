@@ -27,6 +27,7 @@ mod discovery;
 pub mod files;
 mod lanes;
 mod owners;
+pub mod package_upload;
 pub use owners::ResourceOwner;
 mod repository_secret;
 pub mod resources;
@@ -92,6 +93,9 @@ index behind `{search}`.\n\n\
 its `data_file` as an MCP file upload, never as inline model-visible text. The \
 uploaded value is bounded, held only in memory, consumed once, and never \
 returned.\n\n\
+`{package}` publishes one file to Gitea's generic package registry: pass its \
+`data_file` as an MCP file upload too. The file is sent once with the server's \
+own credential; Gitea refuses a file that already exists in that version.\n\n\
 `{bootstrap}` prepares a repository in one call, and `{version}` reports \
 the upstream Gitea version. Access-token lifecycle operations use a separate \
 credential lane and are exposed as `{token_create}`, `{token_list}`, and \
@@ -105,6 +109,7 @@ credential lane and are exposed as `{token_create}`, `{token_list}`, and \
             select = selection::TOOL,
             index = CATALOG_INDEX_URI,
             secret = repository_secret::TOOL_NAME,
+            package = package_upload::TOOL_NAME,
             bootstrap = bootstrap::TOOL_NAME,
             version = SERVER_VERSION_TOOL,
             token_create = ACCESS_TOKEN_CREATE_TOOL,
@@ -558,11 +563,12 @@ impl GiteaMcp {
     #[must_use]
     pub fn list_tools_payload() -> ListToolsResult {
         static TOOLS: LazyLock<ListToolsResult> = LazyLock::new(|| {
-            let mut tools = Vec::with_capacity(13);
+            let mut tools = Vec::with_capacity(14);
             tools.push(server_version_tool());
             tools.extend(access_token_tools());
             tools.push(bootstrap::tool());
             tools.push(repository_secret::tool());
+            tools.push(package_upload::tool());
             tools.push(selection::tool());
             tools.extend(discovery::tools());
             tools.extend(lanes::tools());
@@ -692,6 +698,9 @@ impl GiteaMcp {
         }
         if params.name == repository_secret::TOOL_NAME {
             return self.repository_secret_result(params.arguments).await;
+        }
+        if params.name == package_upload::TOOL_NAME {
+            return self.package_upload_result(params.arguments).await;
         }
 
         if let Some(lane) = lanes::Lane::from_tool_name(&params.name) {
@@ -824,6 +833,93 @@ impl GiteaMcp {
         // upstream echo must not turn a credential input into output.
         response.data = Value::Null;
         self.operation_result(response, false, None, Some(operation))
+    }
+
+    async fn package_upload_result(
+        &self,
+        raw_arguments: Option<Map<String, Value>>,
+    ) -> Result<CallToolResult, McpError> {
+        let arguments =
+            parse_arguments::<package_upload::Arguments>(package_upload::TOOL_NAME, raw_arguments)?;
+        // Check the destination before spending the single-use file reference.
+        arguments
+            .target()
+            .validate()
+            .map_err(|message| McpError::invalid_params(message, None))?;
+        let files = self.files.as_ref().ok_or_else(|| {
+            McpError::internal_error(
+                "Package uploads are unavailable: configure GITEA_MCP_FILE_PUBLIC_ORIGIN and \
+                 GITEA_MCP_PACKAGE_STAGING_DIR; no upstream request was sent",
+                None,
+            )
+        })?;
+        let staging = files.package_staging().ok_or_else(|| {
+            McpError::internal_error(
+                "Package uploads are unavailable: configure GITEA_MCP_PACKAGE_STAGING_DIR; \
+                 no upstream request was sent",
+                None,
+            )
+        })?;
+        let send_timeout = staging.send_timeout;
+        let package = files
+            .take_package(&arguments.data_file)
+            .await
+            .map_err(|error| {
+                McpError::invalid_params(error.to_string(), Some(json!({"code": error.code()})))
+            })?;
+        let (size, sha256) = (package.size, package.sha256);
+        let (body, guard) = package.into_parts();
+        let body = match body {
+            files::StagedBody::Memory(bytes) => gitea_api::PackageBody::Memory(bytes),
+            files::StagedBody::Disk(file) => gitea_api::PackageBody::File {
+                file,
+                chunk_bytes: files::SEND_CHUNK_BYTES,
+            },
+        };
+        let uploaded = self
+            .client
+            .upload_generic_package(&arguments.target(), body, size, send_timeout)
+            .await;
+        // The staged file is deleted only after the request has finished with it.
+        drop(guard);
+        let status = match uploaded {
+            Ok(status) => status,
+            Err(error) => return self.package_upload_failure(&error),
+        };
+        self.bound_value(
+            package_upload::TOOL_NAME,
+            &json!({
+                "status": status,
+                "owner": arguments.owner,
+                "name": arguments.name,
+                "version": arguments.version,
+                "filename": arguments.filename,
+                "size": size,
+                "sha256": package_upload::hex(&sha256),
+            }),
+            false,
+        )
+    }
+
+    /// Report a failed package upload. When the file may or may not have
+    /// arrived, say how to check, because the upload must not be repeated
+    /// blindly.
+    fn package_upload_failure(&self, error: &ApiError) -> Result<CallToolResult, McpError> {
+        let outcome = error.call_outcome();
+        if error.is_server_fault() || outcome != CallOutcome::Unknown {
+            return gitea_failure(self, error, None);
+        }
+        let fields = Map::from_iter([(OUTCOME_META.to_string(), outcome_data(outcome))]);
+        Ok(self.failure_result(
+            &error.to_string(),
+            &format!(
+                "; {}. To check, call {} with operation_id listPackageFiles, type generic, and \
+                 this owner, name, and version, and compare the file's size and sha256",
+                retry_guidance(outcome),
+                lanes::READ_TOOL
+            ),
+            Some(MetaObject(fields)),
+        ))
     }
 
     /// Execute one catalog operation through a lane: same schema validation,
@@ -1746,6 +1842,7 @@ pub(crate) fn hand_written_domain(tool: &str) -> &'static str {
             "access_token"
         }
         bootstrap::TOOL_NAME | repository_secret::TOOL_NAME => "repository",
+        package_upload::TOOL_NAME => "package",
         selection::TOOL => "result",
         discovery::SEARCH_TOOL | discovery::DESCRIBE_TOOL => "catalog",
         lanes::READ_TOOL | lanes::MUTATE_TOOL | lanes::DESTROY_TOOL | lanes::ADMIN_TOOL => "api",
@@ -3313,6 +3410,7 @@ mod tests {
             "access_token_revoke",
             "repository_bootstrap",
             "repository_secret_set",
+            "package_upload",
             "result_select",
             "catalog_search",
             "catalog_describe",
@@ -3326,7 +3424,7 @@ mod tests {
         // Exactly those: no catalog operation is published as a tool of its
         // own, which is what keeps its risk class enforced by lane routing
         // rather than merely annotated.
-        assert_eq!(published.len(), 13, "published surface: {names:?}");
+        assert_eq!(published.len(), 14, "published surface: {names:?}");
         assert!(!names.contains(&"repository.get"));
     }
 
@@ -3366,6 +3464,7 @@ mod tests {
             (ACCESS_TOKEN_REVOKE_TOOL, "access_token"),
             (bootstrap::TOOL_NAME, "repository"),
             (repository_secret::TOOL_NAME, "repository"),
+            (package_upload::TOOL_NAME, "package"),
             (selection::TOOL, "result"),
             (discovery::SEARCH_TOOL, "catalog"),
             (discovery::DESCRIBE_TOOL, "catalog"),

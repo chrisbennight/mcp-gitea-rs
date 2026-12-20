@@ -10,10 +10,11 @@ use axum::{
     routing::get,
 };
 use bytes::{Bytes, BytesMut};
+use futures_util::StreamExt as _;
 use gitea_api::{GiteaClient, TokenLifecycleClient};
 use gitea_mcp::{
     GiteaMcp,
-    files::{FileError, FilePlane, MAX_SECRET_BYTES, TRANSFER_CREDENTIAL_HEADER},
+    files::{FileError, FilePlane, MAX_SECRET_BYTES, TRANSFER_CREDENTIAL_HEADER, UploadKind},
 };
 use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
@@ -145,12 +146,13 @@ async fn receive_file(
     if id.len() > 64 {
         return file_refusal(StatusCode::FORBIDDEN, "gitea_file_unauthorized");
     }
-    if let Err(error) = state.files.verify_upload(&id, credential) {
+    let kind = match state.files.verify_upload(&id, credential) {
+        Ok(kind) => kind,
         // This route deliberately has no gateway bearer. Authentication
         // failures are ordinary Internet noise and must not amplify into log
         // storage before the bounded request-body path is entered.
-        return file_refusal(StatusCode::FORBIDDEN, error.code());
-    }
+        Err(error) => return file_refusal(StatusCode::FORBIDDEN, error.code()),
+    };
     let Ok(Ok(_permit)) = tokio::time::timeout(
         state.body_timeout,
         Arc::clone(&state.body_slots).acquire_owned(),
@@ -159,6 +161,9 @@ async fn receive_file(
     else {
         return file_refusal(StatusCode::SERVICE_UNAVAILABLE, "gitea_file_busy");
     };
+    if kind == UploadKind::Package {
+        return receive_package(&state, &id, credential, &headers, body).await;
+    }
     let bytes = match tokio::time::timeout(state.body_timeout, to_bytes(body, MAX_SECRET_BYTES + 1))
         .await
     {
@@ -173,24 +178,83 @@ async fn receive_file(
     let bytes = ZeroizingUploadBody::from(bytes);
     match state.files.receive(&id, credential, bytes.as_ref()) {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(error) => {
-            let status = match error {
-                FileError::Unauthorized
-                | FileError::Expired
-                | FileError::Unavailable
-                | FileError::MissingResult => StatusCode::FORBIDDEN,
-                FileError::TooManyOutstanding => StatusCode::SERVICE_UNAVAILABLE,
-                FileError::EntropyUnavailable => StatusCode::INTERNAL_SERVER_ERROR,
-                FileError::TooLarge | FileError::SizeMismatch => StatusCode::PAYLOAD_TOO_LARGE,
-                FileError::DigestMismatch
-                | FileError::UnsupportedDigest
-                | FileError::InvalidMetadata
-                | FileError::InvalidSecret => StatusCode::BAD_REQUEST,
-            };
-            tracing::warn!(target: "gitea_server::diagnostics", code = error.code(), "refused a file upload");
-            file_refusal(status, error.code())
-        }
+        Err(error) => refused_upload(&error),
     }
+}
+
+/// Stream a package file to its staged file on disk.
+///
+/// The body has its own, longer deadline, because a file of several hundred
+/// megabytes takes longer than an MCP request. The file is published only when
+/// the whole body matches the grant; on any failure, including the deadline,
+/// the receiver is dropped and the partial file is deleted.
+async fn receive_package(
+    state: &UploadState,
+    id: &str,
+    credential: &str,
+    headers: &axum::http::HeaderMap,
+    body: Body,
+) -> Response {
+    let Some(receive_timeout) = state
+        .files
+        .package_staging()
+        .map(|staging| staging.receive_timeout)
+    else {
+        return file_refusal(StatusCode::FORBIDDEN, "gitea_file_unauthorized");
+    };
+    let content_length = match headers.get(axum::http::header::CONTENT_LENGTH) {
+        None => None,
+        Some(value) => match value.to_str().ok().and_then(|value| value.parse().ok()) {
+            Some(length) => Some(length),
+            None => return file_refusal(StatusCode::BAD_REQUEST, "gitea_file_invalid_length"),
+        },
+    };
+    let mut receiver = match state
+        .files
+        .begin_package_upload(id, credential, content_length)
+    {
+        Ok(receiver) => receiver,
+        Err(error) => return refused_upload(&error),
+    };
+    let mut chunks = body.into_data_stream();
+    let outcome = tokio::time::timeout(receive_timeout, async move {
+        while let Some(chunk) = chunks.next().await {
+            let Ok(chunk) = chunk else {
+                return Err(None);
+            };
+            receiver.write(&chunk).await.map_err(Some)?;
+        }
+        receiver.finish().await.map_err(Some)
+    })
+    .await;
+    match outcome {
+        Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Err(Some(error))) => refused_upload(&error),
+        Ok(Err(None)) => file_refusal(StatusCode::BAD_REQUEST, "gitea_file_body_failed"),
+        Err(_) => file_refusal(StatusCode::REQUEST_TIMEOUT, "gitea_file_body_timeout"),
+    }
+}
+
+fn refused_upload(error: &FileError) -> Response {
+    let status = match error {
+        FileError::Unauthorized
+        | FileError::Expired
+        | FileError::Unavailable
+        | FileError::MissingResult
+        | FileError::WrongTool => StatusCode::FORBIDDEN,
+        FileError::TooManyOutstanding => StatusCode::SERVICE_UNAVAILABLE,
+        FileError::StorageFull => StatusCode::INSUFFICIENT_STORAGE,
+        FileError::EntropyUnavailable | FileError::StorageFailed => {
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
+        FileError::TooLarge | FileError::SizeMismatch => StatusCode::PAYLOAD_TOO_LARGE,
+        FileError::DigestMismatch
+        | FileError::UnsupportedDigest
+        | FileError::InvalidMetadata
+        | FileError::InvalidSecret => StatusCode::BAD_REQUEST,
+    };
+    tracing::warn!(target: "gitea_server::diagnostics", code = error.code(), "refused a file upload");
+    file_refusal(status, error.code())
 }
 
 fn file_refusal(status: StatusCode, code: &str) -> Response {
@@ -390,6 +454,7 @@ mod tests {
             max_request_bytes: 1024,
             max_concurrent_requests: 1,
             file_public_origin: None,
+            package_uploads: crate::config::PackageUploadSettings::default(),
             identity: None,
             authentik: None,
             log_level: "info".to_string(),
@@ -604,6 +669,217 @@ mod tests {
             .await
             .expect("upload response");
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    }
+
+    struct PackageStagingFixture {
+        directory: std::path::PathBuf,
+        files: Arc<FilePlane>,
+    }
+
+    impl Drop for PackageStagingFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.directory);
+        }
+    }
+
+    impl PackageStagingFixture {
+        fn new(label: &str, receive_timeout: Duration) -> Self {
+            let directory = std::env::temp_dir().join(format!(
+                "mcp-gitea-rs-server-test-{label}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&directory);
+            let files = FilePlane::with_package_staging(
+                "https://gitea.example.test",
+                Duration::from_mins(1),
+                Some(gitea_mcp::files::PackageStaging {
+                    directory: directory.clone(),
+                    max_file_bytes: 512 * 1024 * 1024,
+                    max_pending: 4,
+                    max_disk_bytes: 1024 * 1024 * 1024,
+                    receive_timeout,
+                    send_timeout: Duration::from_mins(1),
+                }),
+            )
+            .expect("file plane");
+            Self { directory, files }
+        }
+
+        fn staged(&self) -> Vec<std::fs::Metadata> {
+            std::fs::read_dir(&self.directory)
+                .unwrap()
+                .map(|entry| entry.unwrap().metadata().unwrap())
+                .collect()
+        }
+
+        fn authorize(
+            &self,
+            size: u64,
+            digest: [u8; 32],
+        ) -> gitea_mcp::files::AuthorizeUploadResult {
+            use base64::Engine as _;
+            self.files
+                .authorize_upload(gitea_mcp::files::AuthorizeUploadParams {
+                    size: Some(size),
+                    digest: Some(gitea_mcp::files::FileDigest {
+                        algorithm: "sha-256".to_owned(),
+                        value: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest),
+                    }),
+                    ..gitea_mcp::files::AuthorizeUploadParams::default()
+                })
+                .expect("authorization")
+        }
+    }
+
+    const PACKAGE_CHUNK: usize = 64 * 1024;
+
+    fn package_chunk(index: usize) -> Bytes {
+        #[allow(clippy::cast_possible_truncation)]
+        Bytes::from(vec![(index % 241) as u8; PACKAGE_CHUNK])
+    }
+
+    /// A body produced one chunk at a time, so the test never holds the file.
+    fn package_body(chunks: usize) -> Body {
+        Body::from_stream(futures_util::stream::iter(
+            (0..chunks).map(|index| Ok::<_, Infallible>(package_chunk(index))),
+        ))
+    }
+
+    fn package_digest(chunks: usize) -> [u8; 32] {
+        use sha2::Digest as _;
+        let mut hasher = sha2::Sha256::new();
+        for index in 0..chunks {
+            hasher.update(package_chunk(index));
+        }
+        hasher.finalize().into()
+    }
+
+    fn package_request(
+        authorized: &gitea_mcp::files::AuthorizeUploadResult,
+        length: Option<u64>,
+        body: Body,
+    ) -> Request<Body> {
+        let id = authorized.upload.url.rsplit('/').next().expect("upload id");
+        let mut request = Request::put(format!("/files/upload/{id}"))
+            .header(
+                TRANSFER_CREDENTIAL_HEADER,
+                &authorized.upload.headers[TRANSFER_CREDENTIAL_HEADER],
+            )
+            // The gateway sends the file's own media type.
+            .header("content-type", "application/x-safetensors");
+        if let Some(length) = length {
+            request = request.header("content-length", length);
+        }
+        request.body(body).expect("request")
+    }
+
+    #[tokio::test]
+    async fn a_large_package_upload_streams_to_the_staging_directory() {
+        // 96 MiB arrives in 64 KiB chunks and is staged on disk rather than in
+        // memory. The ordinary upload deadline is one millisecond here, so
+        // only the package receive limit can admit a body this long.
+        const CHUNKS: usize = 1536;
+        let mut settings = test_settings(None);
+        settings.timeout = Duration::from_millis(1);
+        let fixture = PackageStagingFixture::new("large", Duration::from_mins(2));
+        let size = (CHUNKS * PACKAGE_CHUNK) as u64;
+        let authorized = fixture.authorize(size, package_digest(CHUNKS));
+        assert!(
+            authorized
+                .file
+                .uri
+                .starts_with(gitea_mcp::files::PACKAGE_STAGED_PREFIX)
+        );
+
+        let response = test_app_with_files(&settings, Arc::clone(&fixture.files))
+            .oneshot(package_request(
+                &authorized,
+                Some(size),
+                package_body(CHUNKS),
+            ))
+            .await
+            .expect("upload response");
+
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        let staged = fixture.staged();
+        assert_eq!(staged.len(), 1);
+        assert_eq!(staged[0].len(), size);
+        let package = fixture
+            .files
+            .take_package(&authorized.file.uri)
+            .await
+            .expect("staged package");
+        assert_eq!(package.sha256, package_digest(CHUNKS));
+    }
+
+    #[tokio::test]
+    async fn a_package_upload_with_the_wrong_digest_or_length_is_not_staged() {
+        let settings = test_settings(None);
+        let fixture = PackageStagingFixture::new("mismatch", Duration::from_secs(30));
+        let size = (4 * PACKAGE_CHUNK) as u64;
+        let authorized = fixture.authorize(size, package_digest(3));
+        let app = test_app_with_files(&settings, Arc::clone(&fixture.files));
+
+        let wrong_length = app
+            .clone()
+            .oneshot(package_request(
+                &authorized,
+                Some(size + 1),
+                package_body(4),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(wrong_length.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let wrong_digest = app
+            .clone()
+            .oneshot(package_request(&authorized, Some(size), package_body(4)))
+            .await
+            .unwrap();
+        assert_eq!(wrong_digest.status(), StatusCode::BAD_REQUEST);
+        assert!(fixture.staged().is_empty(), "the partial file was deleted");
+        let replay = app
+            .oneshot(package_request(&authorized, Some(size), package_body(4)))
+            .await
+            .unwrap();
+        assert_eq!(replay.status(), StatusCode::FORBIDDEN, "the grant is spent");
+
+        let short = fixture.authorize(size, package_digest(4));
+        let response = test_app_with_files(&settings, Arc::clone(&fixture.files))
+            .oneshot(package_request(&short, None, package_body(3)))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(fixture.staged().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_stalled_package_upload_times_out_and_is_deleted() {
+        let settings = test_settings(None);
+        let fixture = PackageStagingFixture::new("stalled", Duration::from_millis(50));
+        let size = (2 * PACKAGE_CHUNK) as u64;
+        let authorized = fixture.authorize(size, package_digest(2));
+        let stalled = futures_util::stream::iter([Ok::<_, Infallible>(package_chunk(0))])
+            .chain(futures_util::stream::pending());
+        let response = test_app_with_files(&settings, Arc::clone(&fixture.files))
+            .oneshot(package_request(
+                &authorized,
+                Some(size),
+                Body::from_stream(stalled),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+        assert!(fixture.staged().is_empty());
+    }
+
+    #[tokio::test]
+    async fn without_a_staging_directory_large_uploads_are_refused_as_before() {
+        let files = FilePlane::new("https://gitea.example.test", Duration::from_mins(1)).unwrap();
+        let refused = files.authorize_upload(gitea_mcp::files::AuthorizeUploadParams {
+            size: Some((MAX_SECRET_BYTES + 1) as u64),
+            ..gitea_mcp::files::AuthorizeUploadParams::default()
+        });
+        assert!(matches!(refused, Err(FileError::TooLarge)));
     }
 
     #[tokio::test]

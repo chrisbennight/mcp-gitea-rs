@@ -7,10 +7,12 @@ use url::Url;
 
 pub mod catalog;
 mod execute;
+mod packages;
 mod pagination;
 mod token;
 
 pub use execute::{OperationResponse, validate_path_segment};
+pub use packages::{GenericPackageFile, MAX_PACKAGE_PART_CHARACTERS, PackageBody};
 pub use pagination::Pagination;
 pub use token::{
     AccessTokenCreated, AccessTokenMetadata, AccessTokenPage, AccessTokenSelector,

@@ -63,11 +63,21 @@ revocation/replacement rather than assuming creation never happened.
 ## File transfers
 
 Ordinary tool-call and resource support do not implement the file-transfer
-extension. `repository_secret_set` requires a client or gateway that
-understands `files/authorizeUpload`, the `x-mcp-file` schema marker, the returned
-upload URL and credential, and replacement with the staged file reference.
-Neither SDK check above exercises that extension. Existing server tests cover
-its authorization, expiry, one-time consumption, and secret handling.
+extension. `repository_secret_set` and `package_upload` require a client or
+gateway that understands `files/authorizeUpload`, the `x-mcp-file` schema
+marker, the returned upload URL and credential, and replacement with the staged
+file reference. Neither SDK check above exercises that extension. Existing
+server tests cover its authorization, expiry, one-time consumption, and secret
+handling.
+
+For `package_upload`, declare the file's `size` (required above 64 KiB) and
+`digest` (SHA-256) in `files/authorizeUpload`, then `PUT` the raw file with the
+returned header, preferably with `Content-Length`; any `Content-Type` is
+accepted. Call the tool within 60 seconds of the upload finishing. The file is
+checked against the declared size and digest before the tool can use it, and
+`x-mcp-file.maxSize` gives the operator's largest file. A reference works once;
+if the tool reports `sent_outcome_unknown`, list the version's files with
+`api_read` and `listPackageFiles` before uploading again.
 
 Leave `GITEA_MCP_FILE_PUBLIC_ORIGIN` unset unless the client implements that
 contract. Never paste a secret into a model prompt to compensate for a missing

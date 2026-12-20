@@ -19,13 +19,13 @@ operation id. Both
 answer from the process-local registry without an upstream call, and both
 describe operations rather than the tool listing: the generated operations
 they describe are executed through the lanes, while the hand-written tools
-they describe — `server_version`, the access-token trio, and
-`repository_bootstrap` and `repository_secret_set` — are called
-directly.
+they describe — `server_version`, the access-token trio,
+`repository_bootstrap`, `repository_secret_set`, and `package_upload` — are
+called directly.
 
-A session lists thirteen tools: the four `api_read`, `api_mutate`,
+A session lists fourteen tools: the four `api_read`, `api_mutate`,
 `api_destroy`, and `api_admin` execution lanes, the discovery pair, and the
-seven hand-written tools, including `result_select`. A lane runs any catalog
+eight hand-written tools, including `result_select`. A lane runs any catalog
 operation named by operation name or upstream operation id, validated against that operation's generated schema
 before anything is sent, with lane routing enforced and the executed
 operation's identity in the result metadata. Catalog operations are not
