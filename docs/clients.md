@@ -70,8 +70,10 @@ file reference. Neither SDK check above exercises that extension. Existing
 server tests cover its authorization, expiry, one-time consumption, and secret
 handling.
 
-For `package_upload`, declare the file's `size` and `digest` (SHA-256) in
-`files/authorizeUpload`; both are required, and the file must be larger than
+For `package_upload`, declare the file's `size` and `digest` in
+`files/authorizeUpload`, with the digest as `{"algorithm": "sha-256",
+"value": ...}` where the value is the SHA-256 in unpadded base64url (43
+characters), not the hexadecimal form the tool returns. Both are required, and the file must be larger than
 64 KiB, because smaller uploads are reserved for secrets. Then `PUT` the raw
 file with the returned header, preferably with `Content-Length`; any
 `Content-Type` is accepted. Call the tool within 60 seconds of the upload finishing. The file is

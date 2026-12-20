@@ -152,3 +152,11 @@ pub(super) fn hex(bytes: &[u8]) -> String {
             text
         })
 }
+
+#[cfg(test)]
+mod hex_tests {
+    #[test]
+    fn hex_keeps_leading_zeros_in_every_byte() {
+        assert_eq!(super::hex(&[0x00, 0x0a, 0xff]), "000aff");
+    }
+}

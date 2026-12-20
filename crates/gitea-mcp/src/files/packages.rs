@@ -841,22 +841,21 @@ mod tests {
         stage(&plane, &vec![3_u8; 100 * 1024]).await;
         assert_eq!(staged_names(&directory).len(), 1);
         assert!(wait_until_empty(&directory).await.is_empty());
-        // Both slots and the whole disk total fit again only if expiry
-        // returned the staged file's whole share. The share is returned just
-        // after the file is deleted, so allow a moment for it.
-        let request = |size: u64| AuthorizeUploadParams {
-            size: Some(size),
-            digest: Some(digest_of(b"declared")),
-            ..AuthorizeUploadParams::default()
-        };
+        // The share is returned just after the file is deleted, on another
+        // thread, so wait for the counters themselves to reach zero.
+        let usage = Arc::clone(&plane.packages.as_ref().unwrap().usage);
         let deadline = Instant::now() + Duration::from_secs(5);
-        let _first = plane
-            .authorize_upload(request(1024 * 1024))
-            .expect("room for one file");
-        while plane.authorize_upload(request(512 * 1024)).is_err() {
+        loop {
+            let (pending, bytes) = {
+                let usage = lock(&usage);
+                (usage.pending, usage.bytes)
+            };
+            if (pending, bytes) == (0, 0) {
+                break;
+            }
             assert!(
                 Instant::now() < deadline,
-                "expiry did not return the whole disk share and slot"
+                "expiry left {pending} uploads and {bytes} bytes counted"
             );
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
