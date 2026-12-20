@@ -1087,13 +1087,13 @@ impl GiteaMcp {
                 McpError::invalid_params(error.to_string(), Some(json!({"code": error.code()})))
             })?;
         let (size, sha256) = (package.size, package.sha256);
-        let (body, guard) = package.into_parts();
+        // The request owns the staged file until it is finished with it; the
+        // file is then closed, deleted, and its share returned in the
+        // background.
         let uploaded = self
             .client
-            .upload_generic_package(&arguments.target(), body.0, size, send_timeout)
+            .upload_generic_package(&arguments.target(), package.body, size, send_timeout)
             .await;
-        // The staged file is deleted only after the request has finished with it.
-        drop(guard);
         let status = match uploaded {
             Ok(status) => status,
             Err(error) => return self.package_upload_failure(&error),

@@ -418,21 +418,32 @@ impl Packages {
         let opening = tokio::task::spawn_blocking(move || {
             let opened = fs::File::open(&reservation.path)
                 .and_then(|file| file.metadata().map(|metadata| (file, metadata.len())));
-            (reservation, opened)
+            // A file of the wrong size is closed here, on this blocking thread.
+            // The file comes before the reservation so that, if nobody waits
+            // for this result, the file is closed before the reservation
+            // deletes it.
+            let checked = match opened {
+                Ok((file, length)) if length == size => Ok(file),
+                Ok((file, _)) => {
+                    close_staged_file(file);
+                    Err(FileError::SizeMismatch)
+                }
+                Err(_) => Err(FileError::StorageFailed),
+            };
+            (checked, reservation)
         });
-        let (reservation, opened) = tokio::time::timeout(self.config.send_timeout, opening)
+        let (checked, reservation) = tokio::time::timeout(self.config.send_timeout, opening)
             .await
             .map_err(|_| FileError::StorageFailed)?
             .map_err(|_| FileError::StorageFailed)?;
-        let (file, length) = opened.map_err(|_| FileError::StorageFailed)?;
-        if length != size {
-            return Err(FileError::SizeMismatch);
-        }
+        let file = checked?;
         Ok(StagedPackage {
             size,
             sha256: digest,
-            body: StagedBody(tokio::fs::File::from_std(file)),
-            reservation,
+            body: StagedBody {
+                file: Some(tokio::fs::File::from_std(file)),
+                reservation: Some(reservation),
+            },
         })
     }
 }
@@ -581,11 +592,19 @@ fn close_then_return(
     tokio::spawn(async move {
         let file = file.into_std().await;
         tokio::task::spawn_blocking(move || {
-            drop(file);
+            close_staged_file(file);
             reservation
         })
         .await
     })
+}
+
+/// Close a staged file. Call it only on a blocking thread, because closing
+/// can wait for a network file system to write back.
+fn close_staged_file(file: fs::File) {
+    #[cfg(test)]
+    tests::record_close(&file);
+    drop(file);
 }
 
 /// A file taken for `package_upload`, with the size and SHA-256 checked when it
@@ -594,34 +613,110 @@ pub struct StagedPackage {
     pub size: u64,
     pub sha256: [u8; 32],
     pub body: StagedBody,
-    reservation: Reservation,
 }
 
-impl StagedPackage {
-    /// Split the body from the guard that deletes the staged file. Keep the
-    /// guard until the body has been sent.
-    #[must_use]
-    pub fn into_parts(self) -> (StagedBody, StagedFileGuard) {
-        (
-            self.body,
-            StagedFileGuard {
-                _reservation: self.reservation,
-            },
-        )
+/// A taken package file, open at its start, that owns its share of the
+/// staging limits.
+///
+/// Dropping it closes the file in the background, after any read still in
+/// progress, and only then deletes the file and returns its share. An
+/// unlinked file that is still open keeps its disk space, so returning the
+/// share earlier would let another upload claim space that is still in use.
+pub struct StagedBody {
+    /// Both are `None` only after the body has been dropped.
+    file: Option<tokio::fs::File>,
+    reservation: Option<Reservation>,
+}
+
+impl tokio::io::AsyncRead for StagedBody {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+        buffer: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        match self.get_mut().file.as_mut() {
+            Some(file) => std::pin::Pin::new(file).poll_read(context, buffer),
+            None => std::task::Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
+        }
     }
 }
 
-/// Deletes the staged file and returns its share of the limits when dropped.
-pub struct StagedFileGuard {
-    _reservation: Reservation,
+impl Drop for StagedBody {
+    fn drop(&mut self) {
+        let (Some(file), Some(reservation)) = (self.file.take(), self.reservation.take()) else {
+            return;
+        };
+        if tokio::runtime::Handle::try_current().is_ok() {
+            drop(close_then_return(file, reservation));
+        } else {
+            drop(file);
+            drop(reservation);
+        }
+    }
 }
-
-/// A taken package file, open at its start.
-pub struct StagedBody(pub tokio::fs::File);
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each staged file closed through [`close_staged_file`]: its inode and
+    /// the thread that closed it.
+    static CLOSES: Mutex<Vec<(u64, std::thread::ThreadId)>> = Mutex::new(Vec::new());
+
+    pub(super) fn record_close(file: &fs::File) {
+        #[cfg(unix)]
+        if let Ok(metadata) = file.metadata() {
+            use std::os::unix::fs::MetadataExt as _;
+            lock(&CLOSES).push((metadata.ino(), std::thread::current().id()));
+        }
+        #[cfg(not(unix))]
+        let _ = file;
+    }
+
+    /// How many closes are recorded so far. A test passes this to
+    /// [`closing_thread`] so that an earlier file with a reused inode does not
+    /// count.
+    #[cfg(unix)]
+    fn closes_so_far() -> usize {
+        lock(&CLOSES).len()
+    }
+
+    #[cfg(unix)]
+    fn closing_thread(inode: u64, since: usize) -> Option<std::thread::ThreadId> {
+        lock(&CLOSES)
+            .iter()
+            .skip(since)
+            .find(|(closed, _)| *closed == inode)
+            .map(|(_, thread)| *thread)
+    }
+
+    /// Writes to a named pipe once, at the latest when dropped, so a read
+    /// stalled on it always ends, even when an assertion fails first.
+    #[cfg(unix)]
+    struct Unblock(Option<fs::File>);
+
+    #[cfg(unix)]
+    impl Unblock {
+        fn now(&mut self) {
+            if let Some(mut writer) = self.0.take() {
+                io::Write::write_all(&mut writer, b"unblock").unwrap();
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for Unblock {
+        fn drop(&mut self) {
+            if let Some(mut writer) = self.0.take() {
+                let _ = io::Write::write_all(&mut writer, b"unblock");
+            }
+        }
+    }
+
+    fn usage_of(plane: &FilePlane) -> (usize, u64) {
+        let usage = lock(&plane.packages.as_ref().unwrap().usage);
+        (usage.pending, usage.bytes)
+    }
 
     pub(crate) fn staging_directory(label: &str) -> PathBuf {
         std::env::temp_dir().join(format!(
@@ -740,9 +835,9 @@ mod tests {
             plane.take_package(&uri).await,
             Err(FileError::Unavailable)
         ));
-        let (_, guard) = package.into_parts();
+        let body = package.body;
         assert_eq!(staged_names(&directory).len(), 1, "kept while sending");
-        drop(guard);
+        drop(body);
         assert!(wait_until_empty(&directory).await.is_empty());
         fs::remove_dir_all(&directory).unwrap();
     }
@@ -832,6 +927,106 @@ mod tests {
             .authorize_upload(request(1024))
             .expect("memory uploads are separate");
         drop(first);
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// The test runs on a single-threaded runtime, so its own thread is the
+    /// only async worker.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_staged_file_of_the_wrong_size_is_closed_off_the_worker() {
+        use std::os::unix::fs::MetadataExt as _;
+        let directory = staging_directory("wrong-size");
+        let plane = plane(&directory);
+        let uri = stage(&plane, &vec![4_u8; 100 * 1024]).await;
+        let path = directory.join(&staged_names(&directory)[0]);
+        io::Write::write_all(
+            &mut fs::OpenOptions::new().append(true).open(&path).unwrap(),
+            b"x",
+        )
+        .unwrap();
+        let inode = fs::metadata(&path).unwrap().ino();
+        let since = closes_so_far();
+
+        assert!(matches!(
+            plane.take_package(&uri).await,
+            Err(FileError::SizeMismatch)
+        ));
+
+        let closed_on = closing_thread(inode, since).expect("closed through the staged-file close");
+        assert_ne!(closed_on, std::thread::current().id());
+        assert!(wait_until_empty(&directory).await.is_empty());
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// A read stalled on the staging volume keeps the file open, so its share
+    /// stays counted until the read returns and the file is closed. A named
+    /// pipe with no data stands in for the stalled volume.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_dropped_body_returns_its_share_only_after_a_stalled_read_ends() {
+        use std::os::unix::fs::MetadataExt as _;
+        use tokio::io::AsyncReadExt as _;
+        let directory = staging_directory("stalled-read");
+        let plane = plane(&directory);
+        let packages = plane.packages.as_ref().unwrap();
+        let size = 100 * 1024;
+        let (upload_id, staged_id, _) = packages
+            .authorize(size, [0; 32], Duration::from_mins(1))
+            .unwrap();
+        let mut reservation = lock(&packages.tickets)
+            .remove(&upload_id)
+            .unwrap()
+            .reservation;
+        let pipe = packages.config.path_for(&staged_id);
+        let made = std::process::Command::new("mkfifo")
+            .arg(&pipe)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        reservation.created = true;
+        // Opening for reading and writing does not wait for a writer.
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&pipe)
+            .unwrap();
+        let inode = file.metadata().unwrap().ino();
+        let since = closes_so_far();
+        let mut unblock = Unblock(Some(
+            fs::OpenOptions::new().write(true).open(&pipe).unwrap(),
+        ));
+        let mut body = StagedBody {
+            file: Some(tokio::fs::File::from_std(file)),
+            reservation: Some(reservation),
+        };
+        let mut buffer = [0_u8; 16];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), body.read(&mut buffer))
+                .await
+                .is_err(),
+            "the read is stalled"
+        );
+
+        drop(body);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            usage_of(&plane),
+            (1, size),
+            "returned while the read stalled"
+        );
+        assert!(pipe.exists(), "deleted while the read stalled");
+        assert_eq!(closing_thread(inode, since), None);
+
+        unblock.now();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while usage_of(&plane) != (0, 0) {
+            assert!(Instant::now() < deadline, "the share was never returned");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(!pipe.exists());
+        let closed_on = closing_thread(inode, since).expect("closed before the share returned");
+        assert_ne!(closed_on, std::thread::current().id());
         fs::remove_dir_all(&directory).unwrap();
     }
 

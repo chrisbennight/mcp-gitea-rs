@@ -140,8 +140,9 @@ of 64 KiB or less cannot be published with this tool.
 Staged files have random names and are deleted when used, when they expire 60
 seconds after arriving, when an upload fails, and at startup. Only names this
 server creates are deleted, and startup stops if one cannot be deleted. Files
-are created and deleted off the request threads, so a slow network file system
-delays only the upload involved. A deletion that fails is logged with its error kind
+are created, closed, and deleted off the request threads, so a slow network file system
+delays only the upload involved. A file's share of the limits is returned only
+after it is closed and deleted. A deletion that fails is logged with its error kind
 and no file name; the file's size stays counted against the disk total, and
 the next startup removes the file. Package uploads are
 off until `GITEA_MCP_PACKAGE_STAGING_DIR` is set; the tool stays listed and
