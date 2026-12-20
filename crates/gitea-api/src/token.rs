@@ -720,17 +720,19 @@ mod tests {
             .expect("revoke for the configured account");
         upstream.await.expect("upstream task");
         assert!(
-            client
-                .create_for(
-                    "team/bot",
-                    &CreateAccessToken {
-                        name: "agent".to_string(),
-                        scopes: vec!["read:user".to_string()],
-                    },
-                )
-                .await
-                .is_err(),
-            "a caller-named account is still validated"
+            matches!(
+                client
+                    .create_for(
+                        "team/bot",
+                        &CreateAccessToken {
+                            name: "agent".to_string(),
+                            scopes: vec!["read:user".to_string()],
+                        },
+                    )
+                    .await,
+                Err(ApiError::InvalidAccessTokenInput("username is invalid"))
+            ),
+            "a caller-named account is still validated before any request"
         );
     }
 

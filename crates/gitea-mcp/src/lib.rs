@@ -879,6 +879,7 @@ impl GiteaMcp {
         audit: &mut token_to_secrets::Audit,
     ) -> Result<CallToolResult, McpError> {
         let (request, operation, targets) = validate_token_to_secrets(arguments)?;
+        audit.event = "not_configured";
         let token_client = self.token_client()?;
         audit.event = "account_lookup_failed";
         let account = match token_client.target_account(&arguments.username).await {
@@ -889,10 +890,15 @@ impl GiteaMcp {
                 return Err(McpError::invalid_params(message, None));
             }
             Err(error) => {
+                let mut outcome = outcome_data(error.call_outcome());
+                outcome["safe_to_retry"] = Value::Bool(true);
                 return Ok(self.failure_result(
                     &format!("reading the target account failed: {error}"),
                     "; no token was created, so the call can be retried",
-                    None,
+                    Some(MetaObject(Map::from_iter([(
+                        OUTCOME_META.to_string(),
+                        outcome,
+                    )]))),
                 ));
             }
         };
@@ -912,7 +918,11 @@ impl GiteaMcp {
         audit.event = "create_failed";
         let created = match token_client.create_for(&arguments.username, &request).await {
             Ok(created) => created,
-            Err(error) => return upstream_failure(self, &error),
+            Err(error) => {
+                return self
+                    .token_create_failure(token_client, arguments, &error, audit)
+                    .await;
+            }
         };
         audit.token_id = Some(created.id);
         let secret_value = zeroize::Zeroizing::new(created.token);
@@ -958,6 +968,49 @@ impl GiteaMcp {
         let mut response = self.bound_value(token_to_secrets::TOOL_NAME, &value, false)?;
         response.is_error = Some(!complete);
         Ok(response)
+    }
+
+    /// Report a failed token creation, first revoking a token that Gitea
+    /// created but whose reply was lost.
+    async fn token_create_failure(
+        &self,
+        token_client: &TokenLifecycleClient,
+        arguments: &token_to_secrets::Arguments,
+        error: &ApiError,
+        audit: &mut token_to_secrets::Audit,
+    ) -> Result<CallToolResult, McpError> {
+        // Gitea answered with success, so the token exists, but its reply
+        // could not be read and the ID and value are unknown. The name is
+        // unique per account and was just taken by this token, so revoke it
+        // by name rather than leave an unused credential behind. A request
+        // whose outcome is unknown is not cleaned up this way: if it never
+        // ran, the name could belong to an older token.
+        if matches!(error.call_outcome(), CallOutcome::Completed { status } if (200..300).contains(&status))
+        {
+            audit.revocation = token_to_secrets::revocation_outcome(
+                token_client
+                    .revoke_for(
+                        &arguments.username,
+                        &AccessTokenSelector::Name(arguments.name.clone()),
+                    )
+                    .await,
+            );
+        }
+        let mut result = upstream_failure(self, error)?;
+        if audit.revocation != "not_needed" {
+            // A failure is one explanation, so the cleanup joins it.
+            let explanation = result
+                .content
+                .first()
+                .and_then(|block| block.as_text())
+                .map(|text| text.text.clone())
+                .unwrap_or_default();
+            result.content = vec![ContentBlock::text(format!(
+                "{explanation}. The token was created but its reply could not be read; revoking it by name: {}.",
+                audit.revocation
+            ))];
+        }
+        Ok(result)
     }
 
     /// Record who asked for a delegated token, for whom, with what authority,
@@ -5645,6 +5698,50 @@ mod tests {
             .await
             .expect_rejection("unreachable Gitea");
         assert!(error.contains("no token was created"), "{error}");
+
+        let result = token_to_secrets_server("http://127.0.0.1:9")
+            .invoke_tool(token_to_secrets_request(
+                json!(["write:repository"]),
+                json!([{"owner": "owner", "repo": "one", "name": "RELEASE_TOKEN"}]),
+            ))
+            .await
+            .expect("tool result");
+        let meta = result.meta.expect("outcome metadata");
+        assert_eq!(meta.0[OUTCOME_META]["safe_to_retry"], json!(true));
+    }
+
+    #[tokio::test]
+    async fn token_to_secrets_revokes_a_created_token_whose_reply_was_unreadable() {
+        let (url, upstream) = loopback_script(vec![
+            (
+                "GET /api/v1/users/release-bot HTTP/1.1",
+                true,
+                "200 OK",
+                ELIGIBLE_ACCOUNT,
+            ),
+            (
+                "POST /api/v1/users/release-bot/tokens HTTP/1.1",
+                true,
+                "201 Created",
+                "{}",
+            ),
+            (
+                "DELETE /api/v1/users/release-bot/tokens/release-tags HTTP/1.1",
+                true,
+                "204 No Content",
+                "",
+            ),
+        ])
+        .await;
+        let error = token_to_secrets_server(&url)
+            .invoke_tool(token_to_secrets_request(
+                json!(["write:repository"]),
+                json!([{"owner": "owner", "repo": "one", "name": "RELEASE_TOKEN"}]),
+            ))
+            .await
+            .expect_rejection("unreadable creation reply");
+        upstream.await.expect("upstream task");
+        assert!(error.contains("revoking it by name: revoked"), "{error}");
     }
 
     #[tokio::test]
