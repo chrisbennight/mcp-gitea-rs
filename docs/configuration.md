@@ -15,15 +15,25 @@ provider. No particular secret manager or gateway is required.
 | `GITEA_MCP_IDENTITY_JWKS_URL` | Optional gateway verification-key URL; configure with issuer and actor |
 | `GITEA_MCP_IDENTITY_ISSUER` | Exact expected issuer of signed gateway identity assertions |
 | `GITEA_MCP_IDENTITY_ACTOR` | Exact expected gateway `act.sub` claim |
+| `GITEA_MCP_AUTHENTIK_ISSUER` | Optional exact `iss` of Authentik access tokens accepted as the bearer; configure all four `AUTHENTIK` settings or none |
+| `GITEA_MCP_AUTHENTIK_JWKS_URL` | Authentik provider's verification-key URL |
+| `GITEA_MCP_AUTHENTIK_AUDIENCE` | Value the token's `aud` must contain, normally this server's MCP URL |
+| `GITEA_MCP_AUTHENTIK_ACTOR` | Exact expected outermost `act.sub`: the client that exchanged the token |
 | `GITEA_MCP_HOST` | Bind address, default `0.0.0.0` inside the container |
 | `GITEA_MCP_PORT` | Listen port, default `8000` |
 | `GITEA_MCP_ALLOWED_HOSTS` | Comma-separated Host allowlist; use the values in `.env.example` for the loopback Docker example |
 | `GITEA_MCP_ALLOWED_ORIGINS` | Optional comma-separated HTTP(S) browser origins; unset rejects every present Origin header while allowing native clients without one |
-| `GITEA_MCP_HTTP_TIMEOUT_SECONDS` | Upstream/upload timeout; default 30, allowed 1–300 |
+| `GITEA_MCP_HTTP_TIMEOUT_SECONDS` | Upstream and secret-upload timeout; default 30, allowed 1–300. Package uploads use their own limits below |
 | `GITEA_MCP_BODY_TIMEOUT_SECONDS` | MCP request-body deadline; default 30, allowed 1–300 |
 | `GITEA_MCP_MAX_REQUEST_BYTES` | MCP request body limit; default 8 MiB, allowed 1 KiB–64 MiB |
 | `GITEA_MCP_MAX_CONCURRENT_REQUESTS` | Shared MCP execution capacity and separate HTTP admission capacity; default 8, allowed 1–64 |
 | `GITEA_MCP_FILE_PUBLIC_ORIGIN` | Optional bare HTTP(S) origin reachable by file-transfer clients; unset disables uploads and downloads |
+| `GITEA_MCP_PACKAGE_STAGING_DIR` | Optional absolute directory for staged package files; unset turns `package_upload` off. Needs `GITEA_MCP_FILE_PUBLIC_ORIGIN` |
+| `GITEA_MCP_PACKAGE_MAX_BYTES` | Largest package file; default 2 GiB (2147483648), allowed 65537 to 2^53 - 1 |
+| `GITEA_MCP_PACKAGE_MAX_PENDING` | Package uploads authorized, arriving, staged, or being sent; default 4, allowed 1–64 |
+| `GITEA_MCP_PACKAGE_MAX_DISK_BYTES` | Total declared size of pending package uploads; default twice the largest file (at most 2^53 - 1), at least the largest file |
+| `GITEA_MCP_PACKAGE_RECEIVE_TIMEOUT_SECONDS` | Time to receive one package file; default 1800, allowed 1–86400 |
+| `GITEA_MCP_PACKAGE_SEND_TIMEOUT_SECONDS` | Time to send one package file to Gitea; default 1800, allowed 1–86400 |
 | `GITEA_MCP_LOG_LEVEL` | Verbosity filter for reviewed service diagnostics, default `info`; dependency payload events remain disabled |
 
 The ingress bearer variable retains its historical `GATEWAY` name for
@@ -35,7 +45,7 @@ Gitea credential as the ingress bearer.
 Without identity verification settings, both rotation bearers authenticate the
 same operator and share retained results across MCP sessions. An unverified
 `X-MCP-Identity` header cannot select a different owner. For gateway deployments,
-configure all three identity variables. Every MCP request then also requires a
+configure all three identity variables. Every MCP request with the ingress bearer then also requires a
 signed `X-MCP-Identity` assertion: Ed25519, audience `gitea`, the configured issuer
 and actor, and a recent issuance with at most a five-minute lifetime. Missing or
 invalid assertions are rejected, without falling back to the operator identity.
@@ -44,10 +54,31 @@ the retained-result owner; session IDs,
 bearer rotation, and assertion renewal do not change ownership. The gateway
 continues to own policy and permission enforcement for upstream operations.
 
-The JWKS URL must use HTTPS or HTTP on a trusted private/loopback boundary.
+A gateway that exchanges each caller's token at Authentik (OAuth 2.0 token
+exchange) can send the resulting access token as the bearer instead of the
+ingress bearer and `X-MCP-Identity`. Configure all four `AUTHENTIK` settings to
+accept such tokens; a partial set is a startup error, and without them nothing
+changes. A bearer that exactly matches a rotation bearer always takes the
+existing path. Any other bearer is accepted only if it is an RS256 token signed
+by an RSA key from the Authentik key URL, with exactly the configured issuer, an
+audience containing the configured value, an `exp` that has not passed and an
+`nbf` (when present) that has passed, each with 30 seconds of clock allowance,
+a non-empty `sub`, and an
+outermost `act.sub` equal to the configured actor. A request that sends such a
+token together with `X-MCP-Identity` is refused. The Authentik issuer and `sub`
+identify the retained-result owner, so results created through a gateway
+assertion are not visible through an Authentik token unless the assertion names
+the same issuer and subject.
+
+Both JWKS URLs must use HTTPS or HTTP on a trusted private/loopback boundary.
 Redirects and proxy environment settings are disabled for key retrieval. Key
-responses are bounded to 64 KiB and 32 keys; successful and failed fetches are
-cached for 60 seconds. Publish overlapping keys before rotating signing keys.
+responses are bounded to 64 KiB and 32 keys. A successful fetch is cached for
+60 seconds, and a failed fetch is retried after 5 seconds. Keys from the last
+successful fetch keep verifying through failed fetches for up to 5 minutes, so
+a brief key-service outage, such as a gateway restart, does not reject callers.
+Publish overlapping keys before rotating signing keys. A key removed from the
+published set stops verifying within 60 seconds, or within 5 minutes while the
+key service is unreachable.
 The retained-store registry holds at most 256 identities and reclaims idle,
 empty stores. Payloads retain the shared 64 MiB limit and 15-minute expiry.
 
@@ -62,7 +93,8 @@ does not replace bearer authentication or the Host allowlist, and does not add
 CORS support. Native clients can omit Origin.
 
 The HTTP admission limit bounds body buffering through response construction;
-an independent execution limit is shared across all MCP sessions and held while
+an independent execution limit is shared across all MCP sessions and sessionless
+requests and held while
 tools and workflows run and construct their results. Resource reads use the same
 execution capacity. Excess admission receives HTTP 503; excess MCP execution
 receives `gitea_execution_busy` with `outcome: not_sent`. Admission and execution
@@ -82,7 +114,10 @@ codes; dependency upgrades must pass the protocol logging regression tests.
 Gitea scopes and account permissions determine upstream authority. Start with
 read scopes for the domains you need, and enable write or administrative access
 only for intended tasks. Token lifecycle manages the configured account's PATs;
-callers cannot select another account or supply upstream credentials. Revocation
+callers cannot supply upstream credentials. The one exception to "the
+configured account" is `access_token_to_secrets`, which creates a token for
+another, non-administrator account and stores it only in repository secrets; see
+[tokens for other accounts](architecture/security.md#tokens-for-other-accounts). Revocation
 accepts exactly one numeric ID or unambiguous name. Token names cannot be
 numeric selectors, including signed forms.
 
@@ -98,10 +133,18 @@ Configured credentials are validated at startup; malformed credentials are not
 silently treated as an unavailable optional feature.
 
 File upload requires `files/authorizeUpload`, the `x-mcp-file` argument extension,
-and the returned upload URL/header contract. The value stays in bounded process
-memory, is consumed once, and is never returned. Use a bare origin without a path
+and the returned upload URL/header contract. A secret value stays in bounded
+process memory, is consumed once, and is never returned. Use a bare origin without a path
 prefix. Uploads and retained results are not durable across process restarts;
 multiple replicas require routing an identity and its file transfers to the same process.
+Package uploads stage files on disk in `GITEA_MCP_PACKAGE_STAGING_DIR`, which
+should be a volume with room for `GITEA_MCP_PACKAGE_MAX_DISK_BYTES`; a network
+file system works. The server creates the directory if it is missing, deletes
+the files it left there before, and checks at startup that it can create and
+delete a file there, stopping with an error naming the setting if it cannot.
+Give the directory to the server's user (uid 65532 in the image) and to nothing
+else. The service token needs the `write:package` scope, and Gitea's own
+package size and quota limits still apply to its account.
 Hosts can use `files/authorizeDownload` as the owning identity to obtain a
 short-lived grant for a retained result. Download authorization preserves size,
 digest, and sensitivity metadata; transfer headers stay inside the host runtime.

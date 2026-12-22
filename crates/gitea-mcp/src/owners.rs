@@ -28,6 +28,18 @@ impl ResourceOwner {
             subject: subject.to_owned(),
         })
     }
+
+    /// The identity provider that vouched for this caller.
+    #[must_use]
+    pub fn issuer(&self) -> &str {
+        &self.issuer
+    }
+
+    /// The caller's identity at that provider.
+    #[must_use]
+    pub fn subject(&self) -> &str {
+        &self.subject
+    }
 }
 
 pub(crate) struct OwnerStores {
