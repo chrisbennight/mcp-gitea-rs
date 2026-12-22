@@ -1,10 +1,10 @@
 use std::{borrow::Cow, sync::Arc};
 
-use rmcp::model::{Meta, Tool, ToolAnnotations};
+use rmcp::model::{MetaObject, Tool, ToolAnnotations};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-pub const TOOL_NAME: &str = "repository.secret.set_from_file";
+pub const TOOL_NAME: &str = "repository_secret_set";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -83,7 +83,7 @@ pub fn tool() -> Tool {
             "data",
         ],
     )));
-    tool.meta = Some(Meta(Map::from_iter([
+    tool.meta = Some(MetaObject(Map::from_iter([
         (
             "org.cacahuate/operationId".to_owned(),
             Value::String("updateRepoSecret".to_owned()),

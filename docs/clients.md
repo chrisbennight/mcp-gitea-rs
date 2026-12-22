@@ -1,25 +1,28 @@
 # MCP client compatibility
 
 Use a client that supports Streamable HTTP, a custom Authorization header, and
-MCP session headers. Configure the `/mcp` endpoint and keep the ingress bearer in
+either MCP session headers or MCP protocol 2026-07-28, which has no sessions.
+The server accepts protocol versions 2024-11-05 through 2026-07-28; see
+[MCP protocol versions](architecture/api.md#mcp-protocol-versions). Configure the `/mcp` endpoint and keep the ingress bearer in
 the client's local secret configuration. Stdio and the older separate `/sse`
 transport are not provided.
 
-The migration checks exercised the Linux amd64 container using these official
-SDKs on 2026-09-11:
+The [compatibility checks](../scripts/compatibility/README.md) run these
+official SDKs against the container on each protocol era, and CI runs them
+before an image is published:
 
-| Client | Result |
-| --- | --- |
-| Python MCP SDK 2.2.0, explicit initialization handshake | Negotiated MCP 2025-11-25; tool schemas, catalog discovery, upstream reads, and retained-result retrieval passed |
-| TypeScript MCP SDK 1.30.0 | Initialization, tool schemas, catalog reads, upstream reads, and retained-result retrieval passed |
+| Client | Protocol | Result |
+| --- | --- | --- |
+| Python MCP SDK 2.2.0, explicit initialization handshake | 2025-11-25, in a session | Tool schemas, catalog discovery, upstream reads, and stored-result retrieval from a second session passed |
+| Python MCP SDK 2.2.0, default `Client` (probes with `server/discover`) | 2026-07-28, no session | Same checks passed; no session ID was issued |
+| TypeScript MCP client 2.4.0 (`@modelcontextprotocol/client`), `mode: 'legacy'` | 2025-11-25, in a session | Same checks passed |
+| TypeScript MCP client 2.4.0, pinned to 2026-07-28 | 2026-07-28, no session | Same checks passed |
 
-Those historical checks tested session isolation, which has since been replaced
-by identity ownership. The current compatibility scripts check retrieval across
-sessions using the same operator bearer. The tests use a
-local Gitea fake for controlled responses; the separate token and bootstrap
-integration tests exercise disposable Gitea. These results do not establish
-compatibility with every application built on those SDKs or with the newer
-2026-07-28 protocol.
+The checks share one operator bearer, so they show retrieval across sessions and
+requests, not isolation between callers; identity ownership has its own server
+tests. They use a local Gitea fake for controlled responses; the separate token
+and bootstrap integration tests exercise disposable Gitea. These results do not
+establish compatibility with every application built on those SDKs.
 
 The Python SDK logs `Session termination failed: 202` because this server's
 pinned Rust transport returns HTTP 202 to DELETE. The compatibility check
@@ -37,7 +40,7 @@ claiming support for a different client version. Official client sources are
 ## Temporary results
 
 Large successful results may include a resource link and
-`payload.resource_uri`. Authenticate as the same identity and use `result.select`
+`payload.resource_uri`. Authenticate as the same identity and use `result_select`
 for text ranges, literal matches, or selected JSON rows and fields. Use
 `resources/read` when the client needs the complete compatibility representation.
 Preserve the returned data locally if it must survive the
@@ -60,11 +63,24 @@ revocation/replacement rather than assuming creation never happened.
 ## File transfers
 
 Ordinary tool-call and resource support do not implement the file-transfer
-extension. `repository.secret.set_from_file` requires a client or gateway that
-understands `files/authorizeUpload`, the `x-mcp-file` schema marker, the returned
-upload URL and credential, and replacement with the staged file reference.
-Neither SDK check above exercises that extension. Existing server tests cover
-its authorization, expiry, one-time consumption, and secret handling.
+extension. `repository_secret_set` and `package_upload` require a client or
+gateway that understands `files/authorizeUpload`, the `x-mcp-file` schema
+marker, the returned upload URL and credential, and replacement with the staged
+file reference. Neither SDK check above exercises that extension. Existing
+server tests cover its authorization, expiry, one-time consumption, and secret
+handling.
+
+For `package_upload`, declare the file's `size` and `digest` in
+`files/authorizeUpload`, with the digest as `{"algorithm": "sha-256",
+"value": ...}` where the value is the SHA-256 in unpadded base64url (43
+characters), not the hexadecimal form the tool returns. Both are required, and the file must be larger than
+64 KiB, because smaller uploads are reserved for secrets. Then `PUT` the raw
+file with the returned header, preferably with `Content-Length`; any
+`Content-Type` is accepted. Call the tool within 60 seconds of the upload finishing. The file is
+checked against the declared size and digest before the tool can use it, and
+`x-mcp-file.maxSize` gives the operator's largest file. A reference works once;
+if the tool reports `sent_outcome_unknown`, list the version's files with
+`api_read` and `listPackageFiles` before uploading again.
 
 Leave `GITEA_MCP_FILE_PUBLIC_ORIGIN` unset unless the client implements that
 contract. Never paste a secret into a model prompt to compensate for a missing

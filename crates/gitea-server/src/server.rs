@@ -10,10 +10,11 @@ use axum::{
     routing::get,
 };
 use bytes::{Bytes, BytesMut};
+use futures_util::StreamExt as _;
 use gitea_api::{GiteaClient, TokenLifecycleClient};
 use gitea_mcp::{
     GiteaMcp,
-    files::{FileError, FilePlane, MAX_SECRET_BYTES, TRANSFER_CREDENTIAL_HEADER},
+    files::{FileError, FilePlane, MAX_SECRET_BYTES, TRANSFER_CREDENTIAL_HEADER, UploadKind},
 };
 use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
@@ -95,7 +96,10 @@ pub fn router(
         Arc::new(LocalSessionManager::default()),
         StreamableHttpServerConfig::default()
             .with_cancellation_token(cancellation.child_token())
-            .with_allowed_hosts(settings.allowed_hosts.clone()),
+            .with_allowed_hosts(settings.allowed_hosts.clone())
+            // The ingress layer already enforces the operator's limit; the
+            // transport's own default must not impose a smaller one.
+            .with_max_request_body_bytes(settings.max_request_bytes),
     );
     let health = Health {
         status: "ok",
@@ -142,12 +146,13 @@ async fn receive_file(
     if id.len() > 64 {
         return file_refusal(StatusCode::FORBIDDEN, "gitea_file_unauthorized");
     }
-    if let Err(error) = state.files.verify_upload(&id, credential) {
+    let kind = match state.files.verify_upload(&id, credential) {
+        Ok(kind) => kind,
         // This route deliberately has no gateway bearer. Authentication
         // failures are ordinary Internet noise and must not amplify into log
         // storage before the bounded request-body path is entered.
-        return file_refusal(StatusCode::FORBIDDEN, error.code());
-    }
+        Err(error) => return file_refusal(StatusCode::FORBIDDEN, error.code()),
+    };
     let Ok(Ok(_permit)) = tokio::time::timeout(
         state.body_timeout,
         Arc::clone(&state.body_slots).acquire_owned(),
@@ -156,6 +161,9 @@ async fn receive_file(
     else {
         return file_refusal(StatusCode::SERVICE_UNAVAILABLE, "gitea_file_busy");
     };
+    if kind == UploadKind::Package {
+        return receive_package(&state, &id, credential, &headers, body).await;
+    }
     let bytes = match tokio::time::timeout(state.body_timeout, to_bytes(body, MAX_SECRET_BYTES + 1))
         .await
     {
@@ -170,24 +178,85 @@ async fn receive_file(
     let bytes = ZeroizingUploadBody::from(bytes);
     match state.files.receive(&id, credential, bytes.as_ref()) {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(error) => {
-            let status = match error {
-                FileError::Unauthorized
-                | FileError::Expired
-                | FileError::Unavailable
-                | FileError::MissingResult => StatusCode::FORBIDDEN,
-                FileError::TooManyOutstanding => StatusCode::SERVICE_UNAVAILABLE,
-                FileError::EntropyUnavailable => StatusCode::INTERNAL_SERVER_ERROR,
-                FileError::TooLarge | FileError::SizeMismatch => StatusCode::PAYLOAD_TOO_LARGE,
-                FileError::DigestMismatch
-                | FileError::UnsupportedDigest
-                | FileError::InvalidMetadata
-                | FileError::InvalidSecret => StatusCode::BAD_REQUEST,
-            };
-            tracing::warn!(target: "gitea_server::diagnostics", code = error.code(), "refused a file upload");
-            file_refusal(status, error.code())
-        }
+        Err(error) => refused_upload(&error),
     }
+}
+
+/// Stream a package file to its staged file on disk.
+///
+/// The body has its own, longer deadline, because a file of several hundred
+/// megabytes takes longer than an MCP request. The file is published only when
+/// the whole body matches the grant; on any failure, including the deadline,
+/// the receiver is dropped and the partial file is deleted.
+async fn receive_package(
+    state: &UploadState,
+    id: &str,
+    credential: &str,
+    headers: &axum::http::HeaderMap,
+    body: Body,
+) -> Response {
+    let Some(receive_timeout) = state
+        .files
+        .package_staging()
+        .map(|staging| staging.receive_timeout)
+    else {
+        return file_refusal(StatusCode::FORBIDDEN, "gitea_file_unauthorized");
+    };
+    let content_length = match headers.get(axum::http::header::CONTENT_LENGTH) {
+        None => None,
+        Some(value) => match value.to_str().ok().and_then(|value| value.parse().ok()) {
+            Some(length) => Some(length),
+            None => return file_refusal(StatusCode::BAD_REQUEST, "gitea_file_invalid_length"),
+        },
+    };
+    let mut receiver = match state
+        .files
+        .begin_package_upload(id, credential, content_length)
+    {
+        Ok(receiver) => receiver,
+        Err(error) => return refused_upload(&error),
+    };
+    let mut chunks = body.into_data_stream();
+    let outcome = tokio::time::timeout(receive_timeout, async move {
+        while let Some(chunk) = chunks.next().await {
+            let Ok(chunk) = chunk else {
+                return Err(None);
+            };
+            receiver.write(&chunk).await.map_err(Some)?;
+        }
+        receiver.finish().await.map_err(Some)
+    })
+    .await;
+    match outcome {
+        Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Err(Some(error))) => refused_upload(&error),
+        Ok(Err(None)) => file_refusal(StatusCode::BAD_REQUEST, "gitea_file_body_failed"),
+        Err(_) => file_refusal(StatusCode::REQUEST_TIMEOUT, "gitea_file_body_timeout"),
+    }
+}
+
+fn refused_upload(error: &FileError) -> Response {
+    let status = match error {
+        FileError::Unauthorized
+        | FileError::Expired
+        | FileError::Unavailable
+        | FileError::MissingResult
+        | FileError::WrongTool => StatusCode::FORBIDDEN,
+        FileError::TooManyOutstanding => StatusCode::SERVICE_UNAVAILABLE,
+        FileError::StorageFull => StatusCode::INSUFFICIENT_STORAGE,
+        FileError::EntropyUnavailable | FileError::StorageFailed => {
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
+        FileError::TooLarge | FileError::SizeMismatch => StatusCode::PAYLOAD_TOO_LARGE,
+        FileError::DigestMismatch
+        | FileError::UnsupportedDigest
+        | FileError::InvalidMetadata
+        | FileError::InvalidSecret
+        | FileError::DigestRequired
+        | FileError::PackagesDisabled => StatusCode::BAD_REQUEST,
+    };
+    tracing::warn!(target: "gitea_server::diagnostics", code = error.code(), "refused a file upload");
+    file_refusal(status, error.code())
 }
 
 fn file_refusal(status: StatusCode, code: &str) -> Response {
@@ -292,6 +361,7 @@ fn apply_ingress_controls(router: Router, settings: &Settings) -> Router {
         .layer(BearerLayer::new(
             settings.gateway_bearer_current.clone(),
             settings.gateway_bearer_previous.clone(),
+            settings.authentik.clone(),
         ))
 }
 
@@ -386,7 +456,9 @@ mod tests {
             max_request_bytes: 1024,
             max_concurrent_requests: 1,
             file_public_origin: None,
+            package_uploads: crate::config::PackageUploadSettings::default(),
             identity: None,
+            authentik: None,
             log_level: "info".to_string(),
         }
     }
@@ -601,6 +673,231 @@ mod tests {
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
     }
 
+    struct PackageStagingFixture {
+        directory: std::path::PathBuf,
+        files: Arc<FilePlane>,
+    }
+
+    impl Drop for PackageStagingFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.directory);
+        }
+    }
+
+    impl PackageStagingFixture {
+        fn new(label: &str, receive_timeout: Duration) -> Self {
+            let directory = std::env::temp_dir().join(format!(
+                "mcp-gitea-rs-server-test-{label}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&directory);
+            let files = FilePlane::with_package_staging(
+                "https://gitea.example.test",
+                Duration::from_mins(1),
+                Some(gitea_mcp::files::PackageStaging {
+                    directory: directory.clone(),
+                    max_file_bytes: 512 * 1024 * 1024,
+                    max_pending: 4,
+                    max_disk_bytes: 1024 * 1024 * 1024,
+                    receive_timeout,
+                    send_timeout: Duration::from_mins(1),
+                }),
+            )
+            .expect("file plane");
+            Self { directory, files }
+        }
+
+        /// Entries deleted while they are being listed are skipped.
+        fn staged(&self) -> Vec<std::fs::Metadata> {
+            std::fs::read_dir(&self.directory)
+                .unwrap()
+                .filter_map(|entry| entry.ok()?.metadata().ok())
+                .collect()
+        }
+
+        /// Deletion runs on a blocking thread, so wait for it to finish.
+        async fn staged_after_cleanup(&self) -> usize {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !self.staged().is_empty() && std::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            self.staged().len()
+        }
+
+        fn authorize(
+            &self,
+            size: u64,
+            digest: [u8; 32],
+        ) -> gitea_mcp::files::AuthorizeUploadResult {
+            use base64::Engine as _;
+            self.files
+                .authorize_upload(gitea_mcp::files::AuthorizeUploadParams {
+                    size: Some(size),
+                    digest: Some(gitea_mcp::files::FileDigest {
+                        algorithm: "sha-256".to_owned(),
+                        value: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest),
+                    }),
+                    ..gitea_mcp::files::AuthorizeUploadParams::default()
+                })
+                .expect("authorization")
+        }
+    }
+
+    const PACKAGE_CHUNK: usize = 64 * 1024;
+
+    fn package_chunk(index: usize) -> Bytes {
+        #[allow(clippy::cast_possible_truncation)]
+        Bytes::from(vec![(index % 241) as u8; PACKAGE_CHUNK])
+    }
+
+    /// A body produced one chunk at a time, so the test never holds the file.
+    fn package_body(chunks: usize) -> Body {
+        Body::from_stream(futures_util::stream::iter(
+            (0..chunks).map(|index| Ok::<_, Infallible>(package_chunk(index))),
+        ))
+    }
+
+    fn package_digest(chunks: usize) -> [u8; 32] {
+        use sha2::Digest as _;
+        let mut hasher = sha2::Sha256::new();
+        for index in 0..chunks {
+            hasher.update(package_chunk(index));
+        }
+        hasher.finalize().into()
+    }
+
+    fn package_request(
+        authorized: &gitea_mcp::files::AuthorizeUploadResult,
+        length: Option<u64>,
+        body: Body,
+    ) -> Request<Body> {
+        let id = authorized.upload.url.rsplit('/').next().expect("upload id");
+        let mut request = Request::put(format!("/files/upload/{id}"))
+            .header(
+                TRANSFER_CREDENTIAL_HEADER,
+                &authorized.upload.headers[TRANSFER_CREDENTIAL_HEADER],
+            )
+            // The gateway sends the file's own media type.
+            .header("content-type", "application/x-safetensors");
+        if let Some(length) = length {
+            request = request.header("content-length", length);
+        }
+        request.body(body).expect("request")
+    }
+
+    #[tokio::test]
+    async fn a_large_package_upload_streams_to_the_staging_directory() {
+        // 96 MiB arrives in 64 KiB chunks and is staged on disk rather than in
+        // memory. The ordinary upload deadline is one millisecond here, so
+        // only the package receive limit can admit a body this long.
+        const CHUNKS: usize = 1536;
+        let mut settings = test_settings(None);
+        settings.timeout = Duration::from_millis(1);
+        let fixture = PackageStagingFixture::new("large", Duration::from_mins(2));
+        let size = (CHUNKS * PACKAGE_CHUNK) as u64;
+        let authorized = fixture.authorize(size, package_digest(CHUNKS));
+        assert!(
+            authorized
+                .file
+                .uri
+                .starts_with(gitea_mcp::files::PACKAGE_STAGED_PREFIX)
+        );
+
+        let response = test_app_with_files(&settings, Arc::clone(&fixture.files))
+            .oneshot(package_request(
+                &authorized,
+                Some(size),
+                package_body(CHUNKS),
+            ))
+            .await
+            .expect("upload response");
+
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        let staged = fixture.staged();
+        assert_eq!(staged.len(), 1);
+        assert_eq!(staged[0].len(), size);
+        let package = fixture
+            .files
+            .take_package(&authorized.file.uri)
+            .await
+            .expect("staged package");
+        assert_eq!(package.sha256, package_digest(CHUNKS));
+    }
+
+    #[tokio::test]
+    async fn a_package_upload_with_the_wrong_digest_or_length_is_not_staged() {
+        let settings = test_settings(None);
+        let fixture = PackageStagingFixture::new("mismatch", Duration::from_secs(30));
+        let size = (4 * PACKAGE_CHUNK) as u64;
+        let authorized = fixture.authorize(size, package_digest(3));
+        let app = test_app_with_files(&settings, Arc::clone(&fixture.files));
+
+        let wrong_length = app
+            .clone()
+            .oneshot(package_request(
+                &authorized,
+                Some(size + 1),
+                package_body(4),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(wrong_length.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let wrong_digest = app
+            .clone()
+            .oneshot(package_request(&authorized, Some(size), package_body(4)))
+            .await
+            .unwrap();
+        assert_eq!(wrong_digest.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            fixture.staged_after_cleanup().await,
+            0,
+            "the partial file was deleted"
+        );
+        let replay = app
+            .oneshot(package_request(&authorized, Some(size), package_body(4)))
+            .await
+            .unwrap();
+        assert_eq!(replay.status(), StatusCode::FORBIDDEN, "the grant is spent");
+
+        let short = fixture.authorize(size, package_digest(4));
+        let response = test_app_with_files(&settings, Arc::clone(&fixture.files))
+            .oneshot(package_request(&short, None, package_body(3)))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(fixture.staged_after_cleanup().await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_stalled_package_upload_times_out_and_is_deleted() {
+        let settings = test_settings(None);
+        let fixture = PackageStagingFixture::new("stalled", Duration::from_millis(50));
+        let size = (2 * PACKAGE_CHUNK) as u64;
+        let authorized = fixture.authorize(size, package_digest(2));
+        let stalled = futures_util::stream::iter([Ok::<_, Infallible>(package_chunk(0))])
+            .chain(futures_util::stream::pending());
+        let response = test_app_with_files(&settings, Arc::clone(&fixture.files))
+            .oneshot(package_request(
+                &authorized,
+                Some(size),
+                Body::from_stream(stalled),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+        assert_eq!(fixture.staged_after_cleanup().await, 0);
+    }
+
+    #[tokio::test]
+    async fn without_a_staging_directory_large_uploads_are_refused() {
+        let files = FilePlane::new("https://gitea.example.test", Duration::from_mins(1)).unwrap();
+        let refused = files.authorize_upload(gitea_mcp::files::AuthorizeUploadParams {
+            size: Some((MAX_SECRET_BYTES + 1) as u64),
+            ..gitea_mcp::files::AuthorizeUploadParams::default()
+        });
+        assert!(matches!(refused, Err(FileError::PackagesDisabled)));
+    }
+
     #[tokio::test]
     async fn authorized_upload_body_has_a_read_deadline() {
         let mut settings = test_settings(None);
@@ -668,6 +965,294 @@ mod tests {
             .expect("response");
 
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn mcp_accepts_requests_up_to_the_configured_limit() {
+        // Larger than the MCP transport's built-in default, so only the
+        // configured limit can admit it.
+        const BODY_BYTES: usize = 5 * 1024 * 1024;
+        let mut settings = test_settings(None);
+        settings.max_request_bytes = 6 * 1024 * 1024;
+        let app = test_app(&settings);
+        let mut body = serde_json::to_vec(&serde_json::json!({"jsonrpc":"2.0", "id":1, "method":"initialize", "params":{"protocolVersion":"2025-11-25", "capabilities":{}, "clientInfo":{"name":"runtime-test", "version":"1"}}})).unwrap();
+        body.resize(BODY_BYTES, b' ');
+        let mut request = rpc_request(&serde_json::json!({}), None);
+        *request.body_mut() = Body::from(body);
+        let response = app.oneshot(request).await.expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    const SUPPORTED_VERSIONS: [&str; 5] = [
+        "2024-11-05",
+        "2025-03-26",
+        "2025-06-18",
+        "2025-11-25",
+        "2026-07-28",
+    ];
+
+    /// A sessionless request that must be refused: the case, the request
+    /// body, header changes (`None` removes a header), and the expected HTTP
+    /// status and JSON-RPC error code.
+    type RefusalCase = (
+        &'static str,
+        serde_json::Value,
+        &'static [(&'static str, Option<&'static str>)],
+        StatusCode,
+        i64,
+    );
+
+    /// Sessionless requests that break the 2026-07-28 rules, built from a
+    /// valid `tools/call` request.
+    fn refusal_cases(call: &serde_json::Value) -> Vec<RefusalCase> {
+        let mut without_capabilities = sessionless_body(call);
+        without_capabilities["params"]["_meta"]
+            .as_object_mut()
+            .unwrap()
+            .remove("io.modelcontextprotocol/clientCapabilities");
+        let mut without_version = sessionless_body(call);
+        without_version["params"]["_meta"]
+            .as_object_mut()
+            .unwrap()
+            .remove("io.modelcontextprotocol/protocolVersion");
+        let mut unsupported = sessionless_body(call);
+        unsupported["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"] =
+            "2099-01-01".into();
+        let unknown_tool = serde_json::json!({"jsonrpc":"2.0", "id":1, "method":"tools/call", "params":{"name":"no_such_tool", "arguments":{}}});
+        let ping = serde_json::json!({"jsonrpc":"2.0", "id":1, "method":"ping", "params":{}});
+        vec![
+            (
+                "Mcp-Name differs from the tool",
+                sessionless_body(call),
+                &[("mcp-name", Some("api_admin"))],
+                StatusCode::BAD_REQUEST,
+                -32020,
+            ),
+            (
+                "Mcp-Name missing",
+                sessionless_body(call),
+                &[("mcp-name", None)],
+                StatusCode::BAD_REQUEST,
+                -32020,
+            ),
+            (
+                "Mcp-Method differs from the method",
+                sessionless_body(call),
+                &[("mcp-method", Some("tools/list"))],
+                StatusCode::BAD_REQUEST,
+                -32020,
+            ),
+            (
+                "Mcp-Method missing",
+                sessionless_body(call),
+                &[("mcp-method", None)],
+                StatusCode::BAD_REQUEST,
+                -32020,
+            ),
+            (
+                "protocol version header differs from the metadata",
+                sessionless_body(call),
+                &[("mcp-protocol-version", Some("2025-11-25"))],
+                StatusCode::BAD_REQUEST,
+                -32020,
+            ),
+            (
+                "protocol version header missing",
+                sessionless_body(call),
+                &[("mcp-protocol-version", None)],
+                StatusCode::BAD_REQUEST,
+                -32020,
+            ),
+            (
+                "protocol version missing from the metadata",
+                without_version,
+                &[],
+                StatusCode::BAD_REQUEST,
+                -32602,
+            ),
+            (
+                "client capabilities missing",
+                without_capabilities,
+                &[],
+                StatusCode::BAD_REQUEST,
+                -32602,
+            ),
+            (
+                "unsupported revision",
+                unsupported,
+                &[("mcp-protocol-version", Some("2099-01-01"))],
+                StatusCode::BAD_REQUEST,
+                -32022,
+            ),
+            // An unknown tool is an ordinary error, not a missing method.
+            (
+                "unknown tool",
+                sessionless_body(&unknown_tool),
+                &[],
+                StatusCode::OK,
+                -32602,
+            ),
+            (
+                "method removed in 2026-07-28",
+                sessionless_body(&ping),
+                &[],
+                StatusCode::NOT_FOUND,
+                -32601,
+            ),
+        ]
+    }
+
+    #[tokio::test]
+    async fn handshake_and_sessionless_protocol_versions_share_one_endpoint() {
+        let settings = test_settings(None);
+        let app = test_app(&settings);
+        for version in &SUPPORTED_VERSIONS[..4] {
+            let initialize = serde_json::json!({"jsonrpc":"2.0", "id":1, "method":"initialize", "params":{"protocolVersion":version, "capabilities":{}, "clientInfo":{"name":"runtime-test", "version":"1"}}});
+            // Clients send no protocol version header with `initialize`.
+            let mut request = rpc_request(&initialize, None);
+            request.headers_mut().remove("mcp-protocol-version");
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert!(response.headers().contains_key("mcp-session-id"));
+            assert_eq!(
+                rpc_json(response).await["result"]["protocolVersion"],
+                *version
+            );
+        }
+
+        let discover =
+            serde_json::json!({"jsonrpc":"2.0", "id":1, "method":"server/discover", "params":{}});
+        let response = app
+            .clone()
+            .oneshot(sessionless_request(&discover))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(!response.headers().contains_key("mcp-session-id"));
+        let discovered = rpc_json(response).await["result"].clone();
+        assert_eq!(
+            discovered["supportedVersions"],
+            serde_json::json!(SUPPORTED_VERSIONS)
+        );
+        let capabilities = discovered["capabilities"].as_object().unwrap();
+        assert!(capabilities.contains_key("tools") && capabilities.contains_key("resources"));
+        assert!(!capabilities.contains_key("logging"), "{discovered}");
+
+        // List results carry the cache hints the revision requires, and only
+        // on the sessionless path.
+        let list = serde_json::json!({"jsonrpc":"2.0", "id":2, "method":"tools/list", "params":{}});
+        let response = app
+            .clone()
+            .oneshot(sessionless_request(&list))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let listed = rpc_json(response).await["result"].clone();
+        assert_eq!(listed["ttlMs"], 0);
+        assert_eq!(listed["cacheScope"], "private");
+        assert!(listed["tools"].as_array().unwrap().len() > 1);
+        let session = initialize_session(&app).await;
+        let response = app
+            .oneshot(rpc_request(&list, Some(&session)))
+            .await
+            .unwrap();
+        let listed = rpc_json(response).await["result"].clone();
+        assert!(listed.get("ttlMs").is_none() && listed["tools"].is_array());
+    }
+
+    #[tokio::test]
+    async fn sessionless_requests_are_refused_as_the_revision_requires() {
+        let settings = test_settings(None);
+        let app = test_app(&settings);
+        let call = serde_json::json!({"jsonrpc":"2.0", "id":1, "method":"tools/call", "params":{"name":"catalog_search", "arguments":{"query":"repository"}}});
+        let response = app
+            .clone()
+            .oneshot(sessionless_request(&call))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(rpc_json(response).await["result"]["isError"], false);
+
+        for (case, body, changes, status, code) in refusal_cases(&call) {
+            let mut request = sessionless_request_from_body(&body);
+            for (name, value) in changes {
+                match value {
+                    Some(value) => request.headers_mut().insert(*name, value.parse().unwrap()),
+                    None => request.headers_mut().remove(*name),
+                };
+            }
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), status, "{case}");
+            let reply = rpc_json(response).await;
+            assert_eq!(reply["error"]["code"], code, "{case}: {reply}");
+            if code == -32022 {
+                assert_eq!(
+                    reply["error"]["data"]["supported"],
+                    serde_json::json!(SUPPORTED_VERSIONS)
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn requests_without_any_protocol_version_need_a_session() {
+        // With no version in the header or the body, a request is taken to
+        // be from a handshake client and needs a session.
+        let settings = test_settings(None);
+        let app = test_app(&settings);
+        let call = serde_json::json!({"jsonrpc":"2.0", "id":1, "method":"tools/call", "params":{"name":"catalog_search", "arguments":{"query":"repository"}}});
+        let mut request = rpc_request(&call, None);
+        request.headers_mut().remove("mcp-protocol-version");
+        let response = app.oneshot(request).await.unwrap();
+        assert!(response.status().is_client_error());
+        assert!(!response.headers().contains_key("mcp-session-id"));
+    }
+
+    #[tokio::test]
+    async fn rejected_arguments_are_a_tool_result_and_unknown_tools_a_protocol_error() {
+        let settings = test_settings(None);
+        let app = test_app(&settings);
+        let session = initialize_session(&app).await;
+
+        let rejected = serde_json::json!({"jsonrpc":"2.0", "id":2, "method":"tools/call",
+            "params":{"name":"server_version", "arguments":{"unexpected":true}}});
+        let response = app
+            .clone()
+            .oneshot(rpc_request(&rejected, Some(&session)))
+            .await
+            .unwrap();
+        let body = rpc_json(response).await;
+        assert!(body.get("error").is_none(), "{body}");
+        assert_eq!(body["result"]["isError"], true, "{body}");
+        assert!(body["result"].get("structuredContent").is_none(), "{body}");
+        assert_eq!(
+            body["result"]["content"][0]["text"],
+            "server_version does not accept arguments"
+        );
+
+        let unknown = serde_json::json!({"jsonrpc":"2.0", "id":3, "method":"tools/call",
+            "params":{"name":"no.such.tool", "arguments":{}}});
+        let response = app
+            .clone()
+            .oneshot(rpc_request(&unknown, Some(&session)))
+            .await
+            .unwrap();
+        let body = rpc_json(response).await;
+        assert!(body.get("result").is_none(), "{body}");
+        assert_eq!(body["error"]["code"], -32602, "{body}");
+
+        // Arguments that are not an object do not match the MCP call shape. The
+        // MCP library chooses the error code; the contract is only that this is
+        // a protocol error, not a tool result.
+        let malformed = serde_json::json!({"jsonrpc":"2.0", "id":4, "method":"tools/call",
+            "params":{"name":"server_version", "arguments":"not-an-object"}});
+        let response = app
+            .clone()
+            .oneshot(rpc_request(&malformed, Some(&session)))
+            .await
+            .unwrap();
+        let body = rpc_json(response).await;
+        assert!(body.get("result").is_none(), "{body}");
+        assert!(body["error"]["code"].is_i64(), "{body}");
     }
 
     #[tokio::test]
@@ -884,6 +1469,44 @@ mod tests {
         request
     }
 
+    /// `value` with the protocol 2026-07-28 metadata added to its params.
+    fn sessionless_body(value: &serde_json::Value) -> serde_json::Value {
+        let mut value = value.clone();
+        value["params"]["_meta"] = serde_json::json!({
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+        });
+        value
+    }
+
+    /// A protocol 2026-07-28 request for `value`: no session, the protocol
+    /// metadata in `_meta`, and the standard routing headers.
+    fn sessionless_request(value: &serde_json::Value) -> Request<Body> {
+        sessionless_request_from_body(&sessionless_body(value))
+    }
+
+    fn sessionless_request_from_body(value: &serde_json::Value) -> Request<Body> {
+        let mut request = rpc_request(value, None);
+        request
+            .headers_mut()
+            .insert("mcp-protocol-version", "2026-07-28".parse().unwrap());
+        let method = value["method"].as_str().unwrap();
+        request
+            .headers_mut()
+            .insert("mcp-method", method.parse().unwrap());
+        let name = match method {
+            "tools/call" => value["params"]["name"].as_str(),
+            "resources/read" => value["params"]["uri"].as_str(),
+            _ => None,
+        };
+        if let Some(name) = name {
+            request
+                .headers_mut()
+                .insert("mcp-name", name.parse().unwrap());
+        }
+        request
+    }
+
     async fn rpc_json(response: Response) -> serde_json::Value {
         let body = tokio::time::timeout(
             Duration::from_secs(5),
@@ -948,7 +1571,7 @@ mod tests {
         let app = test_app(&settings);
         let session = initialize_session(&app).await;
         let other = initialize_session(&app).await;
-        let version = serde_json::json!({"jsonrpc":"2.0", "id":2, "method":"tools/call", "params":{"name":"server.version", "arguments":{}}});
+        let version = serde_json::json!({"jsonrpc":"2.0", "id":2, "method":"tools/call", "params":{"name":"server_version", "arguments":{}}});
         let first = app
             .clone()
             .oneshot(rpc_request(&version, Some(&session)))
@@ -971,6 +1594,18 @@ mod tests {
             assert_eq!(result["error"]["data"]["outcome"], "not_sent");
         }
         let response = app.clone().oneshot(rpc_request(&serde_json::json!({"jsonrpc":"2.0", "id":3, "method":"resources/read", "params":{"uri":gitea_mcp::CATALOG_INDEX_URI}}), Some(&other))).await.unwrap();
+        assert_eq!(
+            rpc_json(response).await["error"]["data"]["code"],
+            "gitea_execution_busy"
+        );
+        // A request without a session shares the same capacity, and the
+        // refusal stays an ordinary error with HTTP 200.
+        let response = app
+            .clone()
+            .oneshot(sessionless_request(&version))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
             rpc_json(response).await["error"]["data"]["code"],
             "gitea_execution_busy"

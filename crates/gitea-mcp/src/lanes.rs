@@ -8,9 +8,9 @@
 //! risk, and flags ride in the call result's metadata channel.
 //!
 //! Lane routing is an enforced invariant, not advice. An administrative
-//! operation executes only through `api.admin`; everything else only through
-//! the lane matching its generated risk class. A mismatch is a structured
-//! invalid-params error naming the correct lane, never a silent redirect, so
+//! operation executes only through `api_admin`; everything else only through
+//! the lane matching its generated risk class. A mismatch is refused as an
+//! argument error naming the correct lane, never a silent redirect, so
 //! neither a caller nor an audit line can launder a destructive call through
 //! a read lane.
 //!
@@ -25,18 +25,18 @@ use gitea_api::catalog::{
     OperationRisk, OperationSpec, exposed_operation, exposed_operation_by_id, operation_catalog,
 };
 use rmcp::ErrorData as McpError;
-use rmcp::model::{Meta, Tool, ToolAnnotations};
+use rmcp::model::{MetaObject, Tool, ToolAnnotations};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::SENSITIVE_RESULT_META;
-use crate::discovery::{MAX_NAME_CHARS, exceeds_chars, nearest_names};
+use crate::discovery::{DESCRIBE_TOOL, MAX_NAME_CHARS, SEARCH_TOOL, exceeds_chars, nearest_names};
 use crate::json_object_schema;
 
-pub const READ_TOOL: &str = "api.read";
-pub const MUTATE_TOOL: &str = "api.mutate";
-pub const DESTROY_TOOL: &str = "api.destroy";
-pub const ADMIN_TOOL: &str = "api.admin";
+pub const READ_TOOL: &str = "api_read";
+pub const MUTATE_TOOL: &str = "api_mutate";
+pub const DESTROY_TOOL: &str = "api_destroy";
+pub const ADMIN_TOOL: &str = "api_admin";
 
 /// The four lanes, in the order they are published.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -89,6 +89,16 @@ pub struct LaneArguments {
     pub arguments: Map<String, Value>,
 }
 
+/// Field names callers commonly send in place of a lane's published fields,
+/// each paired with the field to use instead. These names are refused, and the
+/// refusal names the published field.
+pub const MISNAMED_FIELDS: &[(&str, &str)] = &[
+    ("name", "operation_id"),
+    ("operation", "operation_id"),
+    ("tool", "operation_id"),
+    ("args", "arguments"),
+];
+
 /// Resolve a lane call to its operation, enforcing routing.
 ///
 /// # Errors
@@ -96,6 +106,9 @@ pub struct LaneArguments {
 /// Returns invalid-params for an oversized or unknown identifier — the
 /// unknown case carries the nearest registered identifiers — and for an
 /// operation that belongs to a different lane, naming the lane it belongs to.
+/// Messages name only registered identifiers, never the caller's text: an
+/// identifier field can hold a misplaced credential, and a name that matched
+/// is reported by its registered spelling.
 pub fn resolve(lane: Lane, arguments: &LaneArguments) -> Result<&'static OperationSpec, McpError> {
     if exceeds_chars(&arguments.operation_id, MAX_NAME_CHARS) {
         return Err(McpError::invalid_params(
@@ -108,11 +121,11 @@ pub fn resolve(lane: Lane, arguments: &LaneArguments) -> Result<&'static Operati
     let Some(operation) = operation else {
         // A lane name is not an operation; self-referential "call it
         // directly" guidance would send the caller in a circle.
-        if Lane::from_tool_name(&arguments.operation_id).is_some() {
+        if let Some(named) = Lane::from_tool_name(&arguments.operation_id) {
             return Err(McpError::invalid_params(
                 format!(
                     "{} is a lane, not an operation; pass a catalog operation id",
-                    arguments.operation_id
+                    named.tool_name()
                 ),
                 None,
             ));
@@ -122,22 +135,34 @@ pub fn resolve(lane: Lane, arguments: &LaneArguments) -> Result<&'static Operati
         // reasonably hand its name to a lane, and pointing home is the
         // actionable answer.
         let non_generated = crate::GiteaMcp::list_tools_payload();
+        let operation_id_of = |tool: &Tool| {
+            tool.meta
+                .as_ref()
+                .and_then(|meta| meta.0.get("org.cacahuate/operationId"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        };
         if let Some(tool) = non_generated.tools.iter().find(|tool| {
             tool.name == arguments.operation_id
-                || tool
-                    .meta
-                    .as_ref()
-                    .and_then(|meta| meta.0.get("org.cacahuate/operationId"))
-                    .and_then(Value::as_str)
-                    == Some(arguments.operation_id.as_str())
+                || operation_id_of(tool).as_deref() == Some(arguments.operation_id.as_str())
         }) {
-            return Err(McpError::invalid_params(
+            // Name the registered spelling that matched: the tool's own name,
+            // or the upstream operation id it serves.
+            let message = if tool.name == arguments.operation_id {
                 format!(
-                    "{} is the tool {}, not a catalog operation; call it directly in any mode",
-                    arguments.operation_id, tool.name
-                ),
-                None,
-            ));
+                    "{} is a hand-written tool, not a catalog operation; call it directly in \
+                     any mode",
+                    tool.name
+                )
+            } else {
+                format!(
+                    "{} is served by the hand-written tool {}, not a catalog operation; call \
+                     it directly in any mode",
+                    operation_id_of(tool).unwrap_or_default(),
+                    tool.name
+                )
+            };
+            return Err(McpError::invalid_params(message, None));
         }
         // A ledger-replaced operation is served by a hand-written tool, not
         // the catalog; pointing at the replacement is the actionable answer,
@@ -158,7 +183,7 @@ pub fn resolve(lane: Lane, arguments: &LaneArguments) -> Result<&'static Operati
             return Err(McpError::invalid_params(
                 format!(
                     "{} is served by the hand-written tool {replacement}; call it directly",
-                    arguments.operation_id
+                    entry.operation_id
                 ),
                 None,
             ));
@@ -179,8 +204,7 @@ pub fn resolve(lane: Lane, arguments: &LaneArguments) -> Result<&'static Operati
             .collect();
         return Err(McpError::invalid_params(
             format!(
-                "no operation named {}; nearest: {}",
-                arguments.operation_id,
+                "operation_id matches no catalog operation; nearest: {}",
                 nearest_names(&arguments.operation_id, &candidates).join(", ")
             ),
             None,
@@ -234,7 +258,7 @@ pub fn identity_error_data(operation: &OperationSpec, data: Option<Value>) -> Va
 
 /// The executed operation's identity, merged into a lane result's metadata so
 /// audit and policy see the true operation behind the shared lane name.
-pub fn identity_meta(operation: &OperationSpec, meta: Option<Meta>) -> Meta {
+pub fn identity_meta(operation: &OperationSpec, meta: Option<MetaObject>) -> MetaObject {
     let mut fields = meta.map(|meta| meta.0).unwrap_or_default();
     fields.insert(
         "org.cacahuate/operationId".to_string(),
@@ -255,46 +279,46 @@ pub fn identity_meta(operation: &OperationSpec, meta: Option<Meta>) -> Meta {
         "org.cacahuate/administrative".to_string(),
         Value::Bool(operation.administrative),
     );
-    Meta(fields)
+    MetaObject(fields)
 }
 
 pub fn tools() -> [Tool; 4] {
     [
         lane_tool(
             Lane::Read,
-            "Execute one read-only catalog operation by tool name or upstream operation id. \
-             Find identifiers with catalog.search and their exact argument schema with \
-             catalog.describe; arguments are validated against that schema before anything \
-             is sent. Read-only operations only — other lanes refuse them by name.",
+            "read-only catalog operation",
+            &format!(
+                "Read-only operations only; administrative reads run on {ADMIN_TOOL}. A call \
+                 on the wrong API tool is refused naming the right one."
+            ),
         ),
         lane_tool(
             Lane::Mutate,
-            "Execute one non-destructive mutating catalog operation by tool name or upstream \
-             operation id. Find identifiers with catalog.search and their exact argument \
-             schema with catalog.describe; arguments are validated against that schema \
-             before anything is sent. Mutates Gitea.",
+            "non-destructive mutating catalog operation",
+            "Mutates Gitea.",
         ),
         lane_tool(
             Lane::Destroy,
-            "Execute one destructive catalog operation by tool name or upstream operation \
-             id. Find identifiers with catalog.search and their exact argument schema with \
-             catalog.describe; arguments are validated against that schema before anything \
-             is sent. Destructive Gitea mutation.",
+            "destructive catalog operation",
+            "Destructive Gitea mutation.",
         ),
         lane_tool(
             Lane::Admin,
-            "Execute one instance-administration catalog operation by tool name or upstream \
-             operation id, whatever its risk class. Find identifiers with catalog.search \
-             and their exact argument schema with catalog.describe; arguments are validated \
-             against that schema before anything is sent. Administrative; may mutate or \
-             destroy instance state.",
+            "instance-administration catalog operation, whatever its risk class,",
+            "Administrative; may mutate or destroy instance state.",
         ),
     ]
 }
 
 /// One lane tool, its hints derived from the operations it actually routes so
 /// a specification regeneration cannot leave them stale.
-fn lane_tool(lane: Lane, description: &'static str) -> Tool {
+fn lane_tool(lane: Lane, operations: &str, effect: &str) -> Tool {
+    let description = format!(
+        "Execute one {operations} by operation name or upstream operation id. Find \
+         operations with {SEARCH_TOOL} and their exact argument schema with \
+         {DESCRIBE_TOOL}; arguments are validated against that schema before anything \
+         is sent. {effect}"
+    );
     let members = || {
         operation_catalog()
             .operations
@@ -312,19 +336,20 @@ fn lane_tool(lane: Lane, description: &'static str) -> Tool {
     };
     let mut tool = Tool::new(
         Cow::Borrowed(lane.tool_name()),
-        Cow::Borrowed(description),
+        Cow::Owned(description),
         Arc::new(json_object_schema(
             json!({
                 "operation_id": {
                     "type": "string",
                     "maxLength": MAX_NAME_CHARS,
-                    "description": "tool name such as repository.get, or upstream operation \
-                                    id such as repoGet"
+                    "description": "operation name such as repository.get, or upstream \
+                                    operation id such as repoGet"
                 },
                 "arguments": {
                     "type": "object",
-                    "description": "the operation's arguments, exactly as catalog.describe \
-                                    publishes their schema"
+                    "description": format!(
+                        "the operation's arguments, exactly as {DESCRIBE_TOOL} publishes their schema"
+                    )
                 }
             }),
             &["operation_id"],
@@ -344,7 +369,7 @@ fn lane_tool(lane: Lane, description: &'static str) -> Tool {
     // The metadata channel carries the lane's worst case; the per-call result
     // metadata carries the executed operation's exact identity and the
     // per-result sensitivity marker stays authoritative for handling.
-    tool.meta = Some(Meta(Map::from_iter([
+    tool.meta = Some(MetaObject(Map::from_iter([
         (
             "org.cacahuate/risk".to_string(),
             Value::String(risk_name.to_string()),

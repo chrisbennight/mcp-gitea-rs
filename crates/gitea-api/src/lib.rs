@@ -7,14 +7,17 @@ use url::Url;
 
 pub mod catalog;
 mod execute;
+mod packages;
 mod pagination;
 mod token;
 
 pub use execute::{OperationResponse, validate_path_segment};
+pub use packages::{GenericPackageFile, MAX_PACKAGE_PART_CHARACTERS};
 pub use pagination::Pagination;
 pub use token::{
     AccessTokenCreated, AccessTokenMetadata, AccessTokenPage, AccessTokenSelector,
-    CreateAccessToken, TokenLifecycleClient, validate_create_access_token,
+    CreateAccessToken, MAX_TOKEN_RESULTS, TargetAccount, TokenLifecycleClient,
+    validate_create_access_token, validate_target_username,
 };
 
 const API_PREFIX: &str = "api/v1/";
@@ -237,6 +240,35 @@ pub enum CallOutcome {
 }
 
 impl ApiError {
+    /// Whether this failure is a fault in the server's own configuration or
+    /// generated catalog, which no change to the caller's request can fix.
+    ///
+    /// Every other failure either rejects something the caller supplied or
+    /// happened while talking to Gitea, and the caller can act on it.
+    #[must_use]
+    pub const fn is_server_fault(&self) -> bool {
+        match self {
+            Self::InvalidBaseUrl(_)
+            | Self::InvalidToken
+            | Self::InvalidTokenCredentials
+            | Self::ClientBuild(_)
+            | Self::InvalidOperation
+            | Self::UnsupportedOperation => true,
+            Self::InvalidAccessTokenInput(_)
+            | Self::InvalidArguments(_)
+            | Self::InvalidHeader
+            | Self::InvalidUpload
+            | Self::Transport(_)
+            | Self::Upstream { .. }
+            | Self::InvalidResponse(_)
+            | Self::InvalidJson(_)
+            | Self::InvalidResponseHeader
+            | Self::ResponseTooLarge
+            | Self::InvalidVersion
+            | Self::ResponseNotDelivered { .. } => false,
+        }
+    }
+
     /// Classify what is known about the upstream call this error ended.
     #[must_use]
     pub fn call_outcome(&self) -> CallOutcome {
