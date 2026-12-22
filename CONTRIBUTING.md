@@ -43,10 +43,8 @@ review the result. Preserve operation coverage, sensitivity classification,
 request/response bounds, and explicit outcomes after ambiguous network failures.
 
 Open a PR with the design goal, observable acceptance criteria, and relevant
-validation. Maintainers obtain AERB review and verify current-head CI. You do
-not need access to the maintainer's gateway or paid agent evaluation to
-contribute. The opt-in [evaluation harness](scripts/eval/README.md) spends model
-tokens and is separate from ordinary tests.
+validation. Read the [architecture documents](docs/architecture/README.md) first
+and update them when behavior changes.
 
 Authors are responsible for understanding and testing submitted changes,
 including AI-assisted changes. Be respectful, address technical disagreements

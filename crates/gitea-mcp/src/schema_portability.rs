@@ -388,11 +388,11 @@ mod tests {
     fn normalization_preserves_universal_and_impossible_schemas() {
         let mut universal = Value::Bool(true);
         normalize_schema(&mut universal, Some("properties"), 0);
-        let universal = jsonschema::draft4::new(&universal).expect("universal schema compiles");
+        let universal = crate::compile_schema(&universal).expect("universal schema compiles");
 
         let mut impossible = Value::Bool(false);
         normalize_schema(&mut impossible, Some("properties"), 0);
-        let impossible = jsonschema::draft4::new(&impossible).expect("false schema compiles");
+        let impossible = crate::compile_schema(&impossible).expect("false schema compiles");
 
         for value in [
             Value::Null,
@@ -412,7 +412,7 @@ mod tests {
     fn normalization_preserves_nullable_union_semantics() {
         let mut schema = json!({"type": ["string", "null"], "minLength": 2});
         normalize_schema(&mut schema, Some("properties"), 0);
-        let validator = jsonschema::draft4::new(&schema).expect("nullable schema compiles");
+        let validator = crate::compile_schema(&schema).expect("nullable schema compiles");
 
         assert!(validator.is_valid(&Value::Null));
         assert!(validator.is_valid(&json!("ok")));
@@ -426,14 +426,14 @@ mod tests {
             .tools
             .into_iter()
             .find(|tool| tool.name == crate::lanes::READ_TOOL)
-            .expect("api.read is published");
+            .expect("api_read is published");
         let schema = Value::Object(
             tool.output_schema
-                .expect("api.read has an output schema")
+                .expect("api_read has an output schema")
                 .as_ref()
                 .clone(),
         );
-        let validator = jsonschema::draft4::new(&schema).expect("lane output schema compiles");
+        let validator = crate::compile_schema(&schema).expect("lane output schema compiles");
 
         for data in [
             Value::Null,

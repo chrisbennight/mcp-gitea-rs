@@ -13,9 +13,9 @@ use gitea_api::{
 use rmcp::{
     ErrorData as McpError, RoleServer, ServerHandler,
     model::{
-        CallToolRequestParams, CallToolResult, ContentBlock, Implementation, ListToolsResult, Meta,
-        PaginatedRequestParams, ProtocolVersion, ServerCapabilities, ServerInfo, Tool,
-        ToolAnnotations,
+        CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
+        ListToolsResult, MetaObject, PaginatedRequestParams, ProtocolVersion, ReadResourceResponse,
+        ResultType, ServerCapabilities, ServerConfig, Tool, ToolAnnotations,
     },
     service::RequestContext,
 };
@@ -27,11 +27,13 @@ mod discovery;
 pub mod files;
 mod lanes;
 mod owners;
+pub mod package_upload;
 pub use owners::ResourceOwner;
 mod repository_secret;
 pub mod resources;
 mod schema_portability;
 mod selection;
+mod token_to_secrets;
 
 /// Marks a result whose body carries credential material, so a gateway can act
 /// on it without parsing the payload.
@@ -40,10 +42,17 @@ pub const SENSITIVE_RESULT_META: &str = "org.cacahuate/sensitiveResult";
 /// Metadata key carrying how far a failed call got.
 pub const OUTCOME_META: &str = "org.cacahuate/callOutcome";
 
-pub const SERVER_VERSION_TOOL: &str = "server.version";
-pub const ACCESS_TOKEN_CREATE_TOOL: &str = "access_token.create";
-pub const ACCESS_TOKEN_LIST_TOOL: &str = "access_token.list";
-pub const ACCESS_TOKEN_REVOKE_TOOL: &str = "access_token.revoke";
+/// Metadata key carrying the machine-readable detail of a rejected call, such
+/// as the error code of a refused upload reference.
+pub const ERROR_DETAIL_META: &str = "org.cacahuate/errorDetail";
+
+/// Appended to a failure explanation cut short to fit the reply limit.
+const TRUNCATION_MARKER: &str = " [explanation truncated to fit the reply limit]";
+
+pub const SERVER_VERSION_TOOL: &str = "server_version";
+pub const ACCESS_TOKEN_CREATE_TOOL: &str = "access_token_create";
+pub const ACCESS_TOKEN_LIST_TOOL: &str = "access_token_list";
+pub const ACCESS_TOKEN_REVOKE_TOOL: &str = "access_token_revoke";
 
 /// Orientation sent once at initialisation.
 ///
@@ -51,39 +60,72 @@ pub const ACCESS_TOKEN_REVOKE_TOOL: &str = "access_token.revoke";
 /// part of every prompt prefix, so a value that moves with the pinned
 /// specification would invalidate the cache on each regeneration for no benefit
 /// to the reader. What belongs here is what a caller cannot discover from a
-/// single tool definition.
-pub const SERVER_INSTRUCTIONS: &str = "\
+/// single tool definition. Tool names come from their constants, so the text is
+/// assembled once per process rather than written as a literal.
+#[must_use]
+pub fn server_instructions() -> &'static str {
+    static INSTRUCTIONS: LazyLock<String> = LazyLock::new(|| {
+        format!(
+            "\
 Typed Gitea administration and repository automation, served as a layered \
-surface. Select an operation first, then execute it: `catalog.search` filters \
+surface. Select an operation first, then execute it: `{search}` filters \
 the operation index by keyword, domain, risk, and administrative flag, \
-`catalog.describe` returns one operation's contract including its exact input \
-schema, and the `api.read`, `api.mutate`, `api.destroy`, and `api.admin` \
-lanes execute an operation by tool name or upstream operation id with its \
+`{describe}` returns one operation's contract including its exact input \
+schema, and the `{read}`, `{mutate}`, `{destroy}`, and `{admin}` \
+tools execute an operation by operation name or upstream operation id with its \
 arguments validated against that same schema. Each operation belongs to \
-exactly one lane — its risk class, with administrative operations always on \
-`api.admin` — and a call on the wrong lane is refused naming the right one. \
+exactly one of them — its risk class, with administrative operations always on \
+`{admin}` — and a call on the wrong one is refused naming the right one. \
 There is no raw-request or shell tool, by design.\n\n\
-Lane results carry the executed operation's identity, risk, and \
+Results of those four tools carry the executed operation's identity, risk, and \
 administrative flag in `org.cacahuate/` metadata, and results that mint or \
 return credentials carry an `org.cacahuate/sensitiveResult` marker; treat \
 that marker as authoritative for handling. Oversized successful payloads are \
-not inlined: they become `gitea-response:` handles. Use `result.select` for \
+not inlined: they become `gitea-response:` handles. Use `{select}` for \
 bounded text, literal search, or JSON evidence. `resources/read` preserves whole \
 payload compatibility; capable hosts can use `files/authorizeDownload` to save \
-the original outside model context. A failed generated call reports how far it got in its \
-`outcome` data — only `not_sent` is safe to reissue unchanged. \
-`resources/list` also carries `gitea-catalog:/index`, the line-per-operation \
-index behind `catalog.search`.\n\n\
-`repository.secret.set_from_file` is the governed credential-input path: pass \
+the original outside model context. A call to Gitea that got no usable response \
+is a tool result marked as an error whose `_meta` `org.cacahuate/callOutcome` \
+says how far it got — only `not_sent` is safe to reissue unchanged. An error \
+response from Gitea carries its HTTP `status`, which means the call completed. \
+`resources/list` also carries `{index}`, the line-per-operation \
+index behind `{search}`.\n\n\
+`{secret}` is the governed credential-input path: pass \
 its `data_file` as an MCP file upload, never as inline model-visible text. The \
 uploaded value is bounded, held only in memory, consumed once, and never \
 returned.\n\n\
-Access-token lifecycle operations use a separate credential lane and are \
-exposed as `access_token.create`, `access_token.list`, and \
-`access_token.revoke`. Callers cannot choose or supply upstream credentials.";
+`{package}` publishes one file to Gitea's generic package registry: pass its \
+`data_file` as an MCP file upload too. The file is sent once with the server's \
+own credential; Gitea refuses a file that already exists in that version.\n\n\
+`{bootstrap}` prepares a repository in one call, and `{version}` reports \
+the upstream Gitea version. Access-token lifecycle operations use a separate \
+credential lane and are exposed as `{token_create}`, `{token_list}`, and \
+`{token_revoke}`. Callers cannot supply upstream credentials. \
+`{token_to_secrets}` creates a token for another, non-administrator account \
+and stores it straight into repository Actions secrets without returning it.",
+            search = discovery::SEARCH_TOOL,
+            describe = discovery::DESCRIBE_TOOL,
+            read = lanes::READ_TOOL,
+            mutate = lanes::MUTATE_TOOL,
+            destroy = lanes::DESTROY_TOOL,
+            admin = lanes::ADMIN_TOOL,
+            select = selection::TOOL,
+            index = CATALOG_INDEX_URI,
+            secret = repository_secret::TOOL_NAME,
+            package = package_upload::TOOL_NAME,
+            bootstrap = bootstrap::TOOL_NAME,
+            version = SERVER_VERSION_TOOL,
+            token_create = ACCESS_TOKEN_CREATE_TOOL,
+            token_list = ACCESS_TOKEN_LIST_TOOL,
+            token_revoke = ACCESS_TOKEN_REVOKE_TOOL,
+            token_to_secrets = token_to_secrets::TOOL_NAME,
+        )
+    });
+    &INSTRUCTIONS
+}
 
-/// The lane that executes a catalog operation, named by tool name or upstream
-/// operation id.
+/// The lane that executes a catalog operation, named by operation name or
+/// upstream operation id.
 ///
 /// `None` for anything that is not a catalog operation — a hand-written tool,
 /// a lane, or an unknown name — all of which are called directly or not at
@@ -121,6 +163,14 @@ const RESOURCE_PREVIEW_BYTES: usize = 2 * 1024;
 /// quietly violated.
 pub const MINIMUM_CONTEXT_CEILING_BYTES: usize = 4 * 1024;
 
+/// Largest single result the server stores for later reading, by default.
+///
+/// `result_select` publishes this as the maximum of its offsets and counts. A
+/// library caller may configure a larger per-result limit; `result_select`
+/// then reaches the first part of a larger payload, and the whole payload stays
+/// available through `resources/read` and downloads.
+pub const DEFAULT_MAX_STORED_RESULT_BYTES: usize = 16 * 1024 * 1024;
+
 /// How oversized payloads are bounded and retained.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LargeContentPolicy {
@@ -135,7 +185,7 @@ impl Default for LargeContentPolicy {
         Self {
             context_ceiling_bytes: DEFAULT_CONTEXT_CEILING_BYTES,
             limits: resources::ResourceLimits {
-                max_object_bytes: 16 * 1024 * 1024,
+                max_object_bytes: DEFAULT_MAX_STORED_RESULT_BYTES,
                 max_total_bytes: 64 * 1024 * 1024,
                 time_to_live: std::time::Duration::from_mins(15),
             },
@@ -155,6 +205,10 @@ pub struct GiteaMcp {
     owners: Arc<owners::OwnerStores>,
     files: Option<Arc<files::FilePlane>>,
     execution_slots: Arc<tokio::sync::Semaphore>,
+    /// The verified caller of the current request, recorded in the audit
+    /// event of a delegated token. `None` when the transport established no
+    /// identity.
+    caller: Option<ResourceOwner>,
 }
 
 impl GiteaMcp {
@@ -166,7 +220,10 @@ impl GiteaMcp {
         Self::with_large_content_policy(client, token_client, LargeContentPolicy::default())
     }
 
-    /// A transport session under the same authenticated identity boundary.
+    /// The handler for one transport session, or for one request under
+    /// protocol 2026-07-28, which has no sessions. Under that revision this
+    /// runs on every request, so it must only clone shared handles; anything
+    /// that must outlive a request belongs to the authenticated caller.
     /// Retained payloads survive session closure until expiry or eviction.
     #[must_use]
     pub fn new_session(&self) -> Self {
@@ -184,7 +241,7 @@ impl GiteaMcp {
     }
 
     fn for_owner(&self, owner: ResourceOwner) -> Result<Self, McpError> {
-        let store = self.owners.get(owner).ok_or_else(|| {
+        let store = self.owners.get(owner.clone()).ok_or_else(|| {
             McpError::internal_error(
                 "Retained-result identity capacity is busy; no upstream request was sent",
                 Some(json!({"code":"gitea_identity_capacity", "outcome":"not_sent"})),
@@ -192,6 +249,7 @@ impl GiteaMcp {
         })?;
         Ok(Self {
             store,
+            caller: Some(owner),
             ..self.clone()
         })
     }
@@ -223,6 +281,7 @@ impl GiteaMcp {
             budget,
             files: None,
             execution_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+            caller: None,
         }
     }
 
@@ -282,7 +341,7 @@ impl GiteaMcp {
     fn bound_response(
         &self,
         response: &gitea_api::OperationResponse,
-        meta: Option<&Meta>,
+        meta: Option<&MetaObject>,
         declared: Option<&str>,
     ) -> Result<CallToolResult, McpError> {
         let encode_failed = || McpError::internal_error("failed to encode Gitea result", None);
@@ -405,7 +464,7 @@ impl GiteaMcp {
         let mut inline = CallToolResult::structured(value.clone());
         inline.is_error = Some(false);
         if sensitive {
-            inline.meta = Some(Meta(Map::from_iter([(
+            inline.meta = Some(MetaObject(Map::from_iter([(
                 SENSITIVE_RESULT_META.to_string(),
                 Value::Bool(true),
             )])));
@@ -463,7 +522,7 @@ impl GiteaMcp {
         let stored = self
             .store
             .read(uri)
-            .ok_or_else(|| McpError::resource_not_found(missing_resource_message(uri), None))?;
+            .ok_or_else(|| McpError::resource_not_found(MISSING_RESOURCE_MESSAGE, None))?;
         Ok(rmcp::model::ReadResourceResult::new(vec![
             resource_contents(stored),
         ]))
@@ -489,7 +548,7 @@ impl GiteaMcp {
                 .with_description(format!("payload from {}", stored.operation_id))
                 .with_mime_type(stored.content_type);
             if stored.sensitive {
-                resource.meta = Some(Meta(Map::from_iter([(
+                resource.meta = Some(MetaObject(Map::from_iter([(
                     SENSITIVE_RESULT_META.to_string(),
                     Value::Bool(true),
                 )])));
@@ -497,9 +556,12 @@ impl GiteaMcp {
             resource
         }));
         rmcp::model::ListResourcesResult {
+            result_type: Some(ResultType::COMPLETE),
             resources,
             next_cursor,
             meta: None,
+            ttl_ms: None,
+            cache_scope: None,
         }
     }
 
@@ -511,11 +573,13 @@ impl GiteaMcp {
     #[must_use]
     pub fn list_tools_payload() -> ListToolsResult {
         static TOOLS: LazyLock<ListToolsResult> = LazyLock::new(|| {
-            let mut tools = Vec::with_capacity(13);
+            let mut tools = Vec::with_capacity(15);
             tools.push(server_version_tool());
             tools.extend(access_token_tools());
+            tools.push(token_to_secrets::tool());
             tools.push(bootstrap::tool());
             tools.push(repository_secret::tool());
+            tools.push(package_upload::tool());
             tools.push(selection::tool());
             tools.extend(discovery::tools());
             tools.extend(lanes::tools());
@@ -523,26 +587,52 @@ impl GiteaMcp {
                 .into_iter()
                 .map(schema_portability::normalize_tool)
                 .collect();
-            ListToolsResult {
-                tools,
-                next_cursor: None,
-                meta: None,
-            }
+            ListToolsResult::with_all_items(tools)
         });
         TOOLS.clone()
     }
 
     /// Dispatch one registered tool.
     ///
+    /// A failure the caller can correct is a tool result marked `is_error`,
+    /// because MCP clients should show those to the model, while they only may
+    /// show protocol errors. That covers rejected arguments and failed calls to
+    /// Gitea. Only an unknown tool, a busy server, and a fault in the server's
+    /// own configuration remain protocol errors.
+    ///
     /// # Errors
     ///
-    /// Returns an MCP error for an unknown tool, invalid arguments, or failed
-    /// upstream operation.
+    /// Returns an MCP error for an unknown tool, a busy server, or a server
+    /// fault the caller cannot correct.
     pub async fn invoke_tool(
         &self,
-        params: CallToolRequestParams,
+        mut params: CallToolRequestParams,
     ) -> Result<CallToolResult, McpError> {
         let _permit = self.execution_permit()?;
+        if !is_published_tool(&params.name) {
+            return Err(unknown_tool(&params.name));
+        }
+        if let Some(arguments) = params.arguments.as_mut() {
+            rewrite_whole_numbers(arguments);
+        }
+        match self.run_tool(params).await {
+            Ok(result) => Ok(result),
+            Err(error) if is_caller_rejection(&error) => Ok(self.failure_result(
+                &error.message,
+                "",
+                error.data.map(|data| {
+                    MetaObject(Map::from_iter([(ERROR_DETAIL_META.to_string(), data)]))
+                }),
+            )),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Run a published tool. An error with code `INVALID_PARAMS` or
+    /// `RESOURCE_NOT_FOUND` means the caller's arguments were refused, and is
+    /// delivered as a tool result by [`Self::invoke_tool`]; a server fault must
+    /// use another code.
+    async fn run_tool(&self, params: CallToolRequestParams) -> Result<CallToolResult, McpError> {
         if params.name == selection::TOOL {
             return self.selection_result(params.arguments);
         }
@@ -553,14 +643,14 @@ impl GiteaMcp {
                 .is_some_and(|arguments| !arguments.is_empty())
             {
                 return Err(McpError::invalid_params(
-                    "server.version does not accept arguments",
+                    format!("{SERVER_VERSION_TOOL} does not accept arguments"),
                     None,
                 ));
             }
             let result = self.client.version().await;
             let result = match result {
                 Ok(version) => version,
-                Err(error) => return upstream_failure(&error),
+                Err(error) => return upstream_failure(self, &error),
             };
             return self.bound_value(
                 SERVER_VERSION_TOOL,
@@ -569,7 +659,10 @@ impl GiteaMcp {
             );
         }
         if params.name == ACCESS_TOKEN_CREATE_TOOL {
-            let arguments = parse_arguments::<CreateTokenArguments>(params.arguments)?;
+            let arguments = parse_arguments::<CreateTokenArguments>(
+                ACCESS_TOKEN_CREATE_TOOL,
+                params.arguments,
+            )?;
             let token = match self
                 .token_client()?
                 .create(&CreateAccessToken {
@@ -579,30 +672,32 @@ impl GiteaMcp {
                 .await
             {
                 Ok(token) => token,
-                Err(error) => return upstream_failure(&error),
+                Err(error) => return upstream_failure(self, &error),
             };
             let token = serde_json::to_value(token)
                 .map_err(|_| McpError::internal_error("failed to encode token result", None))?;
             return self.bound_value(ACCESS_TOKEN_CREATE_TOOL, &token, true);
         }
         if params.name == ACCESS_TOKEN_LIST_TOOL {
-            let arguments = parse_arguments::<ListTokenArguments>(params.arguments)?;
+            let arguments = ListTokenArguments::parse(params.arguments)?;
             let tokens = match self
                 .token_client()?
                 .list_page(arguments.page, arguments.limit)
                 .await
             {
                 Ok(tokens) => tokens,
-                Err(error) => return upstream_failure(&error),
+                Err(error) => return upstream_failure(self, &error),
             };
             return self.bound_value(ACCESS_TOKEN_LIST_TOOL, &json!(tokens), false);
         }
         if params.name == ACCESS_TOKEN_REVOKE_TOOL {
-            RevokeTokenArguments::reject_null_selectors(params.arguments.as_ref())?;
-            let arguments = parse_arguments::<RevokeTokenArguments>(params.arguments)?;
+            let arguments = parse_arguments::<RevokeTokenArguments>(
+                ACCESS_TOKEN_REVOKE_TOOL,
+                params.arguments,
+            )?;
             let selector = arguments.into_selector()?;
             if let Err(error) = self.token_client()?.revoke(&selector).await {
-                return upstream_failure(&error);
+                return upstream_failure(self, &error);
             }
             return self.bound_value(ACCESS_TOKEN_REVOKE_TOOL, &json!({ "revoked": true }), false);
         }
@@ -615,31 +710,52 @@ impl GiteaMcp {
         if params.name == repository_secret::TOOL_NAME {
             return self.repository_secret_result(params.arguments).await;
         }
+        if params.name == token_to_secrets::TOOL_NAME {
+            return self.token_to_secrets_result(params.arguments).await;
+        }
+        if params.name == package_upload::TOOL_NAME {
+            return self.package_upload_result(params.arguments).await;
+        }
 
         if let Some(lane) = lanes::Lane::from_tool_name(&params.name) {
             return self.lane_result(lane, params).await;
         }
+        Err(McpError::internal_error(
+            "published tool has no handler; no upstream request was sent",
+            None,
+        ))
+    }
 
-        // A catalog operation is executed through its lane, never as a tool of
-        // its own. Accepting the operation name here as well would leave lane
-        // routing bypassable, so the name is refused — but it is refused with
-        // the lane to call, because a caller holding a name from an older
-        // surface deserves the one-line migration rather than a bare miss.
-        if let Some(operation) = exposed_operation(&params.name) {
-            let lane = lanes::lane_of(operation);
-            return Err(McpError::invalid_params(
-                format!(
-                    "{} is a catalog operation, not a tool; call {} with operation_id {}",
-                    params.name,
-                    lane.tool_name(),
-                    operation.tool_name
-                ),
-                None,
-            ));
+    /// A failed call delivered as a tool result the model can read.
+    ///
+    /// It carries no `structuredContent`, because each tool's declared output
+    /// schema describes a successful result and a failure is not one. The
+    /// explanation is held to the reply limit like every other result: only
+    /// `message` is shortened, so `guidance`, which says whether the call may be
+    /// reissued, always survives.
+    fn failure_result(
+        &self,
+        message: &str,
+        guidance: &str,
+        meta: Option<MetaObject>,
+    ) -> CallToolResult {
+        let mut result =
+            CallToolResult::error(vec![ContentBlock::text(format!("{message}{guidance}"))]);
+        result.meta = meta;
+        let excess = measured_len(&result).saturating_sub(self.policy.context_ceiling_bytes);
+        if excess > 0 {
+            let mut keep = message
+                .len()
+                .saturating_sub(excess + TRUNCATION_MARKER.len());
+            while !message.is_char_boundary(keep) {
+                keep -= 1;
+            }
+            result.content = vec![ContentBlock::text(format!(
+                "{}{TRUNCATION_MARKER}{guidance}",
+                &message[..keep]
+            ))];
         }
-        Err(McpError::method_not_found::<
-            rmcp::model::CallToolRequestMethod,
-        >())
+        result
     }
 
     fn token_client(&self) -> Result<&TokenLifecycleClient, McpError> {
@@ -653,10 +769,10 @@ impl GiteaMcp {
         &self,
         raw_arguments: Option<Map<String, Value>>,
     ) -> Result<CallToolResult, McpError> {
-        let raw_arguments = raw_arguments.unwrap_or_default();
-        bootstrap::validate_input(&raw_arguments)
+        let instance = Value::Object(raw_arguments.unwrap_or_default());
+        bootstrap::validate_input(&instance)
             .map_err(|message| McpError::invalid_params(message, None))?;
-        let arguments = bootstrap::parse(Some(raw_arguments))
+        let arguments = bootstrap::parse(instance)
             .map_err(|message| McpError::invalid_params(message, None))?;
         bootstrap::validate(&arguments)
             .map_err(|message| McpError::invalid_params(message, None))?;
@@ -680,7 +796,10 @@ impl GiteaMcp {
         &self,
         raw_arguments: Option<Map<String, Value>>,
     ) -> Result<CallToolResult, McpError> {
-        let arguments = parse_arguments::<repository_secret::Arguments>(raw_arguments)?;
+        let arguments = parse_arguments::<repository_secret::Arguments>(
+            repository_secret::TOOL_NAME,
+            raw_arguments,
+        )?;
         arguments
             .validate_target()
             .map_err(|message| McpError::invalid_params(message, None))?;
@@ -709,26 +828,310 @@ impl GiteaMcp {
         // Validate the durable target before spending the single-use file
         // reference. The placeholder has the same schema shape as the secret,
         // while keeping the credential out of validation errors.
-        validate_arguments(operation, &operation_arguments)?;
+        let operation_arguments = validate_arguments(operation, operation_arguments)?;
         let files = self.files.as_ref().ok_or_else(|| {
-            McpError::invalid_params("repository secret file uploads are not configured", None)
+            McpError::internal_error("repository secret file uploads are not configured", None)
         })?;
         let secret = files.take_secret(&arguments.data_file).map_err(|error| {
             McpError::invalid_params(error.to_string(), Some(json!({"code": error.code()})))
         })?;
-        let mut response = self
+        let response = self
             .client
             .execute_repository_secret(operation, operation_arguments, secret)
-            .await
-            .map_err(|error| {
-                let mut mapped = map_operation_error(&error);
-                mapped.data = Some(lanes::identity_error_data(operation, mapped.data.take()));
-                mapped
-            })?;
+            .await;
+        let mut response = match response {
+            Ok(response) => response,
+            Err(error) => return gitea_failure(self, &error, Some(operation)),
+        };
         // The workflow contract is status-only. Even an unexpected successful
         // upstream echo must not turn a credential input into output.
         response.data = Value::Null;
         self.operation_result(response, false, None, Some(operation))
+    }
+
+    /// Create a token for another account and write it into repository
+    /// secrets, returning only what happened to each.
+    ///
+    /// Every call leaves exactly one audit event, whether it was refused,
+    /// failed, or stored the token. A call refused by the published schema,
+    /// such as one asking for an `admin` scope, is recorded without its
+    /// arguments, because they were never read.
+    async fn token_to_secrets_result(
+        &self,
+        raw_arguments: Option<Map<String, Value>>,
+    ) -> Result<CallToolResult, McpError> {
+        let mut audit = token_to_secrets::Audit::default();
+        let arguments = match parse_arguments::<token_to_secrets::Arguments>(
+            token_to_secrets::TOOL_NAME,
+            raw_arguments,
+        ) {
+            Ok(arguments) => arguments,
+            Err(error) => {
+                self.audit_delegated_token(None, &audit);
+                return Err(error);
+            }
+        };
+        let result = self.token_to_secrets_run(&arguments, &mut audit).await;
+        self.audit_delegated_token(Some(&arguments), &audit);
+        result
+    }
+
+    /// Everything that can be checked is checked before the token exists:
+    /// arguments, scope policy, every secret target, and the target account.
+    /// Once the token exists it is written to each secret in turn and then
+    /// dropped. If every write was definitely refused, the token is revoked so
+    /// no unused credential is left behind; when any write's outcome is
+    /// unknown the token is kept, because that secret may hold it.
+    async fn token_to_secrets_run(
+        &self,
+        arguments: &token_to_secrets::Arguments,
+        audit: &mut token_to_secrets::Audit,
+    ) -> Result<CallToolResult, McpError> {
+        let (request, operation, targets) = validate_token_to_secrets(arguments)?;
+        audit.event = "not_configured";
+        let token_client = self.token_client()?;
+        audit.event = "account_lookup_failed";
+        let account = match token_client.target_account(&arguments.username).await {
+            Ok(account) => account,
+            // Only a read has run, so unlike a failed token request this is
+            // always safe to repeat.
+            Err(ApiError::InvalidAccessTokenInput(message)) => {
+                return Err(McpError::invalid_params(message, None));
+            }
+            Err(error) => {
+                let mut outcome = outcome_data(error.call_outcome());
+                outcome["safe_to_retry"] = Value::Bool(true);
+                return Ok(self.failure_result(
+                    &format!("reading the target account failed: {error}"),
+                    "; no token was created, so the call can be retried",
+                    Some(MetaObject(Map::from_iter([(
+                        OUTCOME_META.to_string(),
+                        outcome,
+                    )]))),
+                ));
+            }
+        };
+        audit.event = "refused_target";
+        if !account.login.eq_ignore_ascii_case(&arguments.username) {
+            return Err(McpError::invalid_params(
+                "Gitea returned a different account than the one named; no token was created",
+                None,
+            ));
+        }
+        if let Some(reason) = account.ineligibility() {
+            return Err(McpError::invalid_params(
+                format!("{reason}; no token was created"),
+                None,
+            ));
+        }
+        audit.event = "create_failed";
+        let created = match token_client.create_for(&arguments.username, &request).await {
+            Ok(created) => created,
+            Err(error) => {
+                if token_to_secrets::token_may_exist(&error) {
+                    audit.event = "create_outcome_unknown";
+                }
+                return self.token_create_failure(arguments, &error);
+            }
+        };
+        audit.token_id = Some(created.id);
+        let secret_value = zeroize::Zeroizing::new(created.token);
+        let mut outcomes = Vec::with_capacity(targets.len());
+        for (secret, operation_arguments) in arguments.secrets.iter().zip(targets) {
+            let result = self
+                .client
+                .execute_repository_secret(
+                    operation,
+                    operation_arguments,
+                    zeroize::Zeroizing::new(secret_value.to_string()),
+                )
+                .await;
+            let (outcome, status) = token_to_secrets::write_outcome(result);
+            outcomes.push(token_to_secrets::SecretOutcome {
+                owner: secret.owner.clone(),
+                repo: secret.repo.clone(),
+                name: secret.name.clone(),
+                outcome,
+                status,
+            });
+        }
+        drop(secret_value);
+        audit.secrets_stored = outcomes.iter().filter(|o| o.outcome == "stored").count();
+        let revocation = if outcomes.iter().all(|o| o.outcome == "refused") {
+            token_to_secrets::revocation_outcome(
+                token_client
+                    .revoke_for(&arguments.username, &AccessTokenSelector::Id(created.id))
+                    .await,
+            )
+        } else {
+            "not_needed"
+        };
+        let complete = audit.secrets_stored == outcomes.len();
+        audit.event = if complete { "stored" } else { "incomplete" };
+        audit.revocation = revocation;
+        let value = json!({
+            "username": account.login,
+            "token": {"id": created.id, "name": created.name, "scopes": created.scopes},
+            "secrets": outcomes,
+            "revocation": revocation,
+        });
+        let mut response = self.bound_value(token_to_secrets::TOOL_NAME, &value, false)?;
+        response.is_error = Some(!complete);
+        Ok(response)
+    }
+
+    /// Report a failed token creation.
+    ///
+    /// Unless Gitea clearly refused, the token may exist with an unknown ID:
+    /// its reply could not be read, or a proxy failed after forwarding the
+    /// request. It is not revoked by name: by then the name could belong to
+    /// another token, one a workflow already uses. The error names the token
+    /// instead, so a person can check for it and revoke it.
+    fn token_create_failure(
+        &self,
+        arguments: &token_to_secrets::Arguments,
+        error: &ApiError,
+    ) -> Result<CallToolResult, McpError> {
+        if !token_to_secrets::token_may_exist(error) {
+            return upstream_failure(self, error);
+        }
+        // Whatever the status says, whether a token exists is unknown, so the
+        // outcome is reported as unknown rather than settled. The recovery
+        // advice goes in the guidance, which the reply limit never shortens.
+        let meta = MetaObject(Map::from_iter([(
+            OUTCOME_META.to_string(),
+            outcome_data(CallOutcome::Unknown),
+        )]));
+        Ok(self.failure_result(
+            &format!("token creation may have succeeded: {error}"),
+            &format!(
+                "; a token named {:?} may now exist for {:?} with no secret holding it. \
+                 Before revoking a token by that name, confirm no other call created it.",
+                arguments.name, arguments.username
+            ),
+            Some(meta),
+        ))
+    }
+
+    /// Record who asked for a delegated token, for whom, with what authority,
+    /// and how the call ended. The token value is never part of this event.
+    /// A caller is named only when the transport verified one; otherwise the
+    /// event says the caller is unverified rather than leaving it blank.
+    fn audit_delegated_token(
+        &self,
+        arguments: Option<&token_to_secrets::Arguments>,
+        audit: &token_to_secrets::Audit,
+    ) {
+        let (username, token_name, scopes, requested) =
+            arguments.map_or(("", "", String::new(), 0), |arguments| {
+                (
+                    arguments.username.as_str(),
+                    arguments.name.as_str(),
+                    arguments.scopes.join(","),
+                    arguments.secrets.len(),
+                )
+            });
+        let (issuer, subject) = self
+            .caller
+            .as_ref()
+            .map_or(("unverified", "unverified"), |caller| {
+                (caller.issuer(), caller.subject())
+            });
+        tracing::info!(
+            target: "gitea_server::diagnostics",
+            tool = token_to_secrets::TOOL_NAME,
+            event = audit.event,
+            actor_issuer = issuer,
+            actor_subject = subject,
+            target_user = username,
+            token_name,
+            token_id = ?audit.token_id,
+            scopes = %scopes,
+            secrets_requested = requested,
+            secrets_stored = audit.secrets_stored,
+            revocation = audit.revocation,
+            "delegated access token"
+        );
+    }
+
+    async fn package_upload_result(
+        &self,
+        raw_arguments: Option<Map<String, Value>>,
+    ) -> Result<CallToolResult, McpError> {
+        let arguments =
+            parse_arguments::<package_upload::Arguments>(package_upload::TOOL_NAME, raw_arguments)?;
+        // Check the destination before spending the single-use file reference.
+        arguments
+            .target()
+            .validate()
+            .map_err(|message| McpError::invalid_params(message, None))?;
+        let files = self.files.as_ref().ok_or_else(|| {
+            McpError::internal_error(
+                "Package uploads are unavailable: configure GITEA_MCP_FILE_PUBLIC_ORIGIN and \
+                 GITEA_MCP_PACKAGE_STAGING_DIR; no upstream request was sent",
+                None,
+            )
+        })?;
+        let staging = files.package_staging().ok_or_else(|| {
+            McpError::internal_error(
+                "Package uploads are unavailable: configure GITEA_MCP_PACKAGE_STAGING_DIR; \
+                 no upstream request was sent",
+                None,
+            )
+        })?;
+        let send_timeout = staging.send_timeout;
+        let package = files
+            .take_package(&arguments.data_file)
+            .await
+            .map_err(|error| {
+                McpError::invalid_params(error.to_string(), Some(json!({"code": error.code()})))
+            })?;
+        let (size, sha256) = (package.size, package.sha256);
+        // The request owns the staged file until it is finished with it; the
+        // file is then closed, deleted, and its share returned in the
+        // background.
+        let uploaded = self
+            .client
+            .upload_generic_package(&arguments.target(), package.body, size, send_timeout)
+            .await;
+        let status = match uploaded {
+            Ok(status) => status,
+            Err(error) => return self.package_upload_failure(&error),
+        };
+        self.bound_value(
+            package_upload::TOOL_NAME,
+            &json!({
+                "status": status,
+                "owner": arguments.owner,
+                "name": arguments.name,
+                "version": arguments.version,
+                "filename": arguments.filename,
+                "size": size,
+                "sha256": package_upload::hex(&sha256),
+            }),
+            false,
+        )
+    }
+
+    /// Report a failed package upload. When the file may or may not have
+    /// arrived, say how to check, because the upload must not be repeated
+    /// blindly.
+    fn package_upload_failure(&self, error: &ApiError) -> Result<CallToolResult, McpError> {
+        let outcome = error.call_outcome();
+        if error.is_server_fault() || outcome != CallOutcome::Unknown {
+            return gitea_failure(self, error, None);
+        }
+        let fields = Map::from_iter([(OUTCOME_META.to_string(), outcome_data(outcome))]);
+        Ok(self.failure_result(
+            &error.to_string(),
+            &format!(
+                "; {}. To check, call {} with operation_id listPackageFiles, type generic, and \
+                 this owner, name, and version, and compare the file's size and sha256",
+                retry_guidance(outcome),
+                lanes::READ_TOOL
+            ),
+            Some(MetaObject(fields)),
+        ))
     }
 
     /// Execute one catalog operation through a lane: same schema validation,
@@ -739,22 +1142,18 @@ impl GiteaMcp {
         lane: lanes::Lane,
         params: CallToolRequestParams,
     ) -> Result<CallToolResult, McpError> {
-        let arguments = parse_arguments::<lanes::LaneArguments>(params.arguments)?;
+        refuse_misnamed_fields(params.arguments.as_ref(), lanes::MISNAMED_FIELDS)?;
+        let arguments = parse_arguments::<lanes::LaneArguments>(&params.name, params.arguments)?;
         let operation = lanes::resolve(lane, &arguments)?;
-        validate_arguments(operation, &arguments.arguments)?;
+        let operation_arguments = validate_arguments(operation, arguments.arguments)?;
         let response = self
             .client
-            .execute_operation(operation, arguments.arguments)
-            .await
-            .map_err(|error| {
-                // A failed lane call has no result to carry metadata, so the
-                // resolved identity rides in the error data instead — an
-                // outcome of sent_outcome_unknown or completed names an
-                // operation that may have run.
-                let mut mapped = map_operation_error(&error);
-                mapped.data = Some(lanes::identity_error_data(operation, mapped.data.take()));
-                mapped
-            })?;
+            .execute_operation(operation, operation_arguments)
+            .await;
+        let response = match response {
+            Ok(response) => response,
+            Err(error) => return gitea_failure(self, &error, Some(operation)),
+        };
         self.operation_result(
             response,
             operation.secret_result,
@@ -767,20 +1166,12 @@ impl GiteaMcp {
         &self,
         arguments: Option<Map<String, Value>>,
     ) -> Result<CallToolResult, McpError> {
-        if arguments
-            .as_ref()
-            .is_some_and(|arguments| arguments.values().any(Value::is_null))
-        {
-            return Err(McpError::invalid_params(
-                "selection arguments cannot be null",
-                None,
-            ));
-        }
-        let arguments = parse_arguments::<selection::Arguments>(arguments)?;
+        let arguments = parse_arguments::<selection::Arguments>(selection::TOOL, arguments)?;
         arguments.validate()?;
-        let resource = self.store.read(&arguments.uri).ok_or_else(|| {
-            McpError::resource_not_found(missing_resource_message(&arguments.uri), None)
-        })?;
+        let resource = self
+            .store
+            .read(&arguments.uri)
+            .ok_or_else(|| McpError::resource_not_found(MISSING_RESOURCE_MESSAGE, None))?;
         selection::select(&resource, &arguments, self.policy.context_ceiling_bytes)
     }
 
@@ -788,11 +1179,21 @@ impl GiteaMcp {
     /// every other reply.
     fn discovery_result(&self, params: CallToolRequestParams) -> Result<CallToolResult, McpError> {
         if params.name == discovery::SEARCH_TOOL {
-            let arguments = parse_arguments::<discovery::SearchArguments>(params.arguments)?;
+            let arguments = parse_arguments::<discovery::SearchArguments>(
+                discovery::SEARCH_TOOL,
+                params.arguments,
+            )?;
             let value = discovery::search(&arguments, index_entries())?;
             return self.bound_value(discovery::SEARCH_TOOL, &value, false);
         }
-        let arguments = parse_arguments::<discovery::DescribeArguments>(params.arguments)?;
+        refuse_misnamed_fields(
+            params.arguments.as_ref(),
+            discovery::DESCRIBE_MISNAMED_FIELDS,
+        )?;
+        let arguments = parse_arguments::<discovery::DescribeArguments>(
+            discovery::DESCRIBE_TOOL,
+            params.arguments,
+        )?;
         let value = discovery::describe(&arguments, &Self::list_tools_payload().tools)?;
         self.bound_value(discovery::DESCRIBE_TOOL, &value, false)
     }
@@ -812,6 +1213,17 @@ struct ListTokenArguments {
     limit: Option<u32>,
 }
 
+impl ListTokenArguments {
+    /// Read the arguments and refuse a page or limit above its published
+    /// maximum.
+    fn parse(arguments: Option<Map<String, Value>>) -> Result<Self, McpError> {
+        let arguments = parse_arguments::<Self>(ACCESS_TOKEN_LIST_TOOL, arguments)?;
+        TOKEN_PAGE_RANGE.reject_above_maximum("page", arguments.page)?;
+        TOKEN_LIMIT_RANGE.reject_above_maximum("limit", arguments.limit)?;
+        Ok(arguments)
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RevokeTokenArguments {
@@ -820,24 +1232,14 @@ struct RevokeTokenArguments {
 }
 
 impl RevokeTokenArguments {
-    /// Refuse an explicitly null selector before it reads as an absent one.
+    /// Pick the single token the caller named.
     ///
-    /// `null` and an omitted field both deserialize to `None`, so without this
-    /// a call supplying two selectors would execute as a one-selector call and
-    /// revoke a token the caller never meant to single out. The published
-    /// schema types both fields, but nothing validates a hand-written tool's
-    /// arguments against that schema before dispatch, so the rule holds here.
-    fn reject_null_selectors(arguments: Option<&Map<String, Value>>) -> Result<(), McpError> {
-        if arguments.is_some_and(|arguments| arguments.values().any(Value::is_null)) {
-            return Err(McpError::invalid_params(
-                "provide exactly one token id or name",
-                None,
-            ));
-        }
-        Ok(())
-    }
-
+    /// `null` and an omitted field both deserialize to `None`, so a call that
+    /// names two selectors, one of them `null`, would read here as naming one.
+    /// [`parse_arguments`] prevents that: the published schema types both
+    /// fields, and a `null` is refused before the arguments reach this type.
     fn into_selector(self) -> Result<AccessTokenSelector, McpError> {
+        TOKEN_ID_RANGE.reject_above_maximum("id", self.id)?;
         match (self.id, self.name) {
             (Some(id), None) => Ok(AccessTokenSelector::Id(id)),
             (None, Some(name)) => Ok(AccessTokenSelector::Name(name)),
@@ -849,12 +1251,451 @@ impl RevokeTokenArguments {
     }
 }
 
-fn parse_arguments<T>(arguments: Option<Map<String, Value>>) -> Result<T, McpError>
+/// A delegated-token request ready to send: the token request, the secret
+/// operation, and each secret's validated operation arguments.
+type ValidatedTokenToSecrets = (
+    CreateAccessToken,
+    &'static OperationSpec,
+    Vec<Map<String, Value>>,
+);
+
+/// Check everything about a delegated-token request that needs no upstream
+/// call, and build the token request and each secret's operation arguments.
+fn validate_token_to_secrets(
+    arguments: &token_to_secrets::Arguments,
+) -> Result<ValidatedTokenToSecrets, McpError> {
+    arguments
+        .validate()
+        .map_err(|message| McpError::invalid_params(message, None))?;
+    let request = CreateAccessToken {
+        name: arguments.name.clone(),
+        scopes: arguments.scopes.clone(),
+    };
+    gitea_api::validate_create_access_token(&request)
+        .and_then(|()| gitea_api::validate_target_username(&arguments.username))
+        .map_err(|error| match error {
+            ApiError::InvalidAccessTokenInput(message) => McpError::invalid_params(message, None),
+            other => McpError::invalid_params(other.to_string(), None),
+        })?;
+    let operation = gitea_api::catalog::exposed_operation_by_id("updateRepoSecret")
+        .ok_or_else(|| McpError::internal_error("repository secret operation is absent", None))?;
+    let mut targets = Vec::with_capacity(arguments.secrets.len());
+    for secret in &arguments.secrets {
+        for (name, value) in [
+            ("owner", secret.owner.as_str()),
+            ("repo", secret.repo.as_str()),
+            ("secretname", secret.name.as_str()),
+        ] {
+            gitea_api::validate_path_segment(name, value).map_err(|_| {
+                McpError::invalid_params(format!("{name} is not a valid path segment"), None)
+            })?;
+        }
+        // The placeholder has the shape of the secret body, so the whole
+        // request is schema-checked before any token exists.
+        let operation_arguments = Map::from_iter([
+            ("owner".to_owned(), Value::String(secret.owner.clone())),
+            ("repo".to_owned(), Value::String(secret.repo.clone())),
+            ("secretname".to_owned(), Value::String(secret.name.clone())),
+            (
+                "body".to_owned(),
+                json!({"data": "validated-secret-placeholder"}),
+            ),
+        ]);
+        targets.push(validate_arguments(operation, operation_arguments)?);
+    }
+    Ok((request, operation, targets))
+}
+
+/// Refuse commonly misnamed fields and name the published field for each.
+///
+/// Every misnamed field present is reported at once, so one corrected call
+/// succeeds. Only names from `misnamed` are reported, so the message repeats
+/// the server's own vocabulary and never a key the caller invented.
+fn refuse_misnamed_fields(
+    arguments: Option<&Map<String, Value>>,
+    misnamed: &[(&str, &str)],
+) -> Result<(), McpError> {
+    let Some(arguments) = arguments else {
+        return Ok(());
+    };
+    let corrections: Vec<String> = misnamed
+        .iter()
+        .filter(|(field, _)| arguments.contains_key(*field))
+        .map(|(field, published)| format!("`{field}` is not a field; use `{published}`"))
+        .collect();
+    if corrections.is_empty() {
+        return Ok(());
+    }
+    Err(McpError::invalid_params(
+        format!(
+            "arguments do not match the tool schema: {}",
+            corrections.join("; ")
+        ),
+        None,
+    ))
+}
+
+/// Largest integer that every JSON reader holds exactly (2^53 - 1).
+const MAX_EXACT_INTEGER: f64 = 9_007_199_254_740_991.0;
+
+/// Rewrite every whole number written with a fraction or an exponent, such as
+/// `2.0` or `1e3`, as the same integer.
+///
+/// JSON Schema 2020-12 counts `2.0` as an integer, so the schema check accepts
+/// it, but Gitea does not: it refuses `2.0` in a JSON body, and reads it as
+/// `0` in a query or path parameter. The rewrite keeps the value and changes
+/// only how it is written, so the schema check and Gitea agree. A number
+/// beyond 2^53 - 1 is left as written, because its fraction may already have
+/// been lost when it was read.
+fn rewrite_whole_numbers(arguments: &mut Map<String, Value>) {
+    arguments.values_mut().for_each(rewrite_whole_number);
+}
+
+/// Rewrite one value and everything inside it. The recursion is as deep as
+/// the arguments are nested, which the JSON parser already limits.
+fn rewrite_whole_number(value: &mut Value) {
+    match value {
+        Value::Number(number) => {
+            if let Some(whole) = number
+                .as_f64()
+                .filter(|_| number.is_f64())
+                .filter(|value| value.fract() == 0.0 && value.abs() <= MAX_EXACT_INTEGER)
+            {
+                // The bound above makes this conversion exact.
+                #[allow(clippy::cast_possible_truncation)]
+                let whole = whole as i64;
+                *number = whole.into();
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(rewrite_whole_number),
+        Value::Object(members) => members.values_mut().for_each(rewrite_whole_number),
+        Value::Null | Value::Bool(_) | Value::String(_) => {}
+    }
+}
+
+/// Compile an argument schema the way MCP clients read it.
+///
+/// MCP treats a schema that names no version as JSON Schema 2020-12, so every
+/// argument schema is compiled as 2020-12. That version checks `format` only
+/// when asked; it is turned on so that dates and email addresses are still
+/// refused before Gitea is called. Formats the library does not know, such as
+/// Gitea's `int64`, are ignored.
+pub(crate) fn compile_schema(
+    schema: &Value,
+) -> Result<jsonschema::Validator, jsonschema::ValidationError<'static>> {
+    #[cfg(test)]
+    tests::COMPILATIONS_ON_THIS_THREAD.with(|count| count.set(count.get() + 1));
+    jsonschema::draft202012::options()
+        .should_validate_formats(true)
+        .build(schema)
+}
+
+/// Check a hand-written tool's arguments against its published input schema,
+/// then deserialize them.
+///
+/// The schema check comes first so that every refusal is explained the same
+/// way, by location and kind alone, and so that a `null` is refused as the
+/// wrong type rather than read as an omitted field. A deserializer's own
+/// message quotes the offending value, which may be a credential or a whole
+/// comment body, so it is never surfaced; when the deserializer is stricter
+/// than the schema, the refusal is the generic one.
+///
+/// The arguments are read from the owned value, which moves their strings into
+/// `T`; reading from a reference would copy every string, and arguments can be
+/// megabytes long.
+fn parse_arguments<T>(tool: &str, arguments: Option<Map<String, Value>>) -> Result<T, McpError>
 where
     T: for<'de> Deserialize<'de>,
 {
-    serde_json::from_value(Value::Object(arguments.unwrap_or_default()))
+    let instance = Value::Object(arguments.unwrap_or_default());
+    if let Some(reason) = published_schema_violation(tool, &instance) {
+        return Err(McpError::invalid_params(
+            format!("arguments do not match the tool schema{reason}"),
+            None,
+        ));
+    }
+    T::deserialize(instance)
         .map_err(|_| McpError::invalid_params("arguments do not match the tool schema", None))
+}
+
+/// Describe the first way `instance` violates `tool`'s published input schema.
+///
+/// Returns `None` when the tool is not published or the arguments satisfy its
+/// schema.
+fn published_schema_violation(tool: &str, instance: &Value) -> Option<String> {
+    let error = published_validator(tool)?.iter_errors(instance).next()?;
+    Some(describe_schema_error(&error))
+}
+
+/// The compiled validator for `tool`'s published input schema, or `None` when
+/// no tool of that name is published.
+pub(crate) fn published_validator(tool: &str) -> Option<&'static jsonschema::Validator> {
+    // Published schemas are immutable per build, so each compiles once, on
+    // first use. A schema that does not compile is a defect in this build, not
+    // a caller error, and skipping it would silently drop the check that keeps
+    // a `null` from reading as an omitted field, so the call panics instead.
+    // A test compiles every published schema, so such a build fails CI.
+    static VALIDATORS: LazyLock<std::collections::HashMap<String, jsonschema::Validator>> =
+        LazyLock::new(|| {
+            GiteaMcp::list_tools_payload()
+                .tools
+                .iter()
+                .map(|published| {
+                    let schema = Value::Object(published.input_schema.as_ref().clone());
+                    let validator =
+                        compile_schema(&schema).expect("every published input schema compiles");
+                    (published.name.to_string(), validator)
+                })
+                .collect()
+        });
+    VALIDATORS.get(tool)
+}
+
+/// Explain a schema violation by its location and kind, never by its value.
+///
+/// The result is a suffix for a sentence that already says the arguments do not
+/// match: an empty location yields no `at` clause. Expected and received JSON
+/// types, required and unexpected property names, and the violated keyword are
+/// reported; the offending value is not, because it may be sensitive.
+pub(crate) fn describe_schema_error(error: &jsonschema::ValidationError<'_>) -> String {
+    let mut message = match schema_named_location(error) {
+        Some(location) if !location.is_empty() => format!(" at {location}"),
+        _ => String::new(),
+    };
+    match error.kind() {
+        jsonschema::error::ValidationErrorKind::Type { kind } => {
+            let expected: Vec<jsonschema::JsonType> = match kind {
+                jsonschema::error::TypeKind::Single(single) => vec![*single],
+                jsonschema::error::TypeKind::Multiple(set) => set.iter().collect(),
+            };
+            let expected_names: Vec<&str> = expected.iter().map(|kind| kind.as_str()).collect();
+            let received = error.instance();
+            let _ = write!(
+                message,
+                ": expected {}, received {}",
+                expected_names.join(" or "),
+                json_type_name(received)
+            );
+            let wants_container = expected.iter().any(|kind| {
+                matches!(
+                    kind,
+                    jsonschema::JsonType::Object | jsonschema::JsonType::Array
+                )
+            });
+            if let (true, Value::String(text)) = (wants_container, received.as_ref()) {
+                message.push_str(&describe_encoded_string(text, &expected));
+            }
+        }
+        jsonschema::error::ValidationErrorKind::Required { property } => {
+            if let Value::String(property) = property {
+                let _ = write!(message, ": missing required property `{property}`");
+            } else {
+                message.push_str(": missing a required property");
+            }
+        }
+        jsonschema::error::ValidationErrorKind::AdditionalProperties { unexpected } => {
+            // A property name is caller data and may itself be a misplaced
+            // credential, so only the count is reported.
+            let _ = write!(
+                message,
+                ": {} {} not in the schema",
+                unexpected.len(),
+                if unexpected.len() == 1 {
+                    "property is"
+                } else {
+                    "properties are"
+                }
+            );
+        }
+        _ => {
+            if let Some(keyword) = error
+                .schema_path()
+                .as_str()
+                .rsplit('/')
+                .next()
+                .filter(|keyword| !keyword.is_empty())
+            {
+                let _ = write!(message, ": violates `{keyword}`");
+            }
+        }
+    }
+    message
+}
+
+/// The failing location with every caller-chosen key replaced by `*`.
+///
+/// A property name the schema does not declare (a map key admitted by
+/// `additionalProperties` or `patternProperties`) is caller data and may be a
+/// misplaced credential. Each step of the evaluation path that descends into
+/// the instance is classified, and the instance path is rendered against those
+/// steps: declared names and array indexes are kept, caller keys are masked.
+/// Returns `None` when the two paths cannot be aligned, so that a location is
+/// omitted rather than risked.
+fn schema_named_location(error: &jsonschema::ValidationError<'_>) -> Option<String> {
+    let schema: Vec<String> = error
+        .evaluation_path()
+        .iter()
+        .map(|segment| segment.to_string())
+        .collect();
+    // The final segment is the failing keyword itself, evaluated at the
+    // instance location rather than descending below it.
+    let schema = schema.split_last().map_or(&[][..], |(_, rest)| rest);
+    let mut declared = Vec::new();
+    let mut position = 0;
+    while position < schema.len() {
+        // A declared property name is skipped so that a name spelled like a
+        // keyword is not read as one. Any other schema text that resembles a
+        // keyword can only add a step, which fails the length check below.
+        match schema[position].as_str() {
+            "properties" => {
+                declared.push(true);
+                position += 1;
+            }
+            "items" | "prefixItems" | "additionalItems" | "unevaluatedItems" | "contains" => {
+                declared.push(true);
+            }
+            "additionalProperties" | "unevaluatedProperties" | "patternProperties" => {
+                declared.push(false);
+            }
+            _ => {}
+        }
+        position += 1;
+    }
+    let instance: Vec<String> = error
+        .instance_path()
+        .iter()
+        .map(|segment| segment.to_string())
+        .collect();
+    if instance.len() != declared.len() {
+        return None;
+    }
+    Some(
+        instance
+            .iter()
+            .zip(declared)
+            .map(|(segment, declared)| {
+                if declared {
+                    format!("/{segment}")
+                } else {
+                    "/*".to_string()
+                }
+            })
+            .collect(),
+    )
+}
+
+/// Say whether a string that should have been an object or array holds JSON.
+///
+/// This separates a client that JSON-encoded a valid value twice from one that
+/// produced malformed JSON. A parser error names only the failure and its
+/// position, so it is safe to repeat.
+fn describe_encoded_string(text: &str, expected: &[jsonschema::JsonType]) -> String {
+    match serde_json::from_str::<Value>(text) {
+        Ok(decoded) => {
+            let decoded_type = json_type_name(&decoded);
+            let acceptable = expected.iter().any(|kind| kind.as_str() == decoded_type);
+            if acceptable {
+                format!(
+                    "; the string contains a JSON-encoded {decoded_type}, so send that \
+                     {decoded_type} itself instead of a string"
+                )
+            } else {
+                format!(
+                    "; the string contains a JSON-encoded {decoded_type}, which is not accepted either"
+                )
+            }
+        }
+        Err(error) => format!("; the string is not valid JSON either ({error})"),
+    }
+}
+
+fn json_type_name(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+/// Whether `name` is one of the tools this server publishes.
+fn is_published_tool(name: &str) -> bool {
+    static NAMES: LazyLock<std::collections::HashSet<String>> = LazyLock::new(|| {
+        GiteaMcp::list_tools_payload()
+            .tools
+            .into_iter()
+            .map(|tool| tool.name.into_owned())
+            .collect()
+    });
+    NAMES.contains(name)
+}
+
+/// Refuse a tool name this server does not publish.
+///
+/// An unknown tool stays a protocol error, as MCP requires, with the invalid
+/// params code the specification and the MCP SDKs use for it. Method not found
+/// would claim that `tools/call` itself is missing. The message does not repeat
+/// the name, which is caller-chosen text.
+///
+/// A catalog operation is executed through its API tool, never as a tool of
+/// its own; accepting the operation name here as well would leave that routing
+/// bypassable. It is refused with the API tool to call, because a caller holding
+/// an operation name deserves the one-line correction rather than a bare miss.
+fn unknown_tool(name: &str) -> McpError {
+    if let Some(operation) = exposed_operation(name) {
+        let lane = lanes::lane_of(operation);
+        return McpError::invalid_params(
+            format!(
+                "{} is a catalog operation, not a tool; call {} with operation_id {}",
+                operation.tool_name,
+                lane.tool_name(),
+                operation.tool_name
+            ),
+            None,
+        );
+    }
+    McpError::invalid_params("unknown tool; tools/list names the published tools", None)
+}
+
+/// Whether a published tool's error refuses the caller's arguments rather than
+/// reporting a server fault.
+fn is_caller_rejection(error: &McpError) -> bool {
+    error.code == rmcp::model::ErrorCode::INVALID_PARAMS
+        || error.code == rmcp::model::ErrorCode::RESOURCE_NOT_FOUND
+}
+
+/// Report a failed Gitea call as a tool result, or as a protocol error when it
+/// is a fault in the server's own configuration that the caller cannot fix.
+///
+/// The text leads with whether the operation happened. The same fact is in
+/// `_meta` under [`OUTCOME_META`], beside the operation's identity when there
+/// is one, so a caller can tell a safe retry from a dangerous one without
+/// parsing prose.
+fn gitea_failure(
+    mcp: &GiteaMcp,
+    error: &ApiError,
+    operation: Option<&OperationSpec>,
+) -> Result<CallToolResult, McpError> {
+    if error.is_server_fault() {
+        let mut mapped = map_operation_error(error);
+        if let Some(operation) = operation {
+            mapped.data = Some(lanes::identity_error_data(operation, mapped.data.take()));
+        }
+        return Err(mapped);
+    }
+    let outcome = error.call_outcome();
+    let fields = Map::from_iter([(OUTCOME_META.to_string(), outcome_data(outcome))]);
+    let meta = match operation {
+        Some(operation) => lanes::identity_meta(operation, Some(MetaObject(fields))),
+        None => MetaObject(fields),
+    };
+    Ok(mcp.failure_result(
+        &error.to_string(),
+        &format!("; {}", retry_guidance(outcome)),
+        Some(meta),
+    ))
 }
 
 /// Report a failed generated operation with what is known about its outcome.
@@ -905,35 +1746,14 @@ fn outcome_data(outcome: CallOutcome) -> Value {
 /// Report a failed hand-written call.
 ///
 /// Gitea refusing a call is not this server malfunctioning, so a refusal is a
-/// tool result marked `is_error` — the same shape the generated lane produces —
-/// rather than a protocol error. A protocol error says the request could not be
-/// processed at all, which sends a caller looking for a fault in the wrong
-/// place and hides a status that was perfectly well delivered.
-///
-/// Bad input stays a protocol error: the call was never valid to make.
-///
-/// The result carries no `structuredContent`, because the tool's declared
-/// output schema describes a token or a token list and a refusal is neither.
-fn upstream_failure(error: &ApiError) -> Result<CallToolResult, McpError> {
+/// tool result marked `is_error`, the same form the generated lanes produce.
+/// Invalid token input is refused as an argument error, which
+/// [`GiteaMcp::invoke_tool`] also delivers as a tool result.
+fn upstream_failure(mcp: &GiteaMcp, error: &ApiError) -> Result<CallToolResult, McpError> {
     if let ApiError::InvalidAccessTokenInput(message) = error {
         return Err(McpError::invalid_params((*message).to_string(), None));
     }
-    let outcome = error.call_outcome();
-    if outcome == CallOutcome::NotSent && !matches!(error, ApiError::Upstream { .. }) {
-        // Nothing reached Gitea and nothing is wrong upstream: a configuration
-        // or construction fault the caller cannot act on as a tool result.
-        return Err(map_operation_error(error));
-    }
-    let mut result = CallToolResult::error(vec![ContentBlock::text(format!(
-        "{error}; {}",
-        retry_guidance(outcome)
-    ))]);
-    result.is_error = Some(true);
-    result.meta = Some(Meta(Map::from_iter([(
-        OUTCOME_META.to_string(),
-        outcome_data(outcome),
-    )])));
-    Ok(result)
+    gitea_failure(mcp, error, None)
 }
 
 /// The payload an oversized response would have inlined, plus its media type.
@@ -1035,22 +1855,22 @@ fn text_preview(data: &Value, payload: &[u8]) -> Option<String> {
 /// is sensitive, plus the executed operation's identity when the call arrived
 /// through a lane. Built before any measurement so nothing rides outside the
 /// ceiling.
-fn result_meta(sensitive: bool, identity: Option<&OperationSpec>) -> Option<Meta> {
+fn result_meta(sensitive: bool, identity: Option<&OperationSpec>) -> Option<MetaObject> {
     let mut fields = Map::new();
     if sensitive {
         fields.insert(SENSITIVE_RESULT_META.to_string(), Value::Bool(true));
     }
     if let Some(operation) = identity {
-        return Some(lanes::identity_meta(operation, Some(Meta(fields))));
+        return Some(lanes::identity_meta(operation, Some(MetaObject(fields))));
     }
     if fields.is_empty() {
         return None;
     }
-    Some(Meta(fields))
+    Some(MetaObject(fields))
 }
 
 /// Whether metadata carries the sensitivity marker.
-fn meta_is_sensitive(meta: Option<&Meta>) -> bool {
+fn meta_is_sensitive(meta: Option<&MetaObject>) -> bool {
     meta.and_then(|meta| meta.0.get(SENSITIVE_RESULT_META))
         .and_then(Value::as_bool)
         .unwrap_or(false)
@@ -1093,7 +1913,7 @@ fn fit_reply_to_ceiling(
     mut summary: Value,
     link: Option<&rmcp::model::Resource>,
     preview: Option<String>,
-    meta: Option<&Meta>,
+    meta: Option<&MetaObject>,
     ceiling: usize,
 ) -> CallToolResult {
     // Every field the caller will actually receive is present before anything is
@@ -1175,7 +1995,7 @@ fn fit_reply_to_ceiling(
 /// A line-per-operation index of the exposed catalog.
 ///
 /// Served as a resource that costs nothing until it is asked for, and mirrored
-/// by `catalog.search`, which filters the same rows, and `catalog.describe`,
+/// by `catalog_search`, which filters the same rows, and `catalog_describe`,
 /// which expands one of them. All three derive from the registry; deprecated
 /// operations appear in none of them, though exact-name describe and dispatch
 /// still answer for one.
@@ -1186,12 +2006,12 @@ fn fit_reply_to_ceiling(
 fn catalog_index() -> String {
     static INDEX: LazyLock<String> = LazyLock::new(|| {
         let mut lines = String::with_capacity(64 * 1024);
-        lines.push_str("# tool\trisk\tdomain\trequired\tsummary\n");
+        lines.push_str("# name\trisk\tdomain\trequired\tsummary\n");
         for entry in index_entries() {
             let _ = writeln!(
                 lines,
                 "{}\t{}\t{}\t{}\t{}",
-                entry.tool, entry.risk, entry.domain, entry.required, entry.summary,
+                entry.name, entry.risk, entry.domain, entry.required, entry.summary,
             );
         }
         lines
@@ -1200,7 +2020,8 @@ fn catalog_index() -> String {
 }
 
 pub(crate) struct IndexEntry {
-    pub(crate) tool: String,
+    /// Operation name for a catalog operation, tool name for a published tool.
+    pub(crate) name: String,
     pub(crate) risk: &'static str,
     pub(crate) domain: String,
     pub(crate) required: String,
@@ -1217,7 +2038,7 @@ pub(crate) struct IndexEntry {
 ///
 /// Risk and required arguments come from the published `Tool` — its annotations
 /// and its input schema — rather than from a table maintained beside it. A
-/// hand-maintained table drifts silently: it labelled `repository.bootstrap` a
+/// hand-maintained table drifts silently: it labelled `repository_bootstrap` a
 /// mutation while the tool it describes is annotated destructive, and omitted
 /// required arguments that the schema demands. Deriving from the same object a
 /// caller receives makes that disagreement impossible rather than merely
@@ -1273,6 +2094,30 @@ pub(crate) fn index_entries() -> &'static [IndexEntry] {
     &ENTRIES
 }
 
+/// The search domain of a published tool. Stated per tool because tool names
+/// carry no domain separator; a catalog operation's domain is the part of its
+/// name before the dot.
+///
+/// # Panics
+///
+/// Panics for a name that is not a published tool. Every published tool is
+/// listed here, which a test checks against the registry.
+pub(crate) fn hand_written_domain(tool: &str) -> &'static str {
+    match tool {
+        SERVER_VERSION_TOOL => "server",
+        ACCESS_TOKEN_CREATE_TOOL
+        | ACCESS_TOKEN_LIST_TOOL
+        | ACCESS_TOKEN_REVOKE_TOOL
+        | token_to_secrets::TOOL_NAME => "access_token",
+        bootstrap::TOOL_NAME | repository_secret::TOOL_NAME => "repository",
+        package_upload::TOOL_NAME => "package",
+        selection::TOOL => "result",
+        discovery::SEARCH_TOOL | discovery::DESCRIBE_TOOL => "catalog",
+        lanes::READ_TOOL | lanes::MUTATE_TOOL | lanes::DESTROY_TOOL | lanes::ADMIN_TOOL => "api",
+        other => panic!("{other} is not a published tool"),
+    }
+}
+
 fn build_index_entries() -> Vec<IndexEntry> {
     // Two sources, one rule: each row is derived from the object that defines
     // it. A published tool describes itself through its annotations, schema,
@@ -1317,12 +2162,10 @@ fn build_index_entries() -> Vec<IndexEntry> {
                     .map(str::to_string),
                 administrative: meta_bool("org.cacahuate/administrative"),
                 sensitive: meta_bool(SENSITIVE_RESULT_META),
-                domain: name
-                    .split_once('.')
-                    .map_or_else(|| "server".to_string(), |(domain, _)| domain.to_string()),
+                domain: hand_written_domain(&name).to_string(),
                 required: required_arguments(&tool.input_schema),
                 summary: tool.description.as_deref().unwrap_or_default().to_string(),
-                tool: name,
+                name,
                 risk,
             }
         })
@@ -1347,7 +2190,7 @@ fn build_index_entries() -> Vec<IndexEntry> {
                     .tool_name
                     .split_once('.')
                     .map_or_else(|| "server".to_string(), |(domain, _)| domain.to_string()),
-                tool: operation.tool_name.clone(),
+                name: operation.tool_name.clone(),
                 risk: match operation.risk {
                     OperationRisk::Read => "read",
                     OperationRisk::Mutation => "mutation",
@@ -1368,16 +2211,16 @@ const fn lists_catalog_index(cursor: Option<&str>) -> bool {
     cursor.is_none()
 }
 
-fn missing_resource_message(uri: &str) -> String {
-    format!(
-        "no stored payload at {uri}; retained payloads expire and may be evicted. \
-         Repeating the operation that produced it would repeat any side effect it had."
-    )
-}
+/// The refusal for a URI that names no stored payload. It does not repeat the
+/// URI: `resources/read` sets no length limit of its own, and the caller's
+/// text could be a misplaced credential.
+const MISSING_RESOURCE_MESSAGE: &str = "no stored payload at that URI; retained payloads \
+     expire and may be evicted. Repeating the operation that produced it would repeat any side \
+     effect it had.";
 
 fn resource_contents(stored: resources::StoredResource) -> rmcp::model::ResourceContents {
     let meta = stored.sensitive.then(|| {
-        Meta(Map::from_iter([(
+        MetaObject(Map::from_iter([(
             SENSITIVE_RESULT_META.to_string(),
             Value::Bool(true),
         )]))
@@ -1548,8 +2391,8 @@ fn access_token_list_tool() -> Tool {
         Cow::Borrowed("List access-token metadata without returning token values."),
         Arc::new(json_object_schema(
             json!({
-                "page": {"type": "integer", "minimum": 1},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 100}
+                "page": TOKEN_PAGE_RANGE.schema("Page number, starting at 1."),
+                "limit": TOKEN_LIMIT_RANGE.schema("Tokens per page.")
             }),
             &[],
         )),
@@ -1602,7 +2445,7 @@ fn access_token_revoke_tool() -> Tool {
     // accepted, but that would rename the arguments callers already use.
     let input_schema = json_object_schema(
         json!({
-            "id": {"type": "integer", "minimum": 1},
+            "id": TOKEN_ID_RANGE.schema("Gitea's numeric ID of the token."),
             "name": {
                 "type": "string",
                 "minLength": 1,
@@ -1643,6 +2486,97 @@ pub(crate) fn json_object_schema(properties: Value, required: &[&str]) -> Map<St
     }
     schema
 }
+
+/// The largest integer that every JSON client can send and read exactly:
+/// 2^53 - 1.
+///
+/// RFC 7493 (I-JSON), section 2.2, says a receiver cannot be expected to treat
+/// an integer outside this range as exact, and JavaScript clients cannot. Some
+/// model APIs also refuse a whole tool list when one schema holds a larger
+/// number, so no published bound may exceed this one.
+pub(crate) const MAX_EXACT_JSON_INTEGER: i64 = (1 << 53) - 1;
+
+/// The allowed range of one whole-number argument of a hand-written tool.
+///
+/// The same value builds the published schema and the check in code, so the
+/// two cannot drift apart. The check is needed because arguments are read into
+/// Rust types before anything consults the schema, and these maximums are
+/// lower than the Rust types allow.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct IntegerRange {
+    pub(crate) minimum: i64,
+    pub(crate) maximum: i64,
+}
+
+impl IntegerRange {
+    /// A range. Either end beyond [`MAX_EXACT_JSON_INTEGER`] in size fails to
+    /// compile when the range is a constant.
+    pub(crate) const fn new(minimum: i64, maximum: i64) -> Self {
+        assert!(
+            -MAX_EXACT_JSON_INTEGER <= minimum
+                && minimum <= maximum
+                && maximum <= MAX_EXACT_JSON_INTEGER
+        );
+        Self { minimum, maximum }
+    }
+
+    /// Every integer a JSON client can send exactly, for a field with no
+    /// narrower meaningful limit.
+    pub(crate) const EXACT_JSON: Self = Self::new(-MAX_EXACT_JSON_INTEGER, MAX_EXACT_JSON_INTEGER);
+
+    /// The JSON Schema for this field. The range is also written in the
+    /// description, because some clients remove `minimum` and `maximum` before
+    /// the model sees the schema.
+    pub(crate) fn schema(self, description: &str) -> Value {
+        let range = format!("A whole number from {} to {}.", self.minimum, self.maximum);
+        let description = if description.is_empty() {
+            range
+        } else {
+            format!("{description} {range}")
+        };
+        json!({
+            "type": "integer",
+            "minimum": self.minimum,
+            "maximum": self.maximum,
+            "description": description
+        })
+    }
+
+    /// Refuse a value above the maximum, worded like a published-schema
+    /// violation. The value itself is never quoted.
+    pub(crate) fn reject_above_maximum<T: TryInto<i128>>(
+        self,
+        field: &str,
+        value: Option<T>,
+    ) -> Result<(), McpError> {
+        // Every integer type in use fits in i128; one that did not would be
+        // above any maximum.
+        let above = |value: T| {
+            value
+                .try_into()
+                .map_or(true, |value| value > i128::from(self.maximum))
+        };
+        if value.is_some_and(above) {
+            return Err(McpError::invalid_params(
+                format!("arguments do not match the tool schema at /{field}: violates `maximum`"),
+                None,
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Allowed `page` for `access_token_list`: up to the largest signed 32-bit
+/// number, the smallest integer limit seen among model APIs. Gitea never has
+/// that many pages of tokens.
+const TOKEN_PAGE_RANGE: IntegerRange = IntegerRange::new(1, i32::MAX as i64);
+
+/// Allowed `limit` for `access_token_list`, matching the client's page cap.
+const TOKEN_LIMIT_RANGE: IntegerRange = IntegerRange::new(1, gitea_api::MAX_TOKEN_RESULTS as i64);
+
+/// Allowed `id` for `access_token_revoke`. Gitea stores IDs as signed 64-bit
+/// numbers, but no JSON client can send one above 2^53 - 1 exactly.
+const TOKEN_ID_RANGE: IntegerRange = IntegerRange::new(1, MAX_EXACT_JSON_INTEGER);
 
 /// A hand-written tool's output schema, admitting a displaced reply.
 ///
@@ -1711,8 +2645,8 @@ fn displaced_payload_schema() -> Value {
     })
 }
 
-fn tool_meta(operation_id: &str, risk: &str, sensitive: bool) -> Meta {
-    Meta(Map::from_iter([
+fn tool_meta(operation_id: &str, risk: &str, sensitive: bool) -> MetaObject {
+    MetaObject(Map::from_iter([
         (
             "org.cacahuate/operationId".to_string(),
             Value::String(operation_id.to_string()),
@@ -1729,7 +2663,7 @@ fn tool_meta(operation_id: &str, risk: &str, sensitive: bool) -> Meta {
     ]))
 }
 
-fn token_scopes() -> Vec<String> {
+pub(crate) fn token_scopes() -> Vec<String> {
     let mut scopes = vec!["all".to_string()];
     for access in ["read", "write"] {
         for domain in [
@@ -1771,7 +2705,7 @@ fn server_version_tool() -> Tool {
     tool.output_schema = Some(Arc::new(output_schema));
     // The upstream operation this tool replaces, so discovery resolves the
     // ledger's `getVersion` mapping to it like every other replacement.
-    tool.meta = Some(Meta(Map::from_iter([
+    tool.meta = Some(MetaObject(Map::from_iter([
         (
             "org.cacahuate/operationId".to_string(),
             Value::String("getVersion".to_string()),
@@ -1879,23 +2813,33 @@ pub(crate) fn generated_output_schema() -> Map<String, Value> {
     ])
 }
 
+/// Check an operation's arguments against its generated schema and hand them
+/// back for the request.
+///
+/// The checker reads a JSON value, so the map is moved into one and back out
+/// instead of being cloned: arguments can be megabytes long.
 fn validate_arguments(
     operation: &'static OperationSpec,
-    arguments: &Map<String, Value>,
-) -> Result<(), McpError> {
+    arguments: Map<String, Value>,
+) -> Result<Map<String, Value>, McpError> {
     let validator = operation_validator(operation)?;
-    let instance = Value::Object(arguments.clone());
+    let instance = Value::Object(arguments);
     validator.validate(&instance).map_err(|error| {
-        let path = error.instance_path().as_str();
         McpError::invalid_params(
-            if path.is_empty() {
-                "arguments do not match the generated Gitea schema".to_string()
-            } else {
-                format!("arguments do not match the generated Gitea schema at {path}")
-            },
+            format!(
+                "arguments do not match the generated Gitea schema{}",
+                describe_schema_error(&error)
+            ),
             None,
         )
-    })
+    })?;
+    match instance {
+        Value::Object(arguments) => Ok(arguments),
+        _ => Err(McpError::internal_error(
+            "validated arguments are no longer an object",
+            None,
+        )),
+    }
 }
 
 /// Only generated contracts are cached; validation instances remain request-local.
@@ -1911,22 +2855,20 @@ fn operation_validator(
                 .map(|operation| (operation.operation_id.as_str(), OnceLock::new()))
                 .collect()
         });
-    let invalid = || McpError::internal_error("generated tool schema is invalid", None);
+    let invalid = || McpError::internal_error("generated operation schema is invalid", None);
     let slot = VALIDATORS
         .get(operation.operation_id.as_str())
         .ok_or_else(invalid)?;
     slot.get_or_init(|| {
-        jsonschema::draft4::options()
-            .build(&Value::Object(operation.input_schema.clone()))
-            .map_err(|_| ())
+        compile_schema(&Value::Object(operation.input_schema.clone())).map_err(|_| ())
     })
     .as_ref()
     .map_err(|()| invalid())
 }
 
 impl ServerHandler for GiteaMcp {
-    fn get_info(&self) -> ServerInfo {
-        ServerInfo::new(
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(
             ServerCapabilities::builder()
                 .enable_tools()
                 .enable_resources()
@@ -1937,7 +2879,18 @@ impl ServerHandler for GiteaMcp {
             "mcp-gitea-rs",
             env!("CARGO_PKG_VERSION"),
         ))
-        .with_instructions(SERVER_INSTRUCTIONS)
+        .with_instructions(server_instructions())
+    }
+
+    /// Every protocol version up to and including 2026-07-28.
+    ///
+    /// Versions through 2025-11-25 open with `initialize` and are served in a
+    /// session. 2026-07-28 drops the handshake: each request carries its own
+    /// protocol metadata and is served without a session. The ceiling is
+    /// explicit so that an SDK upgrade cannot start serving a newer revision
+    /// before the server and its client compatibility are verified against it.
+    fn supported_protocol_versions(&self) -> std::borrow::Cow<'static, [ProtocolVersion]> {
+        std::borrow::Cow::Borrowed(ProtocolVersion::known_up_to(&ProtocolVersion::V_2026_07_28))
     }
 
     async fn list_tools(
@@ -1964,16 +2917,21 @@ impl ServerHandler for GiteaMcp {
         &self,
         params: rmcp::model::ReadResourceRequestParams,
         ctx: RequestContext<RoleServer>,
-    ) -> Result<rmcp::model::ReadResourceResult, McpError> {
-        self.for_request(&ctx)?.read_resource_uri(&params.uri)
+    ) -> Result<ReadResourceResponse, McpError> {
+        self.for_request(&ctx)?
+            .read_resource_uri(&params.uri)
+            .map(ReadResourceResponse::from)
     }
 
     async fn call_tool(
         &self,
         params: CallToolRequestParams,
         ctx: RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, McpError> {
-        self.for_request(&ctx)?.invoke_tool(params).await
+    ) -> Result<CallToolResponse, McpError> {
+        self.for_request(&ctx)?
+            .invoke_tool(params)
+            .await
+            .map(CallToolResponse::from)
     }
 
     async fn on_custom_request(
@@ -2034,9 +2992,9 @@ impl ServerHandler for GiteaMcp {
 fn file_authorization_error(error: &files::FileError) -> McpError {
     let data = Some(json!({"code": error.code()}));
     match error {
-        files::FileError::TooManyOutstanding | files::FileError::EntropyUnavailable => {
-            McpError::internal_error(error.to_string(), data)
-        }
+        files::FileError::TooManyOutstanding
+        | files::FileError::StorageFull
+        | files::FileError::EntropyUnavailable => McpError::internal_error(error.to_string(), data),
         _ => McpError::invalid_params(error.to_string(), data),
     }
 }
@@ -2047,6 +3005,40 @@ mod tests {
 
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    thread_local! {
+        /// How many schemas `compile_schema` has compiled on this thread. Tests
+        /// run on many threads at once, so a per-thread count lets one test see
+        /// only its own compilations.
+        pub(crate) static COMPILATIONS_ON_THIS_THREAD: std::cell::Cell<usize> =
+            const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn a_large_argument_reaches_the_request_without_being_copied() {
+        let body = "x".repeat(1024 * 1024);
+        let arguments = Map::from_iter([
+            ("operation_id".to_string(), json!("issue.create_issue")),
+            (
+                "arguments".to_string(),
+                json!({"owner": "alice", "repo": "demo", "body": {"title": "t", "body": body}}),
+            ),
+        ]);
+        // `json!` copies what it embeds, so the address is taken from the
+        // finished arguments, as the server receives them.
+        let address = arguments["arguments"]["body"]["body"]
+            .as_str()
+            .expect("body text")
+            .as_ptr();
+        let parsed =
+            parse_arguments::<lanes::LaneArguments>(lanes::MUTATE_TOOL, Some(arguments)).unwrap();
+        let operation = lanes::resolve(lanes::Lane::Mutate, &parsed).unwrap();
+        let request = validate_arguments(operation, parsed.arguments).unwrap();
+        let Some(Value::String(sent)) = request["body"].get("body") else {
+            panic!("the body text is missing from the request arguments");
+        };
+        assert_eq!(sent.as_ptr(), address, "the body text was copied");
+    }
 
     fn small_policy(ceiling: usize) -> LargeContentPolicy {
         LargeContentPolicy {
@@ -2085,6 +3077,54 @@ mod tests {
             headers: Map::new(),
             pagination: None,
             data,
+        }
+    }
+
+    /// A local address with nothing listening, so a request is refused before
+    /// anything is sent, without depending on name resolution.
+    fn closed_local_url() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
+        let port = listener.local_addr().expect("address").port();
+        drop(listener);
+        format!("http://127.0.0.1:{port}")
+    }
+
+    /// A server whose Gitea address refuses every connection.
+    fn offline_mcp() -> GiteaMcp {
+        test_mcp(Arc::new(
+            GiteaClient::new(&closed_local_url(), "test-token", Duration::from_secs(1))
+                .expect("client"),
+        ))
+    }
+
+    /// The explanation in a failed call delivered as a tool result.
+    ///
+    /// Asserts the delivery form: a tool result marked `is_error`, not a
+    /// protocol error, with no `structuredContent` that a tool's declared output
+    /// schema would have to describe.
+    trait ExpectRejection {
+        fn expect_rejection(self, context: &str) -> String;
+    }
+
+    impl ExpectRejection for Result<CallToolResult, McpError> {
+        fn expect_rejection(self, context: &str) -> String {
+            rejection_text(self, context)
+        }
+    }
+
+    fn rejection_text(outcome: Result<CallToolResult, McpError>, context: &str) -> String {
+        let result = outcome.unwrap_or_else(|error| {
+            panic!("{context}: expected a tool result, got a protocol error: {error:?}")
+        });
+        assert_eq!(result.is_error, Some(true), "{result:?}");
+        assert!(result.structured_content.is_none(), "{result:?}");
+        match result.content.as_slice() {
+            [block] => block
+                .as_text()
+                .expect("the explanation is text")
+                .text
+                .clone(),
+            other => panic!("expected one text block, got {other:?}"),
         }
     }
 
@@ -2165,7 +3205,7 @@ mod tests {
             .tools
             .iter()
             .find(|tool| tool.name == SERVER_VERSION_TOOL)
-            .expect("server.version");
+            .expect("server_version");
         assert_eq!(
             version.input_schema.get("type"),
             Some(&Value::String("object".to_string()))
@@ -2222,22 +3262,24 @@ mod tests {
             .as_object()
             .unwrap()
             .clone();
-        assert!(validate_arguments(operation, &valid).is_ok());
+        assert_eq!(
+            validate_arguments(operation, valid.clone()),
+            Ok(valid.clone())
+        );
         let invalid = json!({"owner":"fixture","repo":"fixture","unexpected":"synthetic-secret"})
             .as_object()
             .unwrap()
             .clone();
-        let error = validate_arguments(operation, &invalid).unwrap_err();
+        let error = validate_arguments(operation, invalid).unwrap_err();
         assert!(!error.to_string().contains("synthetic-secret"));
-        assert!(validate_arguments(operation, &valid).is_ok());
+        assert_eq!(validate_arguments(operation, valid.clone()), Ok(valid));
     }
 
     #[test]
-    fn every_registered_schema_compiles_as_draft_four() {
+    fn every_registered_schema_compiles_as_json_schema_2020_12() {
         let compiles = |name: &str, schema: &Map<String, Value>| {
             let schema = Value::Object(schema.clone());
-            jsonschema::draft4::options()
-                .build(&schema)
+            compile_schema(&schema)
                 .unwrap_or_else(|error| panic!("invalid schema for {name}: {error}"));
         };
 
@@ -2276,8 +3318,270 @@ mod tests {
         let error = test_mcp(client)
             .invoke_tool(request)
             .await
-            .expect_err("unknown arguments must fail");
-        assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+            .expect_rejection("unknown arguments must fail");
+        assert_eq!(error, "server_version does not accept arguments");
+    }
+
+    /// Every integer schema below `schema`, with its JSON Pointer.
+    fn integer_schemas<'a>(schema: &'a Value, at: &str, found: &mut Vec<(String, &'a Value)>) {
+        match schema {
+            Value::Object(object) => {
+                let declares_integer = match object.get("type") {
+                    Some(Value::String(kind)) => kind == "integer",
+                    Some(Value::Array(kinds)) => kinds.contains(&json!("integer")),
+                    _ => false,
+                };
+                if declares_integer {
+                    found.push((at.to_string(), schema));
+                }
+                for (key, child) in object {
+                    integer_schemas(child, &format!("{at}/{key}"), found);
+                }
+            }
+            Value::Array(items) => {
+                for (index, child) in items.iter().enumerate() {
+                    integer_schemas(child, &format!("{at}/{index}"), found);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn every_published_integer_argument_has_both_bounds() {
+        let mut checked = 0;
+        for tool in GiteaMcp::list_tools_payload().tools {
+            let schema = Value::Object(tool.input_schema.as_ref().clone());
+            let mut found = Vec::new();
+            integer_schemas(&schema, "", &mut found);
+            for (at, field) in found {
+                let place = format!("{} input schema at {at}", tool.name);
+                let minimum = field["minimum"]
+                    .as_i64()
+                    .unwrap_or_else(|| panic!("{place} has no minimum"));
+                let maximum = field["maximum"]
+                    .as_i64()
+                    .unwrap_or_else(|| panic!("{place} has no maximum"));
+                for bound in [minimum, maximum] {
+                    assert!(
+                        (-MAX_EXACT_JSON_INTEGER..=MAX_EXACT_JSON_INTEGER).contains(&bound),
+                        "{place} has a bound beyond 2^53 - 1, which some clients cannot read"
+                    );
+                }
+                assert!(minimum <= maximum, "{place} accepts no value");
+                let description = field["description"].as_str().unwrap_or_default();
+                assert!(
+                    description.contains(&format!("A whole number from {minimum} to {maximum}.")),
+                    "{place} must state both bounds in its description"
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked >= 8, "the walk found only {checked} integer fields");
+    }
+
+    #[tokio::test]
+    async fn one_above_each_maximum_is_refused_with_its_location() {
+        let client = Arc::new(
+            GiteaClient::new(
+                "https://gitea.example.test",
+                "test-token",
+                Duration::from_secs(1),
+            )
+            .expect("client"),
+        );
+        let mcp = test_mcp(client);
+        let tools = GiteaMcp::list_tools_payload().tools;
+        let select = json!({"uri": "gitea-response:/missing", "mode": "text"});
+        let search = json!({"uri": "gitea-response:/missing", "mode": "search", "text": "x"});
+        let cases = [
+            (ACCESS_TOKEN_LIST_TOOL, "page", json!({})),
+            (ACCESS_TOKEN_LIST_TOOL, "limit", json!({})),
+            (ACCESS_TOKEN_REVOKE_TOOL, "id", json!({})),
+            (selection::TOOL, "offset", select.clone()),
+            (selection::TOOL, "limit", select),
+            (selection::TOOL, "context_lines", search),
+            (discovery::SEARCH_TOOL, "limit", json!({})),
+            (discovery::SEARCH_TOOL, "offset", json!({})),
+        ];
+        for (name, field, base) in cases {
+            let tool = tools.iter().find(|tool| tool.name == name).expect("tool");
+            let maximum = tool.input_schema["properties"][field]["maximum"]
+                .as_u64()
+                .expect("published maximum");
+            let expected =
+                format!("arguments do not match the tool schema at /{field}: violates `maximum`");
+            // Just above the maximum, which the Rust type can hold, and far
+            // above anything the Rust type can hold.
+            for value in [json!(maximum + 1), json!(1e30)] {
+                let mut arguments = base.as_object().expect("object").clone();
+                arguments.insert(field.to_string(), value.clone());
+                let message = mcp
+                    .invoke_tool(CallToolRequestParams::new(name).with_arguments(arguments))
+                    .await
+                    .expect_rejection("a value above the maximum must be refused");
+                assert_eq!(message, expected, "{name} {field} = {value}");
+            }
+            // The maximum itself is accepted. The token tools would go on to
+            // call Gitea, so they are checked where their arguments are read;
+            // the others run to a known result with no network access.
+            let mut arguments = base.as_object().expect("object").clone();
+            arguments.insert(field.to_string(), json!(maximum));
+            match name {
+                ACCESS_TOKEN_LIST_TOOL => {
+                    ListTokenArguments::parse(Some(arguments)).expect("maximum accepted");
+                }
+                ACCESS_TOKEN_REVOKE_TOOL => {
+                    let parsed: RevokeTokenArguments =
+                        parse_arguments(name, Some(arguments)).expect("arguments read");
+                    parsed.into_selector().expect("maximum accepted");
+                }
+                selection::TOOL => {
+                    // At its maximum the field passes the bounds check and
+                    // reaches the payload lookup, which finds nothing.
+                    let message = mcp
+                        .invoke_tool(CallToolRequestParams::new(name).with_arguments(arguments))
+                        .await
+                        .expect_rejection("the payload does not exist");
+                    assert_eq!(message, MISSING_RESOURCE_MESSAGE, "{field} at its maximum");
+                }
+                _ => {
+                    let result = mcp
+                        .invoke_tool(CallToolRequestParams::new(name).with_arguments(arguments))
+                        .await
+                        .expect("maximum accepted");
+                    assert_ne!(result.is_error, Some(true), "{name} {field}: {result:?}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn hand_written_tool_names_an_unexpected_property() {
+        let client = Arc::new(
+            GiteaClient::new(
+                "https://gitea.example.test",
+                "test-token",
+                Duration::from_secs(1),
+            )
+            .expect("client"),
+        );
+        let request =
+            CallToolRequestParams::new(discovery::SEARCH_TOOL).with_arguments(Map::from_iter([
+                ("query".to_string(), json!("repository")),
+                ("ignored".to_string(), json!(true)),
+            ]));
+        let error = test_mcp(client)
+            .invoke_tool(request)
+            .await
+            .expect_rejection("unknown arguments must fail");
+        assert_eq!(
+            error,
+            "arguments do not match the tool schema: 1 property is not in the schema"
+        );
+    }
+
+    #[test]
+    fn schema_error_locations_mask_caller_chosen_keys() {
+        let schema = json!({
+            "type": "object",
+            "properties": {"hooks": {"type": "array", "items": {"$ref": "#/definitions/hook"}}},
+            "definitions": {"hook": {
+                "type": "object",
+                "properties": {"config": {
+                    "type": "object",
+                    "additionalProperties": {"type": "string"}
+                }}
+            }}
+        });
+        let validator = crate::compile_schema(&schema).expect("schema");
+        let instance = json!({"hooks": [{"config": {"hunter2-SENSITIVE": 5}}]});
+        let error = validator.iter_errors(&instance).next().expect("violation");
+        assert_eq!(
+            describe_schema_error(&error),
+            " at /hooks/0/config/*: expected string, received number"
+        );
+
+        let instance = json!({"hooks": [{"config": "SENSITIVE-CONFIG"}]});
+        let error = validator.iter_errors(&instance).next().expect("violation");
+        assert_eq!(
+            describe_schema_error(&error),
+            " at /hooks/0/config: expected object, received string; the string is not valid \
+             JSON either (expected value at line 1 column 1)"
+        );
+    }
+
+    #[test]
+    fn schema_error_locations_follow_each_descent_keyword() {
+        let cases = [
+            // A declared property named like a keyword, holding a pattern map.
+            (
+                json!({"properties": {"items": {"type": "object",
+                    "patternProperties": {"^x": {"type": "string"}}}}}),
+                json!({"items": {"xSENSITIVE": 1}}),
+                " at /items/*: expected string, received number",
+            ),
+            // A tuple position followed by a caller map.
+            (
+                json!({"properties": {"pair": {"type": "array", "prefixItems": [
+                    {"type": "string"},
+                    {"type": "object", "additionalProperties": {"type": "string"}}
+                ]}}}),
+                json!({"pair": ["a", {"SENSITIVE": 1}]}),
+                " at /pair/1/*: expected string, received number",
+            ),
+            // A definition named like a keyword, reached through `$ref`.
+            (
+                json!({"properties": {"a": {"$ref": "#/definitions/properties"}},
+                    "definitions": {"properties": {"type": "object",
+                        "additionalProperties": {"type": "string"}}}}),
+                json!({"a": {"SENSITIVE": 1}}),
+                " at /a/*: expected string, received number",
+            ),
+            // A draft 2020-12 tuple position.
+            (
+                json!({"properties": {"t": {"prefixItems": [
+                    {"type": "object", "additionalProperties": {"type": "string"}}
+                ]}}}),
+                json!({"t": [{"SENSITIVE": 1}]}),
+                " at /t/0/*: expected string, received number",
+            ),
+        ];
+        for (schema, instance, expected) in cases {
+            let validator = crate::compile_schema(&schema).expect("schema");
+            let error = validator.iter_errors(&instance).next().expect("violation");
+            assert_eq!(describe_schema_error(&error), expected, "{schema}");
+        }
+    }
+
+    #[test]
+    fn schema_errors_never_quote_caller_property_names() {
+        let schema = json!({
+            "type": "object",
+            "properties": {"title": {"type": "string", "maxLength": 3}},
+            "additionalProperties": false,
+        });
+        let validator = crate::compile_schema(&schema).expect("schema");
+        // A credential pasted where a property name belongs.
+        let instance = json!({"hunter2-SENSITIVE": 1, "b": 2});
+        let error = validator.iter_errors(&instance).next().expect("violation");
+        assert_eq!(
+            describe_schema_error(&error),
+            ": 2 properties are not in the schema"
+        );
+        let instance = json!({"hunter2-SENSITIVE": 1});
+        let error = validator.iter_errors(&instance).next().expect("violation");
+        assert_eq!(
+            describe_schema_error(&error),
+            ": 1 property is not in the schema"
+        );
+
+        let instance = json!({"title": "SENSITIVE-TITLE"});
+        let error = validator.iter_errors(&instance).next().expect("violation");
+        assert_eq!(
+            describe_schema_error(&error),
+            " at /title: violates `maxLength`"
+        );
     }
 
     #[tokio::test]
@@ -2355,12 +3659,10 @@ mod tests {
                 json!({}),
             ))
             .await
-            .expect_err("missing path parameters must fail validation");
-        assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+            .expect_rejection("missing path parameters must fail validation");
         assert!(
-            error.message.contains("generated Gitea schema"),
-            "must fail schema validation, not routing: {}",
-            error.message
+            error.contains("generated Gitea schema"),
+            "must fail schema validation, not routing: {error}"
         );
     }
 
@@ -2370,27 +3672,111 @@ mod tests {
         let names: Vec<&str> = published.iter().map(|tool| tool.name.as_ref()).collect();
 
         for expected in [
-            "server.version",
-            "access_token.create",
-            "access_token.list",
-            "access_token.revoke",
-            "repository.bootstrap",
-            "repository.secret.set_from_file",
-            "result.select",
-            "catalog.search",
-            "catalog.describe",
-            "api.read",
-            "api.mutate",
-            "api.destroy",
-            "api.admin",
+            "server_version",
+            "access_token_create",
+            "access_token_list",
+            "access_token_revoke",
+            "access_token_to_secrets",
+            "repository_bootstrap",
+            "repository_secret_set",
+            "package_upload",
+            "result_select",
+            "catalog_search",
+            "catalog_describe",
+            "api_read",
+            "api_mutate",
+            "api_destroy",
+            "api_admin",
         ] {
             assert!(names.contains(&expected), "{expected} is not published");
         }
         // Exactly those: no catalog operation is published as a tool of its
         // own, which is what keeps its risk class enforced by lane routing
         // rather than merely annotated.
-        assert_eq!(published.len(), 13, "published surface: {names:?}");
+        assert_eq!(published.len(), 15, "published surface: {names:?}");
         assert!(!names.contains(&"repository.get"));
+    }
+
+    #[test]
+    fn every_published_tool_name_fits_the_portable_pattern() {
+        // Model APIs accept only these characters, and clients prefix the name
+        // with their own server label before applying a 64-character limit.
+        for tool in GiteaMcp::list_tools_payload().tools {
+            let name = tool.name.as_ref();
+            assert!(
+                (1..=26).contains(&name.len())
+                    && name
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'),
+                "{name} does not match ^[a-zA-Z0-9_-]{{1,26}}$"
+            );
+        }
+    }
+
+    #[test]
+    fn the_instructions_name_every_published_tool() {
+        for tool in GiteaMcp::list_tools_payload().tools {
+            assert!(
+                server_instructions().contains(&format!("`{}`", tool.name)),
+                "{} is missing from the server instructions",
+                tool.name
+            );
+        }
+    }
+
+    #[test]
+    fn each_published_tool_has_its_stated_domain() {
+        let expected = [
+            (SERVER_VERSION_TOOL, "server"),
+            (ACCESS_TOKEN_CREATE_TOOL, "access_token"),
+            (ACCESS_TOKEN_LIST_TOOL, "access_token"),
+            (ACCESS_TOKEN_REVOKE_TOOL, "access_token"),
+            (token_to_secrets::TOOL_NAME, "access_token"),
+            (bootstrap::TOOL_NAME, "repository"),
+            (repository_secret::TOOL_NAME, "repository"),
+            (package_upload::TOOL_NAME, "package"),
+            (selection::TOOL, "result"),
+            (discovery::SEARCH_TOOL, "catalog"),
+            (discovery::DESCRIBE_TOOL, "catalog"),
+            (lanes::READ_TOOL, "api"),
+            (lanes::MUTATE_TOOL, "api"),
+            (lanes::DESTROY_TOOL, "api"),
+            (lanes::ADMIN_TOOL, "api"),
+        ];
+        let published = GiteaMcp::list_tools_payload().tools;
+        assert_eq!(published.len(), expected.len());
+        for (tool, domain) in expected {
+            assert_eq!(hand_written_domain(tool), domain, "{tool}");
+        }
+        // The index and search carry the same domains; the API tools are not
+        // index rows because they execute operations rather than being one.
+        for (tool, domain) in expected
+            .into_iter()
+            .filter(|(tool, _)| lanes::Lane::from_tool_name(tool).is_none())
+        {
+            let entry = index_entries()
+                .iter()
+                .find(|entry| entry.name == tool)
+                .expect("hand-written tool is indexed");
+            assert_eq!(entry.domain, domain, "{tool}");
+            let found = discovery::search(
+                &discovery::SearchArguments {
+                    query: Some(tool.to_string()),
+                    domain: Some(domain.to_string()),
+                    ..discovery::SearchArguments::default()
+                },
+                index_entries(),
+            )
+            .expect("search");
+            assert!(
+                found["matches"]
+                    .as_array()
+                    .expect("matches")
+                    .iter()
+                    .any(|row| row["name"] == json!(tool)),
+                "{tool} is not found under domain {domain}"
+            );
+        }
     }
 
     #[test]
@@ -2405,7 +3791,7 @@ mod tests {
             json!(["upload"])
         );
         let schema = Value::Object((*tool.input_schema).clone());
-        let validator = jsonschema::draft4::new(&schema).expect("schema compiles");
+        let validator = crate::compile_schema(&schema).expect("schema compiles");
         assert!(validator.is_valid(&json!({
             "owner": "alice",
             "repo": "demo",
@@ -2452,9 +3838,8 @@ mod tests {
                 ),
             )
             .await
-            .expect_err("invalid target");
-
-        assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+            .expect_rejection("invalid target");
+        assert!(!error.contains("fixture-value-never-production"), "{error}");
         let secret = files
             .take_secret(&authorized.file.uri)
             .expect("validation leaves the file available");
@@ -2544,17 +3929,17 @@ mod tests {
             error.message
         );
         assert_eq!(lane_for("repository.delete"), Some(lanes::DESTROY_TOOL));
-        assert_eq!(lane_for("access_token.create"), None);
+        assert_eq!(lane_for("access_token_create"), None);
     }
 
     #[test]
     fn the_orientation_describes_selection_then_execution() {
-        assert!(SERVER_INSTRUCTIONS.contains("catalog.search"));
-        assert!(SERVER_INSTRUCTIONS.contains("api.read"));
-        assert!(SERVER_INSTRUCTIONS.contains("api.admin"));
+        assert!(server_instructions().contains("catalog_search"));
+        assert!(server_instructions().contains("api_read"));
+        assert!(server_instructions().contains("api_admin"));
         // The superseded flat orientation told callers to call generated tools
         // directly; nothing may say that now.
-        assert!(!SERVER_INSTRUCTIONS.contains("Call the generated tools"));
+        assert!(!server_instructions().contains("Call the generated tools"));
     }
 
     #[tokio::test]
@@ -2591,6 +3976,140 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn misnamed_selector_fields_are_refused_with_the_published_name() {
+        let client = Arc::new(
+            GiteaClient::new(
+                "https://gitea.example.test",
+                "test-token",
+                Duration::from_secs(1),
+            )
+            .expect("client"),
+        );
+        let mcp = test_mcp(client);
+        let cases = [
+            (
+                lanes::READ_TOOL,
+                "name",
+                json!("repository.get"),
+                "operation_id",
+            ),
+            (
+                lanes::READ_TOOL,
+                "operation",
+                json!("repository.get"),
+                "operation_id",
+            ),
+            (
+                lanes::READ_TOOL,
+                "tool",
+                json!("repository.get"),
+                "operation_id",
+            ),
+            (lanes::READ_TOOL, "args", json!({}), "arguments"),
+            (
+                discovery::DESCRIBE_TOOL,
+                "name",
+                json!("repoGet"),
+                "operation_id",
+            ),
+            (
+                discovery::DESCRIBE_TOOL,
+                "operation",
+                json!("repoGet"),
+                "operation_id",
+            ),
+            (
+                discovery::DESCRIBE_TOOL,
+                "tool",
+                json!("repoGet"),
+                "operation_id",
+            ),
+        ];
+        let schemas = GiteaMcp::list_tools_payload().tools;
+        for (tool, field, value, published) in cases {
+            let schema = &schemas
+                .iter()
+                .find(|candidate| candidate.name == tool)
+                .expect("published tool")
+                .input_schema;
+            assert!(
+                schema["properties"].get(field).is_none(),
+                "{tool} must not publish {field}"
+            );
+            let mut arguments = Map::from_iter([(field.to_string(), value)]);
+            if field == "args" {
+                arguments.insert("operation_id".to_string(), json!("repository.get"));
+            }
+            let message = mcp
+                .invoke_tool(CallToolRequestParams::new(tool).with_arguments(arguments))
+                .await
+                .expect_rejection("a misnamed field must be refused");
+            assert_eq!(
+                message,
+                format!(
+                    "arguments do not match the tool schema: `{field}` is not a field; \
+                     use `{published}`"
+                ),
+                "{tool} {field}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_misnamed_field_is_refused_beside_the_published_one() {
+        let client = Arc::new(
+            GiteaClient::new(
+                "https://gitea.example.test",
+                "test-token",
+                Duration::from_secs(1),
+            )
+            .expect("client"),
+        );
+        let mcp = test_mcp(client);
+        let message = mcp
+            .invoke_tool(
+                CallToolRequestParams::new(discovery::DESCRIBE_TOOL).with_arguments(
+                    Map::from_iter([
+                        ("operation_id".to_string(), json!("repoGet")),
+                        ("tool".to_string(), json!("repoGet")),
+                    ]),
+                ),
+            )
+            .await
+            .expect_rejection("a misnamed field must be refused beside the published one");
+        assert!(message.ends_with("use `operation_id`"));
+
+        // Every misnamed field is reported at once, so one corrected call works.
+        let message = mcp
+            .invoke_tool(CallToolRequestParams::new(lanes::READ_TOOL).with_arguments(
+                Map::from_iter([
+                    ("tool".to_string(), json!("repository.get")),
+                    ("args".to_string(), json!({})),
+                ]),
+            ))
+            .await
+            .expect_rejection("misnamed fields must be refused");
+        assert_eq!(
+            message,
+            "arguments do not match the tool schema: `tool` is not a field; \
+             use `operation_id`; `args` is not a field; use `arguments`"
+        );
+
+        let described = mcp
+            .invoke_tool(
+                CallToolRequestParams::new(discovery::DESCRIBE_TOOL).with_arguments(
+                    Map::from_iter([("operation_id".to_string(), json!("repoGet"))]),
+                ),
+            )
+            .await
+            .expect("the published name is accepted");
+        assert_eq!(
+            described.structured_content.expect("structured")["operation_id"],
+            json!("repoGet")
+        );
+    }
+
+    #[tokio::test]
     async fn lane_routing_refuses_the_wrong_lane_by_name() {
         let client = Arc::new(
             GiteaClient::new(
@@ -2607,9 +4126,8 @@ mod tests {
                 Map::from_iter([("operation_id".to_string(), json!("repository.delete"))]),
             ))
             .await
-            .expect_err("a destructive operation must not run on the read lane");
-        assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
-        assert!(error.message.contains("api.destroy"));
+            .expect_rejection("a destructive operation must not run on the read lane");
+        assert!(error.contains("api_destroy"));
 
         let error = mcp
             .invoke_tool(
@@ -2619,8 +4137,8 @@ mod tests {
                 )])),
             )
             .await
-            .expect_err("an administrative operation must not run on the mutate lane");
-        assert!(error.message.contains("api.admin"));
+            .expect_rejection("an administrative operation must not run on the mutate lane");
+        assert!(error.contains("api_admin"));
     }
 
     #[tokio::test]
@@ -2638,8 +4156,118 @@ mod tests {
                 Map::from_iter([("operation_id".to_string(), json!("repository.get"))]),
             ))
             .await
-            .expect_err("missing path parameters must fail before any request");
-        assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+            .expect_rejection("missing path parameters must fail before any request");
+        assert!(error.contains(": missing required property `"), "{}", error);
+    }
+
+    /// Call the mutate lane with `arguments` sent as a string, as a client does
+    /// when it cannot parse the object it was given and forwards it raw.
+    async fn mutate_lane_with_string_arguments(arguments: &str) -> String {
+        let client = Arc::new(
+            GiteaClient::new(
+                "https://gitea.example.test",
+                "test-token",
+                Duration::from_secs(1),
+            )
+            .expect("client"),
+        );
+        let outcome = test_mcp(client)
+            .invoke_tool(
+                CallToolRequestParams::new(lanes::MUTATE_TOOL).with_arguments(Map::from_iter([
+                    ("operation_id".to_string(), json!("issueCreateComment")),
+                    ("arguments".to_string(), json!(arguments)),
+                ])),
+            )
+            .await;
+        // A rejection carries no machine-readable detail that could hold part
+        // of the submitted body.
+        assert!(
+            outcome.as_ref().is_ok_and(|result| result.meta.is_none()),
+            "{outcome:?}"
+        );
+        outcome.expect_rejection("string arguments must fail before any request")
+    }
+
+    #[tokio::test]
+    async fn lane_string_arguments_name_the_type_and_report_malformed_json() {
+        // The trailing extra brace is the malformed ending seen in practice.
+        let error = mutate_lane_with_string_arguments(
+            r#"{"owner": "o", "repo": "r", "index": 1, "body": {"body": "SENSITIVE-BODY-MARKER"}}}"#,
+        )
+        .await;
+        assert!(
+            error.contains("at /arguments: expected object, received string"),
+            "{error}"
+        );
+        assert!(
+            error.contains("the string is not valid JSON either"),
+            "{error}"
+        );
+        assert!(!error.contains("SENSITIVE-BODY-MARKER"));
+    }
+
+    #[tokio::test]
+    async fn lane_string_arguments_identify_double_encoded_objects() {
+        let error = mutate_lane_with_string_arguments(
+            r#"{"owner": "o", "repo": "r", "index": 1, "body": {"body": "SENSITIVE-BODY-MARKER"}}"#,
+        )
+        .await;
+        assert!(
+            error.contains("at /arguments: expected object, received string"),
+            "{error}"
+        );
+        assert!(
+            error.contains("the string contains a JSON-encoded object"),
+            "{error}"
+        );
+        assert!(!error.contains("SENSITIVE-BODY-MARKER"));
+    }
+
+    #[tokio::test]
+    async fn lane_string_arguments_do_not_suggest_a_rejected_decoded_type() {
+        let error = mutate_lane_with_string_arguments(r#"["SENSITIVE-BODY-MARKER"]"#).await;
+        assert!(
+            error
+                .contains("the string contains a JSON-encoded array, which is not accepted either"),
+            "{}",
+            error
+        );
+        assert!(!error.contains("send that"), "{}", error);
+        assert!(!error.contains("SENSITIVE-BODY-MARKER"));
+    }
+
+    #[tokio::test]
+    async fn generated_schema_errors_name_the_type_without_the_value() {
+        let client = Arc::new(
+            GiteaClient::new(
+                "https://gitea.example.test",
+                "test-token",
+                Duration::from_secs(1),
+            )
+            .expect("client"),
+        );
+        let error = test_mcp(client)
+            .invoke_tool(
+                CallToolRequestParams::new(lanes::MUTATE_TOOL).with_arguments(Map::from_iter([
+                    ("operation_id".to_string(), json!("issueCreateComment")),
+                    (
+                        "arguments".to_string(),
+                        json!({
+                            "owner": "o",
+                            "repo": "r",
+                            "index": 1,
+                            "body": "SENSITIVE-BODY-MARKER",
+                        }),
+                    ),
+                ])),
+            )
+            .await
+            .expect_rejection("a string body must fail before any request");
+        assert!(
+            error.contains("generated Gitea schema at /body: expected object, received string"),
+            "{error}"
+        );
+        assert!(!error.contains("SENSITIVE-BODY-MARKER"));
     }
 
     #[tokio::test]
@@ -2657,8 +4285,11 @@ mod tests {
                 Map::from_iter([("operation_id".to_string(), json!("getVersion"))]),
             ))
             .await
-            .expect_err("a ledger-replaced operation is not catalog-executed");
-        assert!(error.message.contains("server.version"));
+            .expect_rejection("a ledger-replaced operation is not catalog-executed");
+        assert!(
+            error.starts_with("getVersion is served by the hand-written tool server_version"),
+            "{error}"
+        );
     }
 
     #[tokio::test]
@@ -2679,28 +4310,20 @@ mod tests {
                 )])),
             )
             .await
-            .expect_err("unknown identifier");
+            .expect_rejection("unknown identifier");
         assert!(
-            !error.message.contains("deprecated"),
-            "suggestions leak a deprecated name: {}",
-            error.message
+            !error.contains("deprecated"),
+            "suggestions leak a deprecated name: {error}"
         );
     }
 
     #[tokio::test]
-    async fn a_failed_lane_call_carries_the_resolved_identity_in_its_error() {
+    async fn a_failed_lane_call_is_a_tool_result_with_identity_and_outcome() {
         // An unreachable upstream fails the executor after resolution, which
-        // exercises the enrichment in the real dispatch path rather than the
-        // helper alone.
-        let client = Arc::new(
-            GiteaClient::new(
-                "https://gitea.invalid.example.test",
-                "test-token",
-                Duration::from_secs(1),
-            )
-            .expect("client"),
-        );
-        let error = test_mcp(client)
+        // exercises the real dispatch path rather than the helper alone. The
+        // failure reaches the model as a tool result, and `_meta` still says
+        // which operation it was and whether it could have run.
+        let outcome = offline_mcp()
             .invoke_tool(CallToolRequestParams::new(lanes::READ_TOOL).with_arguments(
                 Map::from_iter([
                     ("operation_id".to_string(), json!("repository.get")),
@@ -2710,15 +4333,142 @@ mod tests {
                     ),
                 ]),
             ))
+            .await;
+        let meta = outcome
+            .as_ref()
+            .ok()
+            .and_then(|result| result.meta.clone())
+            .expect("failure metadata");
+        let text = rejection_text(outcome, "the upstream is unreachable");
+        assert!(text.contains("never sent"), "{text}");
+        assert_eq!(meta.0["org.cacahuate/operationId"], json!("repoGet"));
+        assert_eq!(meta.0["org.cacahuate/risk"], json!("read"));
+        assert_eq!(meta.0["org.cacahuate/administrative"], json!(false));
+        assert_eq!(meta.0[OUTCOME_META]["outcome"], json!("not_sent"));
+        assert_eq!(meta.0[OUTCOME_META]["safe_to_retry"], json!(true));
+    }
+
+    #[tokio::test]
+    async fn an_unknown_tool_stays_a_protocol_error() {
+        // A dotted name gets no special handling: it is unknown like any other.
+        for name in ["no_such_tool", "api.read"] {
+            let error = offline_mcp()
+                .invoke_tool(CallToolRequestParams::new(name))
+                .await
+                .expect_err("an unknown tool is a protocol error");
+            assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+            assert!(!error.message.contains(name), "{}", error.message);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_gitea_on_a_token_tool_is_a_tool_result() {
+        let unreachable = closed_local_url();
+        let token_client = Arc::new(
+            TokenLifecycleClient::new(
+                &unreachable,
+                "token-user",
+                "token-password",
+                Duration::from_secs(1),
+            )
+            .expect("token client"),
+        );
+        let client = Arc::new(
+            GiteaClient::new(&unreachable, "test-token", Duration::from_secs(1)).expect("client"),
+        );
+        let outcome = GiteaMcp::new(client, token_client)
+            .invoke_tool(CallToolRequestParams::new(ACCESS_TOKEN_LIST_TOOL))
+            .await;
+        let meta = outcome
+            .as_ref()
+            .ok()
+            .and_then(|result| result.meta.clone())
+            .expect("failure metadata");
+        let text = rejection_text(outcome, "Gitea cannot be reached");
+        assert!(text.contains("never sent"), "{text}");
+        assert_eq!(meta.0[OUTCOME_META]["outcome"], json!("not_sent"));
+    }
+
+    #[tokio::test]
+    async fn missing_upload_configuration_stays_a_protocol_error() {
+        let error = offline_mcp()
+            .invoke_tool(
+                CallToolRequestParams::new(repository_secret::TOOL_NAME).with_arguments(
+                    Map::from_iter([
+                        ("owner".to_owned(), json!("alice")),
+                        ("repo".to_owned(), json!("demo")),
+                        ("name".to_owned(), json!("CI_SECRET")),
+                        (
+                            "data_file".to_owned(),
+                            json!("mcp-file://gateway/one-time-upload"),
+                        ),
+                    ]),
+                ),
+            )
             .await
-            .expect_err("the upstream is unreachable");
-        let data = error.data.expect("error data");
-        assert_eq!(data["operation_id"], json!("repoGet"));
-        assert_eq!(data["risk"], json!("read"));
-        assert_eq!(data["administrative"], json!(false));
-        assert!(
-            data.get("outcome").is_some(),
-            "outcome survives beside identity"
+            .expect_err("a server setting the caller cannot change");
+        assert_eq!(error.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
+        assert!(error.message.contains("not configured"), "{error:?}");
+    }
+
+    #[test]
+    fn an_unanswered_change_is_a_tool_result_that_forbids_a_retry() {
+        // The request went out and no usable response came back, so Gitea may
+        // have applied it. The tool result must say so in both the text and
+        // `_meta`, and must name the operation that may have run.
+        let operation = exposed_operation("repository.create_branch").expect("spec");
+        let result = gitea_failure(&offline_mcp(), &ApiError::ResponseTooLarge, Some(operation))
+            .expect("a transport failure is a tool result");
+        let meta = result.meta.clone().expect("failure metadata");
+        let text = rejection_text(Ok(result), "an unanswered change");
+        assert!(text.contains("may repeat a side effect"), "{text}");
+        assert_eq!(
+            meta.0[OUTCOME_META]["outcome"],
+            json!("sent_outcome_unknown")
+        );
+        assert_eq!(meta.0[OUTCOME_META]["safe_to_retry"], json!(false));
+        assert_eq!(meta.0["org.cacahuate/risk"], json!("mutation"));
+    }
+
+    #[test]
+    fn a_failure_result_is_held_to_the_reply_limit() {
+        let mcp = GiteaMcp::with_large_content_policy(
+            Arc::new(
+                GiteaClient::new(
+                    "https://gitea.invalid.example.test",
+                    "test-token",
+                    Duration::from_secs(1),
+                )
+                .expect("client"),
+            ),
+            None,
+            LargeContentPolicy {
+                context_ceiling_bytes: MINIMUM_CONTEXT_CEILING_BYTES,
+                ..LargeContentPolicy::default()
+            },
+        );
+        let result = mcp.failure_result(&"é".repeat(MINIMUM_CONTEXT_CEILING_BYTES), "", None);
+        assert!(measured_len(&result) <= MINIMUM_CONTEXT_CEILING_BYTES);
+        let text = rejection_text(Ok(result), "an oversized explanation");
+        assert!(text.ends_with(TRUNCATION_MARKER), "{text}");
+
+        // A long Gitea refusal is shortened, but the retry guidance after it
+        // is what keeps a completed change from being sent again.
+        let guidance = format!(
+            "; {}",
+            retry_guidance(CallOutcome::Completed { status: 422 })
+        );
+        let result =
+            mcp.failure_result(&"é".repeat(MINIMUM_CONTEXT_CEILING_BYTES), &guidance, None);
+        assert!(measured_len(&result) <= MINIMUM_CONTEXT_CEILING_BYTES);
+        let text = rejection_text(Ok(result), "an oversized refusal");
+        assert!(text.ends_with(&guidance), "{text}");
+        assert!(text.contains(TRUNCATION_MARKER), "{text}");
+
+        let short = mcp.failure_result("arguments do not match", "", None);
+        assert_eq!(
+            rejection_text(Ok(short), "a short explanation"),
+            "arguments do not match"
         );
     }
 
@@ -2743,12 +4493,12 @@ mod tests {
         );
         let error = test_mcp(client)
             .invoke_tool(CallToolRequestParams::new(lanes::READ_TOOL).with_arguments(
-                Map::from_iter([("operation_id".to_string(), json!("api.read"))]),
+                Map::from_iter([("operation_id".to_string(), json!("api_read"))]),
             ))
             .await
-            .expect_err("a lane is not an operation");
-        assert!(error.message.contains("is a lane"));
-        assert!(!error.message.contains("call it directly"));
+            .expect_rejection("a lane is not an operation");
+        assert!(error.contains("is a lane"));
+        assert!(!error.contains("call it directly"));
     }
 
     #[tokio::test]
@@ -2765,12 +4515,12 @@ mod tests {
             .invoke_tool(
                 CallToolRequestParams::new(lanes::DESTROY_TOOL).with_arguments(Map::from_iter([(
                     "operation_id".to_string(),
-                    json!("repository.bootstrap"),
+                    json!("repository_bootstrap"),
                 )])),
             )
             .await
-            .expect_err("a hand-written tool is not a catalog operation");
-        assert!(error.message.contains("call it directly"));
+            .expect_rejection("a hand-written tool is not a catalog operation");
+        assert!(error.contains("call it directly"));
     }
 
     #[tokio::test]
@@ -2788,8 +4538,124 @@ mod tests {
                 Map::from_iter([("operation_id".to_string(), json!("repository.gte"))]),
             ))
             .await
-            .expect_err("unknown identifier");
-        assert!(error.message.contains("repository.get"));
+            .expect_rejection("unknown identifier");
+        assert!(error.contains("repository.get"));
+    }
+
+    #[tokio::test]
+    async fn unrecognized_identifiers_are_never_repeated_in_errors() {
+        // An identifier field can hold a misplaced credential, so text that
+        // matched nothing registered must not come back in the message or
+        // the error data. The nearest registered names still do.
+        const MARKER: &str = "repository.gte-MARKER7f3a";
+        let mcp = bounded_mcp(small_policy(4096));
+        let uri = format!("gitea-response:/{MARKER}/0");
+        let calls = [
+            (
+                lanes::READ_TOOL,
+                json!({"operation_id": MARKER}),
+                Some("nearest: "),
+            ),
+            (
+                discovery::DESCRIBE_TOOL,
+                json!({"operation_id": MARKER}),
+                Some("nearest: "),
+            ),
+            (
+                discovery::SEARCH_TOOL,
+                json!({"domain": "markerdomain7f3a"}),
+                Some("domains: "),
+            ),
+            (selection::TOOL, json!({"uri": uri, "mode": "text"}), None),
+        ];
+        // `detail` is a protocol error's data or a tool result's `_meta`.
+        let assert_clean = |message: &str, detail: Option<String>, marker: &str, what: &str| {
+            assert!(
+                !message.contains(marker),
+                "{what} repeated the caller's text: {message}"
+            );
+            if let Some(detail) = detail {
+                assert!(
+                    !detail.contains(marker),
+                    "{what} repeated the caller's text in its detail: {detail}"
+                );
+            }
+        };
+        for (tool, arguments, nearest) in calls {
+            let Value::Object(arguments) = arguments else {
+                unreachable!("arguments are objects")
+            };
+            let outcome = mcp
+                .invoke_tool(CallToolRequestParams::new(tool).with_arguments(arguments))
+                .await;
+            let meta = outcome
+                .as_ref()
+                .ok()
+                .and_then(|result| result.meta.as_ref())
+                .map(|meta| json!(meta).to_string());
+            let message = outcome.expect_rejection("an unrecognized identifier is refused");
+            assert_clean(&message, meta.clone(), "MARKER7f3a", tool);
+            assert_clean(&message, meta, "markerdomain7f3a", tool);
+            if let Some(label) = nearest {
+                // Every suggestion must be something the server registered.
+                let (_, list) = message
+                    .split_once(label)
+                    .unwrap_or_else(|| panic!("{tool} must still suggest: {message}"));
+                let suggestions: Vec<&str> = list.split(", ").collect();
+                assert!(!suggestions.is_empty() && !suggestions[0].is_empty());
+                for name in suggestions {
+                    let registered = if label == "domains: " {
+                        index_entries()
+                            .iter()
+                            .any(|entry| entry.domain.eq_ignore_ascii_case(name))
+                    } else {
+                        exposed_operation(name).is_some()
+                            || gitea_api::catalog::exposed_operation_by_id(name).is_some()
+                            || GiteaMcp::list_tools_payload()
+                                .tools
+                                .iter()
+                                .any(|tool| tool.name == name)
+                    };
+                    assert!(registered, "{tool} suggested an unregistered name: {name}");
+                }
+            }
+        }
+
+        let error = mcp
+            .read_resource_uri(&uri)
+            .expect_err("an unknown resource is refused");
+        let data = error.data.as_ref().map(Value::to_string);
+        assert_clean(&error.message, data, "MARKER7f3a", "resources/read");
+        let oversized = format!("gitea-response:/{}", "MARKER7f3a".repeat(100_000));
+        let error = mcp
+            .read_resource_uri(&oversized)
+            .expect_err("an unknown resource is refused");
+        let data = error.data.as_ref().map(Value::to_string);
+        assert_clean(&error.message, data, "MARKER7f3a", "resources/read");
+        assert!(error.message.len() < 512, "the refusal stays small");
+    }
+
+    #[tokio::test]
+    async fn matched_identifiers_are_reported_by_their_registered_names() {
+        let mcp = bounded_mcp(small_policy(4096));
+        let refuse = |tool: &'static str, arguments: Value| {
+            let Value::Object(arguments) = arguments else {
+                unreachable!("arguments are objects")
+            };
+            let mcp = &mcp;
+            async move {
+                mcp.invoke_tool(CallToolRequestParams::new(tool).with_arguments(arguments))
+                    .await
+                    .expect_rejection("refused")
+            }
+        };
+        let message = refuse(lanes::READ_TOOL, json!({"operation_id": lanes::ADMIN_TOOL})).await;
+        assert!(message.starts_with("api_admin is a lane"), "{message}");
+        let message = refuse(lanes::READ_TOOL, json!({"operation_id": selection::TOOL})).await;
+        assert!(
+            message.starts_with("result_select is a hand-written tool"),
+            "{message}"
+        );
     }
 
     #[test]
@@ -2798,16 +4664,16 @@ mod tests {
             let annotations = tool.annotations.as_ref().expect("annotations");
             let meta = tool.meta.as_ref().expect("metadata channel");
             match tool.name.as_ref() {
-                "api.read" => {
+                "api_read" => {
                     assert_eq!(annotations.read_only_hint, Some(true));
                     assert_eq!(annotations.destructive_hint, Some(false));
                 }
-                "api.admin" => {
+                "api_admin" => {
                     assert_eq!(meta.0["org.cacahuate/administrative"], json!(true));
                     assert_eq!(annotations.destructive_hint, Some(true));
                 }
-                "api.destroy" => assert_eq!(annotations.destructive_hint, Some(true)),
-                "api.mutate" => {
+                "api_destroy" => assert_eq!(annotations.destructive_hint, Some(true)),
+                "api_mutate" => {
                     assert_eq!(annotations.read_only_hint, Some(false));
                     assert_eq!(annotations.destructive_hint, Some(false));
                 }
@@ -2833,18 +4699,18 @@ mod tests {
         let mcp = test_mcp(client);
 
         let search = mcp
-            .invoke_tool(CallToolRequestParams::new("catalog.search").with_arguments(
+            .invoke_tool(CallToolRequestParams::new("catalog_search").with_arguments(
                 Map::from_iter([("query".to_string(), json!("repository.get"))]),
             ))
             .await
             .expect("search dispatches");
         let structured = search.structured_content.expect("structured search result");
-        assert_eq!(structured["matches"][0]["tool"], json!("repository.get"));
+        assert_eq!(structured["matches"][0]["name"], json!("repository.get"));
 
         let described = mcp
             .invoke_tool(
-                CallToolRequestParams::new("catalog.describe").with_arguments(Map::from_iter([(
-                    "name".to_string(),
+                CallToolRequestParams::new("catalog_describe").with_arguments(Map::from_iter([(
+                    "operation_id".to_string(),
                     json!("repository.get"),
                 )])),
             )
@@ -2855,6 +4721,210 @@ mod tests {
             .expect("structured describe result");
         assert_eq!(structured["operation_id"], json!("repoGet"));
         assert!(structured["input_schema"].is_object());
+    }
+
+    #[test]
+    fn whole_numbers_written_with_a_fraction_become_integers() {
+        let mut arguments = json!({
+            "index": 2.0,
+            "limit": 1e3,
+            "negative": -4.0,
+            "fraction": 1.5,
+            "integer": 7,
+            "text": "2.0",
+            "nested": {"items": [3.0, {"page": 5.0}]},
+            "beyond_exact": 9_007_199_254_740_994.0
+        })
+        .as_object()
+        .expect("object")
+        .clone();
+        rewrite_whole_numbers(&mut arguments);
+        // `Number` equality compares representation, so `2` here does not
+        // match a `2.0` left in place.
+        assert_eq!(
+            Value::Object(arguments),
+            json!({
+                "index": 2,
+                "limit": 1000,
+                "negative": -4,
+                "fraction": 1.5,
+                "integer": 7,
+                "text": "2.0",
+                "nested": {"items": [3, {"page": 5}]},
+                "beyond_exact": 9_007_199_254_740_994.0
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_hand_written_tool_accepts_a_whole_number_written_with_a_fraction() {
+        let client = Arc::new(
+            GiteaClient::new(
+                "https://gitea.example.test",
+                "test-token",
+                Duration::from_secs(1),
+            )
+            .expect("client"),
+        );
+        let search = test_mcp(client)
+            .invoke_tool(
+                CallToolRequestParams::new(discovery::SEARCH_TOOL).with_arguments(Map::from_iter(
+                    [
+                        ("query".to_string(), json!("repository")),
+                        ("limit".to_string(), json!(2.0)),
+                        ("offset".to_string(), json!(0.0)),
+                    ],
+                )),
+            )
+            .await
+            .expect("search dispatches");
+        assert_ne!(search.is_error, Some(true), "{search:?}");
+        let structured = search.structured_content.expect("structured search result");
+        assert_eq!(structured["limit"], json!(2));
+    }
+
+    #[tokio::test]
+    async fn a_whole_number_with_a_fraction_reaches_gitea_as_an_integer_in_a_path() {
+        let (upstream_url, upstream) = loopback_json(
+            "GET /api/v1/repos/alice/demo/issues/2 HTTP/1.1\r\n",
+            r#"{"number":2}"#,
+        )
+        .await;
+        let client = Arc::new(
+            GiteaClient::new(&upstream_url, "test-token", Duration::from_secs(1)).expect("client"),
+        );
+        let result = test_mcp(client)
+            .invoke_tool(CallToolRequestParams::new(lanes::READ_TOOL).with_arguments(
+                Map::from_iter([
+                    ("operation_id".to_string(), json!("issue.get_issue")),
+                    (
+                        "arguments".to_string(),
+                        json!({"owner": "alice", "repo": "demo", "index": 2.0}),
+                    ),
+                ]),
+            ))
+            .await
+            .expect("lane call succeeds");
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        upstream.await.expect("upstream task");
+    }
+
+    #[tokio::test]
+    async fn a_whole_number_with_a_fraction_reaches_gitea_as_an_integer_in_a_query() {
+        let (upstream_url, upstream) = loopback_json(
+            "GET /api/v1/repos/alice/demo/issues?limit=1 HTTP/1.1\r\n",
+            "[]",
+        )
+        .await;
+        let client = Arc::new(
+            GiteaClient::new(&upstream_url, "test-token", Duration::from_secs(1)).expect("client"),
+        );
+        let result = test_mcp(client)
+            .invoke_tool(CallToolRequestParams::new(lanes::READ_TOOL).with_arguments(
+                Map::from_iter([
+                    ("operation_id".to_string(), json!("issue.list_issues")),
+                    (
+                        "arguments".to_string(),
+                        json!({"owner": "alice", "repo": "demo", "limit": 1.0}),
+                    ),
+                ]),
+            ))
+            .await
+            .expect("lane call succeeds");
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        upstream.await.expect("upstream task");
+    }
+
+    #[tokio::test]
+    async fn a_whole_number_with_a_fraction_reaches_gitea_as_an_integer_in_a_body() {
+        let (upstream_url, upstream) = loopback_json_with_request_body(
+            "POST /api/v1/repos/alice/demo/issues HTTP/1.1\r\n",
+            r#"{"milestone":1,"title":"one"}"#,
+            r#"{"number":1}"#,
+        )
+        .await;
+        let client = Arc::new(
+            GiteaClient::new(&upstream_url, "test-token", Duration::from_secs(1)).expect("client"),
+        );
+        let result = test_mcp(client)
+            .invoke_tool(
+                CallToolRequestParams::new(lanes::MUTATE_TOOL).with_arguments(Map::from_iter([
+                    ("operation_id".to_string(), json!("issue.create_issue")),
+                    (
+                        "arguments".to_string(),
+                        json!({
+                            "owner": "alice",
+                            "repo": "demo",
+                            "body": {"milestone": 1.0, "title": "one"}
+                        }),
+                    ),
+                ])),
+            )
+            .await
+            .expect("lane call succeeds");
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        upstream.await.expect("upstream task");
+    }
+
+    #[tokio::test]
+    async fn invalid_dates_and_email_addresses_are_refused_before_gitea_is_called() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener");
+        let client = Arc::new(
+            GiteaClient::new(
+                &format!("http://{}", listener.local_addr().expect("address")),
+                "test-token",
+                Duration::from_secs(1),
+            )
+            .expect("client"),
+        );
+        let mcp = test_mcp(client);
+        for (lane, operation, arguments, location, invalid) in [
+            (
+                lanes::READ_TOOL,
+                "issue.list_issues",
+                json!({"owner": "alice", "repo": "demo", "since": "yesterday"}),
+                "/since",
+                "yesterday",
+            ),
+            (
+                lanes::READ_TOOL,
+                "repository.list_activity_feeds",
+                json!({"owner": "alice", "repo": "demo", "date": "last-tuesday"}),
+                "/date",
+                "last-tuesday",
+            ),
+            (
+                lanes::ADMIN_TOOL,
+                "admin.edit_user",
+                json!({"username": "alice", "body": {
+                    "login_name": "alice", "source_id": 0, "email": "not-an-address"
+                }}),
+                "/body/email",
+                "not-an-address",
+            ),
+        ] {
+            let error = mcp
+                .invoke_tool(
+                    CallToolRequestParams::new(lane).with_arguments(Map::from_iter([
+                        ("operation_id".to_string(), json!(operation)),
+                        ("arguments".to_string(), arguments),
+                    ])),
+                )
+                .await
+                .expect_rejection("an invalid format must fail before any request");
+            assert!(
+                error.contains(&format!("at {location}: violates `format`")),
+                "{error}"
+            );
+            assert!(!error.contains(invalid), "{error}");
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), listener.accept())
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -2871,12 +4941,10 @@ mod tests {
         let error = test_mcp(client)
             .invoke_tool(lane_call(lanes::READ_TOOL, "repository.get", json!({})))
             .await
-            .expect_err("missing path parameters must fail");
-        assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+            .expect_rejection("missing path parameters must fail");
         assert!(
-            error.message.contains("generated Gitea schema"),
-            "must fail schema validation: {}",
-            error.message
+            error.contains("generated Gitea schema"),
+            "must fail schema validation: {error}"
         );
     }
 
@@ -2904,8 +4972,8 @@ mod tests {
                 }),
             ))
             .await
-            .expect_err("unknown nested fields must fail");
-        assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+            .expect_rejection("unknown nested fields must fail");
+        assert!(error.contains("generated Gitea schema"), "{error}");
     }
 
     #[tokio::test]
@@ -3158,8 +5226,8 @@ mod tests {
         let error = mcp
             .invoke_tool(invalid)
             .await
-            .expect_err("invalid scope combination");
-        assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+            .expect_rejection("invalid scope combination");
+        assert_eq!(error, "the all scope cannot be combined with other scopes");
 
         for name in ["7", "0007", "+7", "-7"] {
             let numeric_name = CallToolRequestParams::new(ACCESS_TOKEN_CREATE_TOOL).with_arguments(
@@ -3171,8 +5239,8 @@ mod tests {
             let error = mcp
                 .invoke_tool(numeric_name)
                 .await
-                .expect_err("decimal token name is ambiguous with a token ID");
-            assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+                .expect_rejection("decimal token name is ambiguous with a token ID");
+            assert!(!error.is_empty());
         }
     }
 
@@ -3278,53 +5346,87 @@ mod tests {
     async fn revoking_without_exactly_one_selector_is_refused() {
         // The published schema names `id` and `name` as optional and does not
         // state the choice between them, so a call carrying both or neither is
-        // refused only here. A `null` counts as supplied: it would otherwise
-        // deserialize to the same `None` an omitted field produces, and a
-        // two-selector call would execute as a one-selector call. No upstream
-        // is contacted: every case is settled before a request is built, which
-        // is why this needs no listener.
-        let client = Arc::new(
-            GiteaClient::new(
-                "https://gitea.example.test",
-                "test-token",
-                Duration::from_secs(1),
-            )
-            .expect("client"),
-        );
-        let token_client = Arc::new(
-            TokenLifecycleClient::new(
-                "https://gitea.example.test",
-                "token-user",
-                "token-password",
-                Duration::from_secs(1),
-            )
-            .expect("token client"),
-        );
-        let mcp = GiteaMcp::new(client, token_client);
-
-        for arguments in [
-            Map::from_iter([
-                ("id".to_string(), json!(9)),
-                ("name".to_string(), json!("repo-agent")),
-            ]),
-            Map::from_iter([]),
-            Map::from_iter([
-                ("id".to_string(), Value::Null),
-                ("name".to_string(), json!("repo-agent")),
-            ]),
-            Map::from_iter([
-                ("id".to_string(), json!(9)),
-                ("name".to_string(), Value::Null),
-            ]),
-            Map::from_iter([("id".to_string(), Value::Null)]),
+        // refused in code. A `null` is refused by the schema check as the wrong
+        // type: read into the Rust type it would be the same `None` an omitted
+        // field produces, and a two-selector call would execute as a
+        // one-selector call. Each refusal is the server's own explanation, not
+        // a failed request: the Gitea host here does not exist.
+        let exactly_one = "provide exactly one token id or name";
+        let null_id =
+            "arguments do not match the tool schema at /id: expected integer, received null";
+        let null_name =
+            "arguments do not match the tool schema at /name: expected string, received null";
+        for (arguments, expected) in [
+            (json!({"id": 9, "name": "repo-agent"}), exactly_one),
+            (json!({}), exactly_one),
+            (json!({"id": null, "name": "repo-agent"}), null_id),
+            (json!({"id": 9, "name": null}), null_name),
+            (json!({"id": null}), null_id),
         ] {
-            let error = mcp
+            let Value::Object(arguments) = arguments else {
+                unreachable!("object literal")
+            };
+            let error = offline_mcp()
                 .invoke_tool(
                     CallToolRequestParams::new(ACCESS_TOKEN_REVOKE_TOOL).with_arguments(arguments),
                 )
                 .await
-                .expect_err("exactly one selector is required");
-            assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+                .expect_rejection("an ambiguous selection is refused");
+            assert_eq!(error, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn hand_written_arguments_are_checked_against_the_schema_first() {
+        // A null on a field the tool does not have is an unknown field, and a
+        // null on a field it has is the wrong type; neither is a special
+        // null-value refusal.
+        for (arguments, expected) in [
+            (
+                json!({"uri": "gitea-result:/x", "mode": "text", "unexpected": null}),
+                "arguments do not match the tool schema: 1 property is not in the schema",
+            ),
+            (
+                json!({"uri": "gitea-result:/x", "mode": "text", "limit": null}),
+                "arguments do not match the tool schema at /limit: expected integer, received null",
+            ),
+        ] {
+            let Value::Object(arguments) = arguments else {
+                unreachable!("object literal")
+            };
+            let error = offline_mcp()
+                .invoke_tool(CallToolRequestParams::new(selection::TOOL).with_arguments(arguments))
+                .await
+                .expect_rejection("selection arguments are refused by the schema");
+            assert_eq!(error, expected);
+        }
+
+        // The Rust type accepts page 0; the published minimum is 1. Checking
+        // the schema first refuses it before any request to Gitea is built.
+        let error = offline_mcp()
+            .invoke_tool(
+                CallToolRequestParams::new(ACCESS_TOKEN_LIST_TOOL)
+                    .with_arguments(Map::from_iter([("page".to_string(), json!(0))])),
+            )
+            .await
+            .expect_rejection("page 0 is below the published minimum");
+        assert_eq!(
+            error,
+            "arguments do not match the tool schema at /page: violates `minimum`"
+        );
+    }
+
+    #[test]
+    fn every_published_tool_refuses_unknown_and_null_arguments() {
+        // The schema check is what keeps a null from reading as an omitted
+        // field, so every published tool must have a schema that runs.
+        let unknown_null = json!({"unexpected": null});
+        for tool in GiteaMcp::list_tools_payload().tools {
+            assert!(
+                published_schema_violation(&tool.name, &unknown_null).is_some(),
+                "{}",
+                tool.name
+            );
         }
     }
 
@@ -3437,6 +5539,589 @@ mod tests {
                 .expect("write response");
         });
         (format!("http://{address}"), upstream)
+    }
+
+    /// One scripted exchange: the request line the server expects, whether
+    /// it must arrive on the Basic Auth lane (`true`) or the service token
+    /// lane, and the response to send.
+    type Exchange = (&'static str, bool, &'static str, &'static str);
+
+    /// Serve `script` in order on one loopback listener and hand back every
+    /// request body, so a test can see exactly what reached Gitea.
+    async fn loopback_script(
+        script: Vec<Exchange>,
+    ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener");
+        let address = listener.local_addr().expect("listener address");
+        let upstream = tokio::spawn(async move {
+            let mut bodies = Vec::new();
+            for (request_line, basic, status, body) in script {
+                // A request the code skipped fails the test instead of
+                // hanging it.
+                let (mut socket, _) =
+                    tokio::time::timeout(Duration::from_secs(5), listener.accept())
+                        .await
+                        .unwrap_or_else(|_| panic!("expected request never came: {request_line}"))
+                        .expect("request");
+                let mut request = Vec::new();
+                let (header_end, length) = loop {
+                    let mut chunk = [0_u8; 4_096];
+                    let read = socket.read(&mut chunk).await.expect("read request");
+                    assert_ne!(read, 0, "request ended early");
+                    request.extend_from_slice(&chunk[..read]);
+                    if let Some(end) = request.windows(4).position(|part| part == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
+                        let length = head
+                            .lines()
+                            .find_map(|line| line.strip_prefix("content-length: "))
+                            .map_or(0, |value| value.trim().parse::<usize>().expect("length"));
+                        if request.len() >= end + 4 + length {
+                            break (end, length);
+                        }
+                    }
+                };
+                let head = String::from_utf8_lossy(&request[..header_end]).to_string();
+                assert!(head.starts_with(request_line), "{head}");
+                let expected_auth = if basic {
+                    "authorization: basic dG9rZW4tdXNlcjp0b2tlbi1wYXNzd29yZA=="
+                } else {
+                    "authorization: token test-token"
+                };
+                assert!(
+                    head.to_ascii_lowercase()
+                        .contains(expected_auth.to_ascii_lowercase().as_str()),
+                    "{head}"
+                );
+                bodies.push(
+                    String::from_utf8_lossy(&request[header_end + 4..header_end + 4 + length])
+                        .to_string(),
+                );
+                let response = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket
+                    .write_all(response.as_bytes())
+                    .await
+                    .expect("write response");
+            }
+            // Anything beyond the script is a request the code under test
+            // should not have made, such as an unwanted revocation.
+            assert!(
+                tokio::time::timeout(Duration::from_millis(500), listener.accept())
+                    .await
+                    .is_err(),
+                "a request arrived after the scripted exchanges"
+            );
+            bodies
+        });
+        (format!("http://{address}"), upstream)
+    }
+
+    fn token_to_secrets_server(upstream_url: &str) -> GiteaMcp {
+        let client = Arc::new(
+            GiteaClient::new(upstream_url, "test-token", Duration::from_secs(1)).expect("client"),
+        );
+        let token_client = Arc::new(
+            TokenLifecycleClient::new(
+                upstream_url,
+                "token-user",
+                "token-password",
+                Duration::from_secs(1),
+            )
+            .expect("token client"),
+        );
+        GiteaMcp::new(client, token_client)
+    }
+
+    fn token_to_secrets_request(scopes: Value, secrets: Value) -> CallToolRequestParams {
+        CallToolRequestParams::new(token_to_secrets::TOOL_NAME).with_arguments(Map::from_iter([
+            ("username".to_owned(), json!("release-bot")),
+            ("name".to_owned(), json!("release-tags")),
+            ("scopes".to_owned(), scopes),
+            ("secrets".to_owned(), secrets),
+        ]))
+    }
+
+    const ELIGIBLE_ACCOUNT: &str =
+        r#"{"id":15,"login":"release-bot","is_admin":false,"prohibit_login":false,"active":true}"#;
+    const CREATED_TOKEN: &str = r#"{"id":31,"name":"release-tags","scopes":["write:repository"],"sha1":"delegated-secret-value","token_last_eight":"et-value","created_at":null}"#;
+
+    #[tokio::test]
+    async fn token_to_secrets_stores_the_token_without_returning_it() {
+        let (url, upstream) = loopback_script(vec![
+            (
+                "GET /api/v1/users/release-bot HTTP/1.1",
+                true,
+                "200 OK",
+                ELIGIBLE_ACCOUNT,
+            ),
+            (
+                "POST /api/v1/users/release-bot/tokens HTTP/1.1",
+                true,
+                "201 Created",
+                CREATED_TOKEN,
+            ),
+            (
+                "PUT /api/v1/repos/owner/one/actions/secrets/RELEASE_TOKEN HTTP/1.1",
+                false,
+                "201 Created",
+                "",
+            ),
+            (
+                "PUT /api/v1/repos/owner/two/actions/secrets/RELEASE_TOKEN HTTP/1.1",
+                false,
+                "204 No Content",
+                "",
+            ),
+        ])
+        .await;
+        let result = token_to_secrets_server(&url)
+            .invoke_tool(token_to_secrets_request(
+                json!(["write:repository"]),
+                json!([
+                    {"owner": "owner", "repo": "one", "name": "RELEASE_TOKEN"},
+                    {"owner": "owner", "repo": "two", "name": "RELEASE_TOKEN"}
+                ]),
+            ))
+            .await
+            .expect("delegated token");
+        let bodies = upstream.await.expect("upstream task");
+
+        assert_eq!(result.is_error, Some(false));
+        assert_eq!(
+            result.structured_content,
+            Some(json!({
+                "username": "release-bot",
+                "token": {"id": 31, "name": "release-tags", "scopes": ["write:repository"]},
+                "secrets": [
+                    {"owner": "owner", "repo": "one", "name": "RELEASE_TOKEN", "outcome": "stored", "status": 201},
+                    {"owner": "owner", "repo": "two", "name": "RELEASE_TOKEN", "outcome": "stored", "status": 204}
+                ],
+                "revocation": "not_needed"
+            }))
+        );
+        let rendered = format!("{result:?}");
+        assert!(!rendered.contains("delegated-secret-value"), "{rendered}");
+        assert!(!rendered.contains("et-value"), "{rendered}");
+        assert_eq!(
+            bodies[1],
+            r#"{"name":"release-tags","scopes":["write:repository"]}"#
+        );
+        for body in &bodies[2..] {
+            assert_eq!(body, r#"{"data":"delegated-secret-value"}"#);
+        }
+    }
+
+    /// Collects formatted log output for assertions.
+    #[derive(Clone, Default)]
+    struct LogBuffer(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogBuffer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("log buffer").extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl LogBuffer {
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().expect("log buffer")).into_owned()
+        }
+    }
+
+    /// One process-wide log buffer. A thread-local subscriber is not enough
+    /// here: tests on other threads reach the same call sites without one,
+    /// and tracing's shared call-site cache can then disable the event for
+    /// every thread. Readers filter for their own lines.
+    fn process_logs() -> &'static LogBuffer {
+        static LOGS: LazyLock<LogBuffer> = LazyLock::new(|| {
+            let logs = LogBuffer::default();
+            let writer = logs.clone();
+            tracing::subscriber::set_global_default(
+                tracing_subscriber::fmt()
+                    .with_ansi(false)
+                    .with_writer(move || writer.clone())
+                    .finish(),
+            )
+            .expect("no other test installs a global subscriber");
+            logs
+        });
+        &LOGS
+    }
+
+    #[tokio::test]
+    async fn token_to_secrets_audits_the_caller_and_never_the_value() {
+        let logs = process_logs();
+        let (url, upstream) = loopback_script(vec![
+            (
+                "GET /api/v1/users/release-bot HTTP/1.1",
+                true,
+                "200 OK",
+                ELIGIBLE_ACCOUNT,
+            ),
+            (
+                "POST /api/v1/users/release-bot/tokens HTTP/1.1",
+                true,
+                "201 Created",
+                CREATED_TOKEN,
+            ),
+            (
+                "PUT /api/v1/repos/owner/one/actions/secrets/RELEASE_TOKEN HTTP/1.1",
+                false,
+                "201 Created",
+                "",
+            ),
+        ])
+        .await;
+        let mcp = token_to_secrets_server(&url)
+            .for_owner(ResourceOwner::verified("https://gateway.test", "audit-caller").unwrap())
+            .expect("caller");
+        mcp.invoke_tool(token_to_secrets_request(
+            json!(["write:repository"]),
+            json!([{"owner": "owner", "repo": "one", "name": "RELEASE_TOKEN"}]),
+        ))
+        .await
+        .expect("delegated token");
+        upstream.await.expect("upstream task");
+        // A schema refusal is audited too, without its arguments.
+        mcp.invoke_tool(token_to_secrets_request(
+            json!(["write:admin"]),
+            json!([{"owner": "owner", "repo": "one", "name": "RELEASE_TOKEN"}]),
+        ))
+        .await
+        .expect_rejection("admin scope");
+
+        let text = logs.text();
+        // Only this test calls as "audit-caller".
+        let events: Vec<&str> = text
+            .lines()
+            .filter(|line| {
+                line.contains("delegated access token") && line.contains("\"audit-caller\"")
+            })
+            .collect();
+        assert_eq!(events.len(), 2, "{text}");
+        for expected in [
+            "gitea_server::diagnostics",
+            "event=\"stored\"",
+            "actor_subject=\"audit-caller\"",
+            "target_user=\"release-bot\"",
+            "token_name=\"release-tags\"",
+            "token_id=Some(31)",
+            "scopes=write:repository",
+            "secrets_stored=1",
+        ] {
+            assert!(
+                events[0].contains(expected),
+                "{expected} missing: {}",
+                events[0]
+            );
+        }
+        assert!(
+            events[1].contains("event=\"refused_arguments\""),
+            "{}",
+            events[1]
+        );
+        assert!(
+            events[1].contains("actor_subject=\"audit-caller\""),
+            "{}",
+            events[1]
+        );
+        assert!(!text.contains("delegated-secret-value"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn token_to_secrets_refuses_ineligible_accounts_before_creating_a_token() {
+        for account in [
+            r#"{"login":"release-bot","is_admin":true,"prohibit_login":false,"active":true}"#,
+            r#"{"login":"release-bot","is_admin":false,"prohibit_login":true,"active":true}"#,
+            // What Gitea shows a caller that may not see the account's status.
+            r#"{"login":"release-bot","is_admin":false,"prohibit_login":false,"active":false}"#,
+            r#"{"login":"release-bot"}"#,
+            r#"{"login":"release-bot","prohibit_login":false,"active":true}"#,
+            r#"{"login":"release-bot","is_admin":false,"active":true}"#,
+            r#"{"login":"someone-else","is_admin":false,"prohibit_login":false,"active":true}"#,
+        ] {
+            let (url, upstream) = loopback_script(vec![(
+                "GET /api/v1/users/release-bot HTTP/1.1",
+                true,
+                "200 OK",
+                account,
+            )])
+            .await;
+            let error = token_to_secrets_server(&url)
+                .invoke_tool(token_to_secrets_request(
+                    json!(["write:repository"]),
+                    json!([{"owner": "owner", "repo": "one", "name": "RELEASE_TOKEN"}]),
+                ))
+                .await
+                .expect_rejection("ineligible account");
+            assert!(error.contains("no token was created"), "{account}: {error}");
+            // The script has one exchange, so any token request would fail it.
+            upstream.await.expect("upstream task");
+        }
+    }
+
+    #[tokio::test]
+    async fn token_to_secrets_refuses_admin_scopes_without_contacting_gitea() {
+        // Nothing listens here; a request would fail as a transport error
+        // rather than the policy refusal asserted below.
+        let mcp = token_to_secrets_server("http://127.0.0.1:9");
+        for scopes in [
+            json!(["all"]),
+            json!(["write:admin"]),
+            json!(["read:admin", "read:user"]),
+        ] {
+            let error = mcp
+                .invoke_tool(token_to_secrets_request(
+                    scopes,
+                    json!([{"owner": "owner", "repo": "one", "name": "RELEASE_TOKEN"}]),
+                ))
+                .await
+                .expect_rejection("administrative scope");
+            assert!(
+                error.contains("cannot be given") || error.contains("tool schema"),
+                "{error}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn token_to_secrets_says_a_failed_account_lookup_created_nothing() {
+        let error = token_to_secrets_server("http://127.0.0.1:9")
+            .invoke_tool(token_to_secrets_request(
+                json!(["write:repository"]),
+                json!([{"owner": "owner", "repo": "one", "name": "RELEASE_TOKEN"}]),
+            ))
+            .await
+            .expect_rejection("unreachable Gitea");
+        assert!(error.contains("no token was created"), "{error}");
+
+        let result = token_to_secrets_server("http://127.0.0.1:9")
+            .invoke_tool(token_to_secrets_request(
+                json!(["write:repository"]),
+                json!([{"owner": "owner", "repo": "one", "name": "RELEASE_TOKEN"}]),
+            ))
+            .await
+            .expect("tool result");
+        let meta = result.meta.expect("outcome metadata");
+        assert_eq!(meta.0[OUTCOME_META]["safe_to_retry"], json!(true));
+    }
+
+    #[tokio::test]
+    async fn token_to_secrets_names_a_created_token_whose_reply_was_unreadable() {
+        let (url, upstream) = loopback_script(vec![
+            (
+                "GET /api/v1/users/release-bot HTTP/1.1",
+                true,
+                "200 OK",
+                ELIGIBLE_ACCOUNT,
+            ),
+            (
+                "POST /api/v1/users/release-bot/tokens HTTP/1.1",
+                true,
+                "201 Created",
+                "{}",
+            ),
+        ])
+        .await;
+        let error = token_to_secrets_server(&url)
+            .invoke_tool(token_to_secrets_request(
+                json!(["write:repository"]),
+                json!([{"owner": "owner", "repo": "one", "name": "RELEASE_TOKEN"}]),
+            ))
+            .await
+            .expect_rejection("unreadable creation reply");
+        upstream.await.expect("upstream task");
+        // No revocation by name: the script has no DELETE and fails on one.
+        assert!(error.contains("\"release-tags\" may now exist"), "{error}");
+        assert!(
+            error.contains("confirm no other call created it"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn token_to_secrets_revokes_a_token_no_secret_received() {
+        let (url, upstream) = loopback_script(vec![
+            (
+                "GET /api/v1/users/release-bot HTTP/1.1",
+                true,
+                "200 OK",
+                ELIGIBLE_ACCOUNT,
+            ),
+            (
+                "POST /api/v1/users/release-bot/tokens HTTP/1.1",
+                true,
+                "201 Created",
+                CREATED_TOKEN,
+            ),
+            (
+                "PUT /api/v1/repos/owner/one/actions/secrets/RELEASE_TOKEN HTTP/1.1",
+                false,
+                "404 Not Found",
+                r#"{"message":"repository does not exist"}"#,
+            ),
+            (
+                "DELETE /api/v1/users/release-bot/tokens/31 HTTP/1.1",
+                true,
+                "204 No Content",
+                "",
+            ),
+        ])
+        .await;
+        let result = token_to_secrets_server(&url)
+            .invoke_tool(token_to_secrets_request(
+                json!(["write:repository"]),
+                json!([{"owner": "owner", "repo": "one", "name": "RELEASE_TOKEN"}]),
+            ))
+            .await
+            .expect("tool result");
+        upstream.await.expect("upstream task");
+
+        assert_eq!(result.is_error, Some(true));
+        let content = result.structured_content.expect("report");
+        assert_eq!(content["revocation"], json!("revoked"));
+        assert_eq!(content["secrets"][0]["outcome"], json!("refused"));
+        assert_eq!(content["secrets"][0]["status"], json!(404));
+    }
+
+    #[tokio::test]
+    async fn token_to_secrets_keeps_a_token_some_secret_received() {
+        let (url, upstream) = loopback_script(vec![
+            (
+                "GET /api/v1/users/release-bot HTTP/1.1",
+                true,
+                "200 OK",
+                ELIGIBLE_ACCOUNT,
+            ),
+            (
+                "POST /api/v1/users/release-bot/tokens HTTP/1.1",
+                true,
+                "201 Created",
+                CREATED_TOKEN,
+            ),
+            (
+                "PUT /api/v1/repos/owner/one/actions/secrets/RELEASE_TOKEN HTTP/1.1",
+                false,
+                "201 Created",
+                "",
+            ),
+            (
+                "PUT /api/v1/repos/owner/two/actions/secrets/RELEASE_TOKEN HTTP/1.1",
+                false,
+                "403 Forbidden",
+                r#"{"message":"forbidden"}"#,
+            ),
+        ])
+        .await;
+        let result = token_to_secrets_server(&url)
+            .invoke_tool(token_to_secrets_request(
+                json!(["write:repository"]),
+                json!([
+                    {"owner": "owner", "repo": "one", "name": "RELEASE_TOKEN"},
+                    {"owner": "owner", "repo": "two", "name": "RELEASE_TOKEN"}
+                ]),
+            ))
+            .await
+            .expect("tool result");
+        // A revoke request would arrive after the script and fail it.
+        upstream.await.expect("upstream task");
+
+        assert_eq!(result.is_error, Some(true));
+        let content = result.structured_content.expect("report");
+        assert_eq!(content["revocation"], json!("not_needed"));
+        assert_eq!(content["secrets"][0]["outcome"], json!("stored"));
+        assert_eq!(content["secrets"][1]["outcome"], json!("refused"));
+    }
+
+    #[tokio::test]
+    async fn token_to_secrets_keeps_a_token_when_a_write_may_have_landed() {
+        // A proxy's 502 can follow a request Gitea carried out, so the secret
+        // may hold the token and it must not be revoked.
+        let (url, upstream) = loopback_script(vec![
+            (
+                "GET /api/v1/users/release-bot HTTP/1.1",
+                true,
+                "200 OK",
+                ELIGIBLE_ACCOUNT,
+            ),
+            (
+                "POST /api/v1/users/release-bot/tokens HTTP/1.1",
+                true,
+                "201 Created",
+                CREATED_TOKEN,
+            ),
+            (
+                "PUT /api/v1/repos/owner/one/actions/secrets/RELEASE_TOKEN HTTP/1.1",
+                false,
+                "502 Bad Gateway",
+                r#"{"message":"bad gateway"}"#,
+            ),
+        ])
+        .await;
+        let result = token_to_secrets_server(&url)
+            .invoke_tool(token_to_secrets_request(
+                json!(["write:repository"]),
+                json!([{"owner": "owner", "repo": "one", "name": "RELEASE_TOKEN"}]),
+            ))
+            .await
+            .expect("tool result");
+        upstream.await.expect("upstream task");
+
+        assert_eq!(result.is_error, Some(true));
+        let content = result.structured_content.expect("report");
+        assert_eq!(content["secrets"][0]["outcome"], json!("unknown"));
+        assert_eq!(content["secrets"][0]["status"], json!(502));
+        assert_eq!(content["revocation"], json!("not_needed"));
+    }
+
+    #[tokio::test]
+    async fn token_to_secrets_reports_a_refused_revocation() {
+        let (url, upstream) = loopback_script(vec![
+            (
+                "GET /api/v1/users/release-bot HTTP/1.1",
+                true,
+                "200 OK",
+                ELIGIBLE_ACCOUNT,
+            ),
+            (
+                "POST /api/v1/users/release-bot/tokens HTTP/1.1",
+                true,
+                "201 Created",
+                CREATED_TOKEN,
+            ),
+            (
+                "PUT /api/v1/repos/owner/one/actions/secrets/RELEASE_TOKEN HTTP/1.1",
+                false,
+                "404 Not Found",
+                r#"{"message":"repository does not exist"}"#,
+            ),
+            (
+                "DELETE /api/v1/users/release-bot/tokens/31 HTTP/1.1",
+                true,
+                "403 Forbidden",
+                r#"{"message":"forbidden"}"#,
+            ),
+        ])
+        .await;
+        let result = token_to_secrets_server(&url)
+            .invoke_tool(token_to_secrets_request(
+                json!(["write:repository"]),
+                json!([{"owner": "owner", "repo": "one", "name": "RELEASE_TOKEN"}]),
+            ))
+            .await
+            .expect("tool result");
+        upstream.await.expect("upstream task");
+
+        let content = result.structured_content.expect("report");
+        assert_eq!(content["revocation"], json!("failed"));
     }
 
     async fn loopback_basic(
@@ -3610,10 +6295,13 @@ mod tests {
         // tells a client the request could not be processed at all, which hides
         // a status that was delivered perfectly well and sends a caller looking
         // for a fault in the wrong place.
-        let result = upstream_failure(&ApiError::Upstream {
-            status: 422,
-            message: "access token name has already been used".to_string(),
-        })
+        let result = upstream_failure(
+            &offline_mcp(),
+            &ApiError::Upstream {
+                status: 422,
+                message: "access token name has already been used".to_string(),
+            },
+        )
         .expect("a refusal is a tool result");
         assert_eq!(result.is_error, Some(true));
         let rendered = format!("{:?}", result.content);
@@ -3633,14 +6321,17 @@ mod tests {
 
     #[test]
     fn a_refused_version_call_is_also_a_tool_error() {
-        // server.version is the third hand-written tool and had the same
+        // server_version is the third hand-written tool and had the same
         // protocol-error framing. Reachability matters more than the tool does:
         // a client that special-cases protocol failures would treat a Gitea
         // refusal here differently from the identical refusal on any other tool.
-        let result = upstream_failure(&ApiError::Upstream {
-            status: 503,
-            message: "server is in maintenance mode".to_string(),
-        })
+        let result = upstream_failure(
+            &offline_mcp(),
+            &ApiError::Upstream {
+                status: 503,
+                message: "server is in maintenance mode".to_string(),
+            },
+        )
         .expect("a refusal is a tool result");
         assert_eq!(result.is_error, Some(true));
         let rendered = format!("{:?}", result.content);
@@ -3651,14 +6342,16 @@ mod tests {
     }
 
     #[test]
-    fn invalid_token_input_stays_a_protocol_error() {
+    fn invalid_token_input_is_refused_as_an_argument_error() {
         // The counterpart: a call that was never valid to make is a fault in
-        // the request, not an answer from Gitea, and belongs at the protocol
-        // level where a client will not mistake it for an upstream refusal.
-        let error = upstream_failure(&ApiError::InvalidAccessTokenInput(
-            "token identifier must be positive",
-        ))
-        .expect_err("bad input is a protocol error");
+        // the request, not an answer from Gitea. It is refused as an argument
+        // error, which `invoke_tool` delivers as a tool result.
+        let error = upstream_failure(
+            &offline_mcp(),
+            &ApiError::InvalidAccessTokenInput("token identifier must be positive"),
+        )
+        .expect_err("bad input is an argument error");
+        assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
         assert!(error.message.contains("must be positive"));
     }
 
@@ -3710,7 +6403,7 @@ mod tests {
             json!({"next_page":2,"total_count":125,"complete":false})
         );
         let schema = Value::Object(generated_output_schema());
-        assert!(jsonschema::validator_for(&schema).unwrap().is_valid(value));
+        assert!(crate::compile_schema(&schema).unwrap().is_valid(value));
         assert!(measured_len(&result) <= 8_192);
     }
 
@@ -3923,7 +6616,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("{name} is registered"));
             let schema =
                 Value::Object((**tool.output_schema.as_ref().expect("output schema")).clone());
-            let validator = jsonschema::draft4::new(&schema).expect("schema compiles");
+            let validator = crate::compile_schema(&schema).expect("schema compiles");
 
             let structured = mcp
                 .bound_value(name, &value, false)
@@ -4007,9 +6700,9 @@ mod tests {
             .tools
             .into_iter()
             .find(|tool| tool.name == lanes::READ_TOOL)
-            .expect("api.read");
+            .expect("api_read");
         let schema = Value::Object((*tool.output_schema.expect("output schema")).clone());
-        let validator = jsonschema::draft4::new(&schema).expect("schema compiles");
+        let validator = crate::compile_schema(&schema).expect("schema compiles");
 
         assert!(
             validator.is_valid(&displaced),
@@ -4106,9 +6799,12 @@ mod tests {
                             .clone(),
                     ),
                 )
-                .await;
-            assert_eq!(selected.is_ok(), owns);
-            if let Ok(selected) = selected {
+                .await
+                .expect("a selection is answered with a tool result");
+            // Another caller's stored result reads as missing, delivered as a
+            // tool result the model can see rather than as a protocol error.
+            assert_eq!(selected.is_error, Some(!owns));
+            if owns {
                 assert_eq!(selected.meta.unwrap().0[SENSITIVE_RESULT_META], true);
                 assert!(
                     selected.structured_content.unwrap()["selection"]["data"]
@@ -4116,6 +6812,8 @@ mod tests {
                         .unwrap()
                         .contains("FAILURE:")
                 );
+            } else {
+                assert!(selected.structured_content.is_none());
             }
             let grant = peer
                 .send_request(rmcp::model::ClientRequest::CustomRequest(
@@ -4179,7 +6877,7 @@ mod tests {
         assert!(stored.sensitive, "classification travels with the payload");
     }
 
-    fn resource_meta(contents: &rmcp::model::ResourceContents) -> Option<Meta> {
+    fn resource_meta(contents: &rmcp::model::ResourceContents) -> Option<MetaObject> {
         match contents {
             rmcp::model::ResourceContents::TextResourceContents { meta, .. }
             | rmcp::model::ResourceContents::BlobResourceContents { meta, .. } => meta.clone(),
@@ -4504,9 +7202,9 @@ mod tests {
             .tools
             .into_iter()
             .find(|tool| tool.name == lanes::READ_TOOL)
-            .expect("api.read");
+            .expect("api_read");
         let schema = Value::Object((*tool.output_schema.expect("output schema")).clone());
-        let validator = jsonschema::draft4::new(&schema).expect("schema compiles");
+        let validator = crate::compile_schema(&schema).expect("schema compiles");
         assert!(validator.is_valid(&structured));
     }
 
@@ -4648,10 +7346,7 @@ mod tests {
         assert_no_retry_directive(&exhausted, "budget-exhausted detail");
 
         // And the message a caller sees when the handle has already gone.
-        assert_no_retry_directive(
-            &missing_resource_message("gitea-response:/x/0"),
-            "missing-resource message",
-        );
+        assert_no_retry_directive(MISSING_RESOURCE_MESSAGE, "missing-resource message");
     }
 
     fn assert_no_retry_directive(message: &str, what: &str) {
@@ -5190,15 +7885,15 @@ mod tests {
         // no benefit to the reader.
         for moving in ["467", "471", "239", "165", "63", "25", "32"] {
             assert!(
-                !SERVER_INSTRUCTIONS.contains(moving),
+                !server_instructions().contains(moving),
                 "instructions cite {moving}, which moves with the catalog"
             );
         }
-        assert!(SERVER_INSTRUCTIONS.contains(CATALOG_INDEX_URI));
-        assert!(SERVER_INSTRUCTIONS.contains("catalog.search"));
-        assert!(SERVER_INSTRUCTIONS.contains("catalog.describe"));
-        assert!(SERVER_INSTRUCTIONS.contains("gitea-response:"));
-        assert!(SERVER_INSTRUCTIONS.contains(SENSITIVE_RESULT_META));
+        assert!(server_instructions().contains(CATALOG_INDEX_URI));
+        assert!(server_instructions().contains("catalog_search"));
+        assert!(server_instructions().contains("catalog_describe"));
+        assert!(server_instructions().contains("gitea-response:"));
+        assert!(server_instructions().contains(SENSITIVE_RESULT_META));
     }
 
     #[test]
@@ -5306,7 +8001,7 @@ mod tests {
             rmcp::model::ResourceContents::TextResourceContents {
                 text, mime_type, ..
             } => {
-                assert!(text.starts_with("# tool"));
+                assert!(text.starts_with("# name"));
                 assert_eq!(mime_type.as_deref(), Some("text/tab-separated-values"));
             }
             other => panic!("unexpected contents: {other:?}"),
