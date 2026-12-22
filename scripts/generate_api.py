@@ -273,9 +273,9 @@ BASIC_AUTH_OPERATIONS = {
     "userGetTokens",
 }
 BASIC_AUTH_REPLACEMENTS = {
-    "userCreateToken": "access_token.create",
-    "userDeleteAccessToken": "access_token.revoke",
-    "userGetTokens": "access_token.list",
+    "userCreateToken": "access_token_create",
+    "userDeleteAccessToken": "access_token_revoke",
+    "userGetTokens": "access_token_list",
 }
 SECRET_RESULT_OPERATIONS = {
     "adminCreateRunnerRegistrationToken",
@@ -563,7 +563,7 @@ def build_input_schema(
 
 def compatibility(operation_id: str) -> tuple[bool, str, str | None]:
     if operation_id == "getVersion":
-        return False, "covered", "server.version"
+        return False, "covered", "server_version"
     if operation_id in BASIC_AUTH_OPERATIONS:
         return False, "covered_basic_auth", BASIC_AUTH_REPLACEMENTS[operation_id]
     return True, "supported", None

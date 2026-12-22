@@ -72,12 +72,19 @@ async fn run(cli: Cli, settings: Settings) -> anyhow::Result<()> {
             .map(Arc::new)
         })
         .transpose()?;
+    if gitea_mcp::package_upload::set_max_file_bytes(settings.package_uploads.max_bytes).is_err() {
+        anyhow::bail!("the package file size limit was set twice");
+    }
     let files = settings
         .file_public_origin
         .as_deref()
         .map(|origin| {
-            gitea_mcp::files::FilePlane::new(origin, std::time::Duration::from_mins(1))
-                .map_err(anyhow::Error::msg)
+            gitea_mcp::files::FilePlane::with_package_staging(
+                origin,
+                std::time::Duration::from_mins(1),
+                settings.package_uploads.staging(),
+            )
+            .map_err(|message| anyhow::anyhow!("file transfers could not start: {message}"))
         })
         .transpose()?;
     let cancellation = CancellationToken::new();

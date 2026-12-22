@@ -12,8 +12,8 @@ Actions, and manage repositories through your MCP client.
 
 mcp-gitea-rs is a Rust service that connects an AI client to Gitea's API. It
 exposes an MCP server and acts as a Gitea API client. MCP (Model Context Protocol)
-lets an AI application discover and call these operations as tools. The service
-provides typed operations from the pinned Gitea specification, plus repository
+lets an AI application discover these operations and run them through the
+server's tools. The service provides typed operations from the pinned Gitea specification, plus repository
 setup and access-token workflows.
 
 **[Run with Docker](#run-with-docker)** ·
@@ -31,7 +31,7 @@ inputs without constructing REST paths or shell commands.
 catalog. Large results can be returned as temporary resource links; the client
 can retrieve them from another session authenticated as the same identity. See [result handling](docs/clients.md#temporary-results).
 
-**Set up a repository.** Use `repository.bootstrap` to create or adopt a
+**Set up a repository.** Use `repository_bootstrap` to create or adopt a
 repository and apply its settings. Optional access-token creation needs
 separate credentials. Partial failures report completed steps and recovery
 options; bootstrap is not a transaction.
@@ -52,7 +52,8 @@ amd64 and the pinned upstream is Gitea 1.26.4.
 
 You need Docker, Python 3 for the bearer-generation step below, a reachable
 Gitea instance, a service PAT, and an MCP client supporting Streamable HTTP,
-custom Authorization headers, and MCP sessions. See [tested clients](docs/clients.md).
+custom Authorization headers, and either MCP sessions or MCP protocol 2026-07-28.
+See [tested clients](docs/clients.md).
 The first build downloads public dependencies and can take several minutes.
 
 ### Build and configure
@@ -122,11 +123,11 @@ read [configuration](docs/configuration.md) before exposing the listener.
 
 In your client's tool interface:
 
-1. Call `server.version` with `{}`. Expect a successful response containing
+1. Call `server_version` with `{}`. Expect a successful response containing
    the upstream Gitea version. This checks connectivity, not authenticated access.
-2. Call `catalog.search` with `{"query":"repository.get","limit":5}`.
-3. Call `catalog.describe` with `{"operation_id":"repository.get","detail":"full"}`.
-   Inspect the returned schema, then call `api.read` with the arguments below,
+2. Call `catalog_search` with `{"query":"repository.get","limit":5}`.
+3. Call `catalog_describe` with `{"operation_id":"repository.get","detail":"full"}`.
+   Inspect the returned schema, then call `api_read` with the arguments below,
    replacing the owner and repository with a private repository accessible to
    the service account:
 
@@ -138,9 +139,9 @@ In your client's tool interface:
 ```
 
 A successful private-repository read confirms authenticated access for that
-operation. Use a disposable repository for your first mutation. Generated
-operation names are invoked through their `api.*` execution lane, not directly
-as MCP tools. See [the operation reference](docs/operations.md).
+operation. Use a disposable repository for your first mutation. Operations are
+run through the `api_read`, `api_mutate`, `api_destroy`, and `api_admin`
+tools, not called directly as MCP tools. See [the operation reference](docs/operations.md).
 
 When finished, stop and remove the local container:
 
@@ -149,9 +150,12 @@ docker rm --force mcp-gitea-rs
 ```
 
 Your local `.env` and built image remain. Remove the credential file locally
-when no longer needed. For deployments, an authenticated Docker client can
-instead pull `ghcr.io/chrisbennight/mcp-gitea-rs:sha-<commit>` after CI publishes
-it. Prefer a SHA tag or digest. See [container releases](docs/releases.md).
+when no longer needed. For deployments, pull the published image instead. When
+a push to `main` changes the image, CI publishes
+`ghcr.io/chrisbennight/mcp-gitea-rs` as `sha-<commit>` and `latest`. A
+`vMAJOR.MINOR.PATCH` tag that matches the version in `Cargo.toml` publishes
+`sha-<commit>` and the version tag. Prefer a
+SHA tag or digest.
 
 ## Deployment and compatibility
 
@@ -166,9 +170,15 @@ not. Other container platforms and Gitea or Forgejo versions are not yet
 validated. [Client compatibility](docs/clients.md) records the tested SDKs and
 their limits. [Security](SECURITY.md) explains the account and network boundary.
 
-`repository.secret.set_from_file` provides a bounded secret-upload workflow,
-but requires a client or gateway implementing the file-transfer extension.
-Ordinary MCP tool calls alone are insufficient. See [file transfers](docs/clients.md#file-transfers).
+`repository_secret_set` provides a bounded secret-upload workflow, and
+`package_upload` publishes a file larger than 64 KiB, and up to 2 GiB by
+default, to Gitea's generic package registry. Both require a client or gateway implementing the
+file-transfer extension, and `package_upload` also needs a staging directory
+([configuration](docs/configuration.md)). Ordinary MCP tool calls alone are
+insufficient. See [file transfers](docs/clients.md#file-transfers).
+`access_token_to_secrets` needs no upload: it creates a token for another,
+non-administrator account and stores it straight into repository secrets. See
+[tokens for other accounts](docs/architecture/security.md#tokens-for-other-accounts).
 
 ## Help and contributions
 
@@ -181,10 +191,9 @@ or private repository data. Report vulnerabilities through [Security](SECURITY.m
 
 Maintained by [Chris Bennight](https://github.com/chrisbennight).
 Documentation fixes, bug reports, and focused contributions are welcome.
-[Contributing](CONTRIBUTING.md) covers development, tests, and review; no access
-to the maintainer's lab or paid evaluation service is needed. The
-[preparation plan](PLAN.md) records remaining public-release work, and
-[architectural decisions](DECISIONS.md) explain the implementation constraints.
+[Contributing](CONTRIBUTING.md) covers development and tests, and the
+[architecture documents](docs/architecture/README.md) explain how the server
+works.
 
 ## License
 

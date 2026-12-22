@@ -6,10 +6,24 @@ use serde_json::{Map, Value, json};
 
 use crate::resources::StoredResource;
 
-pub const TOOL: &str = "result.select";
+pub const TOOL: &str = "result_select";
 const MAX_REPLY_BYTES: usize = 8 * 1024;
 const MAX_JSON_BYTES: usize = 2 * 1024 * 1024;
 const MAX_WINDOW_BYTES: usize = 4096;
+
+/// The default stored-result size limit as a schema bound. No payload stored
+/// under that limit has more bytes, rows or lines than this.
+#[expect(
+    clippy::cast_possible_wrap,
+    reason = "16 MiB is far below the largest i64"
+)]
+const MAX_COUNT: i64 = crate::DEFAULT_MAX_STORED_RESULT_BYTES as i64;
+
+/// Allowed `offset` and `context_lines`.
+const COUNT_FROM_ZERO: crate::IntegerRange = crate::IntegerRange::new(0, MAX_COUNT);
+
+/// Allowed `limit`.
+const COUNT_FROM_ONE: crate::IntegerRange = crate::IntegerRange::new(1, MAX_COUNT);
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -38,7 +52,7 @@ fn invalid(message: &'static str) -> McpError {
 }
 
 pub fn tool() -> rmcp::model::Tool {
-    use rmcp::model::{Meta, Tool, ToolAnnotations};
+    use rmcp::model::{MetaObject, Tool, ToolAnnotations};
     use std::{borrow::Cow, sync::Arc};
     let mut tool = Tool::new(
         Cow::Borrowed(TOOL),
@@ -49,10 +63,10 @@ pub fn tool() -> rmcp::model::Tool {
             json!({
                 "uri":{"type":"string","minLength":1,"maxLength":512},
                 "mode":{"type":"string","enum":["text","search","json"]},
-                "offset":{"type":"integer","minimum":0,"description":"UTF-8 byte offset for text/search, or row offset for a JSON array."},
-                "limit":{"type":"integer","minimum":1,"description":"Maximum selection bytes for text/search, or rows for JSON; the reply byte bound may reduce this."},
+                "offset":COUNT_FROM_ZERO.schema("UTF-8 byte offset for text/search, or row offset for a JSON array."),
+                "limit":COUNT_FROM_ONE.schema("Maximum selection bytes for text/search, or rows for JSON; the reply byte bound may reduce this."),
                 "text":{"type":"string","minLength":1,"maxLength":128,"description":"Search-only literal, at most 128 UTF-8 bytes; no regular expressions."},
-                "context_lines":{"type":"integer","minimum":0},
+                "context_lines":COUNT_FROM_ZERO.schema("Search-only number of lines kept before and after the match; 2 when omitted."),
                 "pointer":{"type":"string","maxLength":512,"description":"JSON-only pointer, at most 512 UTF-8 bytes; empty selects the root."},
                 "fields":{"type":"array","maxItems":16,"items":{"type":"string","maxLength":128},"description":"Exact JSON object field names, each at most 128 UTF-8 bytes."}
             }),
@@ -66,7 +80,7 @@ pub fn tool() -> rmcp::model::Tool {
             .idempotent(true)
             .open_world(false),
     );
-    tool.meta = Some(Meta(Map::from_iter([
+    tool.meta = Some(MetaObject(Map::from_iter([
         ("org.cacahuate/administrative".into(), json!(false)),
         (crate::SENSITIVE_RESULT_META.into(), json!(true)),
     ])));
@@ -89,6 +103,9 @@ pub fn tool() -> rmcp::model::Tool {
 
 impl Arguments {
     pub fn validate(&self) -> Result<(), McpError> {
+        COUNT_FROM_ZERO.reject_above_maximum("offset", Some(self.offset))?;
+        COUNT_FROM_ONE.reject_above_maximum("limit", self.limit)?;
+        COUNT_FROM_ZERO.reject_above_maximum("context_lines", self.context_lines)?;
         if self.uri.len() > 512
             || self.limit == Some(0)
             || self
@@ -354,7 +371,7 @@ mod tests {
     #[test]
     fn large_explicit_limits_and_context_are_bounded_by_the_response() {
         let resource = resource(b"line\n".repeat(2000), "text/plain");
-        for limit in [4442, usize::MAX] {
+        for limit in [4442, crate::DEFAULT_MAX_STORED_RESULT_BYTES] {
             let result = select(
                 &resource,
                 &arguments(json!({"uri":resource.uri,"mode":"text","limit":limit})),
@@ -366,7 +383,7 @@ mod tests {
             assert!(value["selection"]["next_offset"].is_number());
             assert_eq!(value["selection"]["unit"], "bytes");
             let schema = Value::Object((*tool().output_schema.unwrap()).clone());
-            assert!(jsonschema::validator_for(&schema).unwrap().is_valid(&value));
+            assert!(crate::compile_schema(&schema).unwrap().is_valid(&value));
         }
         let result = select(
             &resource,
@@ -397,11 +414,11 @@ mod tests {
         .unwrap();
         assert_eq!(result["selection"]["data"].as_array().unwrap().len(), 200);
         assert_eq!(result["selection"]["complete"], true);
-        for field in ["limit", "context_lines"] {
-            assert!(
-                tool().input_schema["properties"][field]
-                    .get("maximum")
-                    .is_none()
+        for field in ["offset", "limit", "context_lines"] {
+            assert_eq!(
+                tool().input_schema["properties"][field]["maximum"],
+                json!(crate::DEFAULT_MAX_STORED_RESULT_BYTES),
+                "{field} is bounded by the stored-result size limit"
             );
         }
     }
@@ -454,6 +471,6 @@ mod tests {
         );
         assert_eq!(value["selection"]["next_offset"], 15);
         let schema = Value::Object((*tool().output_schema.unwrap()).clone());
-        assert!(jsonschema::validator_for(&schema).unwrap().is_valid(&value));
+        assert!(crate::compile_schema(&schema).unwrap().is_valid(&value));
     }
 }
