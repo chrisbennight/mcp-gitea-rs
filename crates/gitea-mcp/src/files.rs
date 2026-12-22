@@ -1,4 +1,10 @@
-//! Bounded, single-use uploads for secret-bearing workflow inputs.
+//! Bounded, single-use file uploads and short-lived result downloads.
+//!
+//! An upload whose declared size is at most [`MAX_SECRET_BYTES`] is held only
+//! in memory and zeroed after use, which is how secret values arrive. A larger
+//! declared upload is a package file: it is written to the operator's staging
+//! directory and is never held whole in memory; see [`PackageStaging`]. Each
+//! kind of reference is refused by the other kind's tool.
 
 use std::{
     collections::HashMap,
@@ -14,7 +20,12 @@ use thiserror::Error;
 use zeroize::{Zeroize, Zeroizing};
 
 mod downloads;
+mod packages;
 pub use downloads::{AUTHORIZE_DOWNLOAD, AuthorizeDownloadParams, AuthorizeDownloadResult};
+pub use packages::{
+    DEFAULT_PACKAGE_MAX_BYTES, PACKAGE_STAGED_PREFIX, PackageReceiver, PackageStaging, StagedBody,
+    StagedPackage,
+};
 
 pub const AUTHORIZE_UPLOAD: &str = "files/authorizeUpload";
 pub const STAGED_PREFIX: &str = "gitea-secret://staged/";
@@ -96,7 +107,7 @@ pub enum FileError {
     Expired,
     #[error("too many file transfers are outstanding")]
     TooManyOutstanding,
-    #[error("the declared secret exceeds the upload limit")]
+    #[error("the declared file exceeds the upload limit")]
     TooLarge,
     #[error("the uploaded size does not match the declaration")]
     SizeMismatch,
@@ -108,7 +119,7 @@ pub enum FileError {
     InvalidMetadata,
     #[error("secure randomness is unavailable")]
     EntropyUnavailable,
-    #[error("the staged secret is unavailable or already consumed")]
+    #[error("the uploaded file is unavailable or already consumed")]
     Unavailable,
     #[error("the staged secret must be non-empty UTF-8 text")]
     InvalidSecret,
@@ -116,6 +127,18 @@ pub enum FileError {
         "the retained payload is unavailable; do not repeat the original operation to recover it"
     )]
     MissingResult,
+    #[error("package file staging is full; retry after pending uploads finish or expire")]
+    StorageFull,
+    #[error("the staged package file could not be stored or read")]
+    StorageFailed,
+    #[error(
+        "this upload reference is for a different tool: secrets use uploads of at most 64 KiB, package files use larger ones"
+    )]
+    WrongTool,
+    #[error("files larger than 64 KiB need package uploads, which this server has not enabled")]
+    PackagesDisabled,
+    #[error("a package upload must declare its SHA-256 digest")]
+    DigestRequired,
 }
 
 impl FileError {
@@ -133,6 +156,11 @@ impl FileError {
             Self::Unavailable => "gitea_file_unavailable",
             Self::InvalidSecret => "gitea_file_invalid_secret",
             Self::MissingResult => "gitea_result_unavailable",
+            Self::StorageFull => "gitea_file_storage_full",
+            Self::StorageFailed => "gitea_file_storage_failed",
+            Self::WrongTool => "gitea_file_wrong_tool",
+            Self::PackagesDisabled => "gitea_file_packages_disabled",
+            Self::DigestRequired => "gitea_file_digest_required",
         }
     }
 }
@@ -143,6 +171,16 @@ pub struct FilePlane {
     tickets: Mutex<HashMap<String, Ticket>>,
     staged: Mutex<HashMap<String, Staged>>,
     downloads: Mutex<HashMap<String, downloads::DownloadTicket>>,
+    packages: Option<packages::Packages>,
+}
+
+/// Which kind of upload a grant is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UploadKind {
+    /// At most [`MAX_SECRET_BYTES`], received whole into memory.
+    Memory,
+    /// A package file, streamed to the staging directory.
+    Package,
 }
 
 impl FilePlane {
@@ -152,12 +190,33 @@ impl FilePlane {
     ///
     /// Returns an error unless `public_origin` is a bare HTTP(S) origin.
     pub fn new(public_origin: &str, ttl: Duration) -> Result<Arc<Self>, String> {
+        Self::with_package_staging(public_origin, ttl, None)
+    }
+
+    /// Create an upload plane that also stages package files on disk.
+    ///
+    /// The staging directory is prepared first: created if missing, cleared of
+    /// files an earlier process left, and checked for writing.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid origin or an unusable staging directory.
+    pub fn with_package_staging(
+        public_origin: &str,
+        ttl: Duration,
+        staging: Option<PackageStaging>,
+    ) -> Result<Arc<Self>, String> {
+        let public_origin = validate_public_origin(public_origin)?;
+        if let Some(staging) = &staging {
+            staging.prepare()?;
+        }
         let plane = Arc::new(Self {
-            public_origin: validate_public_origin(public_origin)?,
+            public_origin,
             ttl,
             tickets: Mutex::new(HashMap::new()),
             staged: Mutex::new(HashMap::new()),
             downloads: Mutex::new(HashMap::new()),
+            packages: staging.map(packages::Packages::new),
         });
         let weak = Arc::downgrade(&plane);
         thread::Builder::new()
@@ -197,15 +256,27 @@ impl FilePlane {
         {
             return Err(FileError::InvalidMetadata);
         }
+        let digest = params.digest.as_ref().map(decode_digest).transpose()?;
+        if let Some(size) = params.size.filter(|size| *size > MAX_SECRET_BYTES as u64) {
+            // Only a declared size above the secret limit selects disk
+            // staging, so every secret upload keeps the memory-only path.
+            let packages = self.packages.as_ref().ok_or(FileError::PackagesDisabled)?;
+            // The digest is what lets the server prove, before anything is
+            // sent to Gitea, that the staged file is the one the client meant.
+            let digest = digest.ok_or(FileError::DigestRequired)?;
+            let (upload_id, staged_id, credential) = packages.authorize(size, digest, self.ttl)?;
+            return Ok(self.upload_result(
+                params,
+                format!("{PACKAGE_STAGED_PREFIX}{staged_id}"),
+                &upload_id,
+                credential,
+            ));
+        }
         let declared_size = params
             .size
             .map(usize::try_from)
             .transpose()
             .map_err(|_| FileError::TooLarge)?;
-        if declared_size.is_some_and(|size| size > MAX_SECRET_BYTES) {
-            return Err(FileError::TooLarge);
-        }
-        let digest = params.digest.as_ref().map(decode_digest).transpose()?;
         let mut tickets = lock(&self.tickets);
         let staged = lock(&self.staged);
         if tickets.len() + staged.len() >= MAX_OUTSTANDING {
@@ -228,9 +299,24 @@ impl FilePlane {
         drop(staged);
         drop(tickets);
 
-        Ok(AuthorizeUploadResult {
+        Ok(self.upload_result(
+            params,
+            format!("{STAGED_PREFIX}{staged_id}"),
+            &upload_id,
+            credential,
+        ))
+    }
+
+    fn upload_result(
+        &self,
+        params: AuthorizeUploadParams,
+        uri: String,
+        upload_id: &str,
+        credential: String,
+    ) -> AuthorizeUploadResult {
+        AuthorizeUploadResult {
             file: FileValue {
-                uri: format!("{STAGED_PREFIX}{staged_id}"),
+                uri,
                 name: params.name,
                 mime_type: params.mime_type,
                 size: params.size,
@@ -246,7 +332,63 @@ impl FilePlane {
                 url: format!("{}/files/upload/{upload_id}", self.public_origin),
                 headers: HashMap::from([(TRANSFER_CREDENTIAL_HEADER.to_owned(), credential)]),
             },
-        })
+        }
+    }
+
+    /// The package staging limits, or `None` when package uploads are not
+    /// configured.
+    #[must_use]
+    pub fn package_staging(&self) -> Option<&PackageStaging> {
+        self.packages.as_ref().map(packages::Packages::config)
+    }
+
+    /// Claim a package upload grant and open the file its body is written to.
+    ///
+    /// `content_length` is the request's declared length, if any; one that
+    /// differs from the grant is refused before anything is written, without
+    /// consuming the grant.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an unknown, mismatched, or expired grant, or when
+    /// the file cannot be created.
+    pub fn begin_package_upload(
+        &self,
+        id: &str,
+        credential: &str,
+        content_length: Option<u64>,
+    ) -> Result<PackageReceiver, FileError> {
+        self.packages
+            .as_ref()
+            .ok_or(FileError::Unauthorized)?
+            .begin(id, credential, content_length, self.ttl)
+    }
+
+    /// Take a staged package file for `package_upload`, exactly once, open
+    /// for reading.
+    ///
+    /// An upload of at most 64 KiB is held in memory and cannot be told apart
+    /// from a secret, because the authorization request does not name the
+    /// tool. It is refused without being consumed, so a secret value can never
+    /// be published as a package.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a memory upload or an unknown, expired, or already
+    /// used reference.
+    pub async fn take_package(&self, uri: &str) -> Result<StagedPackage, FileError> {
+        if uri.starts_with(STAGED_PREFIX) {
+            return Err(FileError::WrongTool);
+        }
+        let id = uri
+            .strip_prefix(PACKAGE_STAGED_PREFIX)
+            .filter(|id| packages::is_token(id))
+            .ok_or(FileError::Unavailable)?;
+        self.packages
+            .as_ref()
+            .ok_or(FileError::Unavailable)?
+            .take(id)
+            .await
     }
 
     /// Consume one upload ticket and stage its verified bytes in memory.
@@ -293,9 +435,17 @@ impl FilePlane {
     /// # Errors
     ///
     /// Returns an error for an unknown, mismatched, or expired ticket.
-    pub fn verify_upload(&self, id: &str, credential: &str) -> Result<(), FileError> {
+    pub fn verify_upload(&self, id: &str, credential: &str) -> Result<UploadKind, FileError> {
         let mut tickets = lock(&self.tickets);
-        let ticket = tickets.get(id).ok_or(FileError::Unauthorized)?;
+        let Some(ticket) = tickets.get(id) else {
+            drop(tickets);
+            return match &self.packages {
+                Some(packages) => packages
+                    .verify(id, credential)
+                    .map(|()| UploadKind::Package),
+                None => Err(FileError::Unauthorized),
+            };
+        };
         let presented = sha256(credential.as_bytes());
         let matches: bool =
             subtle::ConstantTimeEq::ct_eq(&presented[..], &ticket.credential_hash[..]).into();
@@ -306,32 +456,22 @@ impl FilePlane {
             tickets.remove(id);
             return Err(FileError::Expired);
         }
-        Ok(())
+        Ok(UploadKind::Memory)
     }
 
     /// Take a staged secret exactly once.
+    ///
+    /// A package file reference is refused without being consumed.
     ///
     /// # Errors
     ///
     /// Returns an error for an unknown, expired, empty, or non-UTF-8 value.
     pub fn take_secret(&self, uri: &str) -> Result<Zeroizing<String>, FileError> {
-        let id = uri
-            .strip_prefix(STAGED_PREFIX)
-            .ok_or(FileError::Unavailable)?;
-        if id.len() != ENCODED_TOKEN_CHARACTERS
-            || !id
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
-        {
-            return Err(FileError::Unavailable);
+        if uri.starts_with(PACKAGE_STAGED_PREFIX) {
+            return Err(FileError::WrongTool);
         }
-        let mut staged = lock(&self.staged)
-            .remove(id)
-            .ok_or(FileError::Unavailable)?;
-        if Instant::now() > staged.expires_at {
-            return Err(FileError::Unavailable);
-        }
-        let bytes = std::mem::take(&mut staged.bytes);
+        let mut bytes = self.take_memory(uri)?;
+        let bytes = std::mem::take(&mut *bytes);
         let value = match String::from_utf8(bytes) {
             Ok(value) => Zeroizing::new(value),
             Err(error) => {
@@ -346,11 +486,31 @@ impl FilePlane {
         Ok(value)
     }
 
+    /// Take an upload held in memory exactly once.
+    fn take_memory(&self, uri: &str) -> Result<Zeroizing<Vec<u8>>, FileError> {
+        let id = uri
+            .strip_prefix(STAGED_PREFIX)
+            .ok_or(FileError::Unavailable)?;
+        if !packages::is_token(id) {
+            return Err(FileError::Unavailable);
+        }
+        let mut staged = lock(&self.staged)
+            .remove(id)
+            .ok_or(FileError::Unavailable)?;
+        if Instant::now() > staged.expires_at {
+            return Err(FileError::Unavailable);
+        }
+        Ok(Zeroizing::new(std::mem::take(&mut staged.bytes)))
+    }
+
     fn sweep(&self) {
         let now = Instant::now();
         lock(&self.tickets).retain(|_, ticket| now <= ticket.expires_at);
         lock(&self.staged).retain(|_, staged| now <= staged.expires_at);
         lock(&self.downloads).retain(|_, ticket| now <= ticket.expires_at);
+        if let Some(packages) = &self.packages {
+            packages.sweep(now);
+        }
     }
 
     fn sweep_and_next_wait(&self) -> Duration {
@@ -368,10 +528,15 @@ impl FilePlane {
             .values()
             .map(|ticket| ticket.expires_at)
             .min();
+        let next_package = self
+            .packages
+            .as_ref()
+            .and_then(packages::Packages::next_expiry);
         next_ticket
             .into_iter()
             .chain(next_staged)
             .chain(next_download)
+            .chain(next_package)
             .min()
             .map_or(self.ttl, |expires_at| {
                 expires_at.saturating_duration_since(now)

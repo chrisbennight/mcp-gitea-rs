@@ -2,25 +2,25 @@
   "compatibility_ledger": [
     {
       "operation_id": "getVersion",
-      "replacement": "server.version",
+      "replacement": "server_version",
       "state": "covered",
       "tool_name": "miscellaneous.get_version"
     },
     {
       "operation_id": "userCreateToken",
-      "replacement": "access_token.create",
+      "replacement": "access_token_create",
       "state": "covered_basic_auth",
       "tool_name": "user.create_token"
     },
     {
       "operation_id": "userDeleteAccessToken",
-      "replacement": "access_token.revoke",
+      "replacement": "access_token_revoke",
       "state": "covered_basic_auth",
       "tool_name": "user.delete_access_token"
     },
     {
       "operation_id": "userGetTokens",
-      "replacement": "access_token.list",
+      "replacement": "access_token_list",
       "state": "covered_basic_auth",
       "tool_name": "user.get_tokens"
     }

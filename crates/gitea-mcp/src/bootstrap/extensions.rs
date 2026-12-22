@@ -379,7 +379,6 @@ async fn apply_labels(
             format!("label.{name}"),
             "issueCreateLabel",
             repository_body_arguments(owner, repository, body.clone()),
-            "issue.delete_label",
             "issueDeleteLabel",
             repository_arguments(owner, repository),
             "id",
@@ -446,7 +445,6 @@ async fn apply_hooks(
             format!("hook.{identity}"),
             "repoCreateHook",
             repository_body_arguments(owner, repository, body.clone()),
-            "repository.delete_hook",
             "repoDeleteHook",
             repository_arguments(owner, repository),
             "id",
@@ -511,7 +509,6 @@ async fn apply_deploy_keys(
             format!("deploy_key.{title}"),
             "repoCreateKey",
             repository_body_arguments(owner, repository, body.clone()),
-            "repository.delete_deploy_key",
             "repoDeleteKey",
             repository_arguments(owner, repository),
             "id",
@@ -554,7 +551,6 @@ async fn apply_variables(
                     format!("actions_variable.{}", variable.name),
                     "createRepoVariable",
                     with_body(path.clone(), variable.create_body()),
-                    "repository.delete_repo_variable",
                     "deleteRepoVariable",
                     path,
                 )
@@ -616,12 +612,11 @@ async fn apply_secrets(
                     "secret converged",
                 );
                 if response.status == 201 {
-                    result.compensations.push(Compensation {
-                        tool: "repository.delete_repo_secret".to_string(),
-                        operation_id: "deleteRepoSecret".to_string(),
-                        arguments: path,
-                        reason: "delete secret created before failure".to_string(),
-                    });
+                    result.compensations.push(Compensation::operation(
+                        "deleteRepoSecret",
+                        path,
+                        "delete secret created before failure",
+                    ));
                 }
             }
             Ok(response) => {
@@ -721,7 +716,6 @@ async fn create_resource(
     step: String,
     operation_id: &'static str,
     arguments: Map<String, Value>,
-    delete_tool: &'static str,
     delete_operation_id: &'static str,
     mut delete_arguments: Map<String, Value>,
     id_argument: &'static str,
@@ -754,12 +748,11 @@ async fn create_resource(
                 "resource created",
             );
             delete_arguments.insert(id_argument.to_string(), json!(id));
-            result.compensations.push(Compensation {
-                tool: delete_tool.to_string(),
-                operation_id: delete_operation_id.to_string(),
-                arguments: delete_arguments,
-                reason: "delete resource created before failure".to_string(),
-            });
+            result.compensations.push(Compensation::operation(
+                delete_operation_id,
+                delete_arguments,
+                "delete resource created before failure",
+            ));
             true
         }
         response => record_mutation_failure(result, step, operation_id, response),
@@ -773,7 +766,6 @@ async fn create_named_resource(
     step: String,
     operation_id: &'static str,
     arguments: Map<String, Value>,
-    delete_tool: &'static str,
     delete_operation_id: &'static str,
     delete_arguments: Map<String, Value>,
 ) -> bool {
@@ -787,12 +779,11 @@ async fn create_named_resource(
                 Some(response.status),
                 "resource created",
             );
-            result.compensations.push(Compensation {
-                tool: delete_tool.to_string(),
-                operation_id: delete_operation_id.to_string(),
-                arguments: delete_arguments,
-                reason: "delete resource created before failure".to_string(),
-            });
+            result.compensations.push(Compensation::operation(
+                delete_operation_id,
+                delete_arguments,
+                "delete resource created before failure",
+            ));
             true
         }
         response => record_mutation_failure(result, step, operation_id, response),

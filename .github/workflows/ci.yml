@@ -69,7 +69,7 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/mcp-python-client"
           "$RUNNER_TEMP/mcp-python-client/bin/pip" install 'mcp==2.2.0'
           npm install --prefix "$RUNNER_TEMP/mcp-typescript-client" --ignore-scripts \
-            --no-audit --no-fund '@modelcontextprotocol/sdk@1.30.0'
+            --no-audit --no-fund '@modelcontextprotocol/client@2.4.0'
           cp scripts/compatibility/typescript.mjs "$RUNNER_TEMP/mcp-typescript-client/"
           "$RUNNER_TEMP/mcp-python-client/bin/python" scripts/compatibility/run.py \
             "$TEST_IMAGE" \

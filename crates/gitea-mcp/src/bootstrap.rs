@@ -5,13 +5,13 @@ use gitea_api::{
     OperationResponse, TokenLifecycleClient, catalog::exposed_operation_by_id,
     validate_create_access_token, validate_path_segment,
 };
-use rmcp::model::{Meta, Tool, ToolAnnotations};
+use rmcp::model::{MetaObject, Tool, ToolAnnotations};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 mod extensions;
 
-pub const TOOL_NAME: &str = "repository.bootstrap";
+pub const TOOL_NAME: &str = "repository_bootstrap";
 const MAX_ITEMS: usize = 100;
 const MAX_TOKEN_SEARCH_PAGES: u32 = 20;
 
@@ -83,12 +83,34 @@ struct Step {
     detail: String,
 }
 
+/// A step a caller can run to undo part of a failed bootstrap: call `tool`,
+/// which for a catalog operation is the API tool that runs `operation_id`.
 #[derive(Serialize)]
 struct Compensation {
     tool: String,
     operation_id: String,
     arguments: Map<String, Value>,
     reason: String,
+}
+
+impl Compensation {
+    /// An undo step that runs a catalog operation, naming the API tool that
+    /// executes it.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `operation_id` is not an exposed catalog operation; every
+    /// caller passes a fixed id that a test resolves.
+    fn operation(operation_id: &str, arguments: Map<String, Value>, reason: &str) -> Self {
+        let operation = exposed_operation_by_id(operation_id)
+            .unwrap_or_else(|| panic!("{operation_id} is not an exposed catalog operation"));
+        Self {
+            tool: crate::lanes::lane_of(operation).tool_name().to_string(),
+            operation_id: operation_id.to_string(),
+            arguments,
+            reason: reason.to_string(),
+        }
+    }
 }
 
 impl BootstrapResult {
@@ -141,7 +163,7 @@ pub fn tool() -> Tool {
             .open_world(true),
     );
     tool.output_schema = Some(Arc::new(output_schema()));
-    tool.meta = Some(Meta(Map::from_iter([
+    tool.meta = Some(MetaObject(Map::from_iter([
         (
             "org.cacahuate/operationId".to_string(),
             Value::String("repositoryBootstrap".to_string()),
@@ -238,10 +260,36 @@ fn repository_settings_schema() -> Value {
 fn branch_protection_schema() -> Value {
     let mut schema = operation_property_schema("repoCreateBranchProtection", "body");
     schema["required"] = json!(["rule_name"]);
-    schema["properties"]
+    let properties = schema["properties"]
         .as_object_mut()
-        .expect("branch protection schema properties")
-        .remove("branch_name");
+        .expect("branch protection schema properties");
+    properties.remove("branch_name");
+    // Gitea declares these as 64-bit integers with no narrower range, so the
+    // published range is every integer a JSON client can send exactly.
+    for (field, description) in [
+        (
+            "priority",
+            "Order of this rule among the repository's branch protection rules.",
+        ),
+        (
+            "required_approvals",
+            "Approving reviews a pull request needs before it can be merged.",
+        ),
+    ] {
+        let declared = properties
+            .get(field)
+            .and_then(|declared| declared.get("type"))
+            .cloned();
+        assert_eq!(
+            declared,
+            Some(json!("integer")),
+            "Gitea's branch protection schema declares {field} as an integer"
+        );
+        properties.insert(
+            field.to_string(),
+            crate::IntegerRange::EXACT_JSON.schema(description),
+        );
+    }
     schema
 }
 
@@ -268,19 +316,26 @@ fn access_token_schema() -> Value {
     })
 }
 
-pub fn parse(arguments: Option<Map<String, Value>>) -> Result<Arguments, &'static str> {
-    serde_json::from_value(Value::Object(arguments.unwrap_or_default()))
+/// Read checked arguments, moving their strings rather than copying them.
+pub fn parse(arguments: Value) -> Result<Arguments, &'static str> {
+    serde_json::from_value(arguments)
         .map_err(|_| "arguments do not match the repository bootstrap schema")
 }
 
-pub fn validate_input(arguments: &Map<String, Value>) -> Result<(), &'static str> {
-    let schema = Value::Object(tool().input_schema.as_ref().clone());
-    let validator = jsonschema::draft4::options()
-        .build(&schema)
-        .map_err(|_| "repository bootstrap schema is invalid")?;
-    validator
-        .validate(&Value::Object(arguments.clone()))
-        .map_err(|_| "arguments do not match the repository bootstrap schema")
+/// Check arguments against the published bootstrap schema.
+///
+/// The validator is the one compiled once for the published tool list; a test
+/// proves publication leaves this schema unchanged, so it is the schema this
+/// tool has always been checked against.
+pub fn validate_input(arguments: &Value) -> Result<(), String> {
+    let validator = crate::published_validator(TOOL_NAME)
+        .ok_or_else(|| "repository bootstrap schema is invalid".to_string())?;
+    validator.validate(arguments).map_err(|error| {
+        format!(
+            "arguments do not match the repository bootstrap schema{}",
+            crate::describe_schema_error(&error)
+        )
+    })
 }
 
 pub fn validate(arguments: &Arguments) -> Result<(), &'static str> {
@@ -412,7 +467,7 @@ pub async fn execute(
     if arguments.requires_token_administration() && token_client.is_none() {
         result.failed_step(
             "access_token",
-            "access_token.create",
+            crate::ACCESS_TOKEN_CREATE_TOOL,
             None,
             "Token administration is not configured; no upstream request was sent",
         );
@@ -549,12 +604,11 @@ async fn create_repository(
                 Some(response.status),
                 "repository created",
             );
-            result.compensations.push(Compensation {
-                tool: "repository.delete".to_string(),
-                operation_id: "repoDelete".to_string(),
-                arguments: lookup_arguments,
-                reason: "delete repository created before failure".to_string(),
-            });
+            result.compensations.push(Compensation::operation(
+                "repoDelete",
+                lookup_arguments,
+                "delete repository created before failure",
+            ));
             true
         }
         Ok(response)
@@ -773,12 +827,11 @@ async fn add_team(
                 Some(response.status),
                 "team added",
             );
-            result.compensations.push(Compensation {
-                tool: "repository.delete_team".to_string(),
-                operation_id: "repoDeleteTeam".to_string(),
+            result.compensations.push(Compensation::operation(
+                "repoDeleteTeam",
                 arguments,
-                reason: "remove team added before failure".to_string(),
-            });
+                "remove team added before failure",
+            ));
             true
         }
         Ok(response) if response.status == 422 => {
@@ -983,7 +1036,7 @@ async fn create_access_token(
                 "access token created; value returned once",
             );
             result.compensations.push(Compensation {
-                tool: "access_token.revoke".to_string(),
+                tool: crate::ACCESS_TOKEN_REVOKE_TOOL.to_string(),
                 operation_id: "userDeleteAccessToken".to_string(),
                 arguments: Map::from_iter([("id".to_string(), json!(created.id))]),
                 reason: "revoke token created before failure".to_string(),
@@ -1051,12 +1104,11 @@ async fn apply_branch_protection(
                         Some(created.status),
                         "branch protection created",
                     );
-                    result.compensations.push(Compensation {
-                        tool: "repository.delete_branch_protection".to_string(),
-                        operation_id: "repoDeleteBranchProtection".to_string(),
-                        arguments: lookup_arguments,
-                        reason: "delete created branch protection".to_string(),
-                    });
+                    result.compensations.push(Compensation::operation(
+                        "repoDeleteBranchProtection",
+                        lookup_arguments,
+                        "delete created branch protection",
+                    ));
                     true
                 }
                 Ok(created) if matches!(created.status, 409 | 422) => {
@@ -1262,9 +1314,9 @@ fn validate_operation(
 ) -> Result<(), &'static str> {
     let operation =
         exposed_operation_by_id(operation_id).ok_or("bootstrap operation is missing")?;
-    let schema = Value::Object(operation.input_schema.clone());
-    let validator = jsonschema::draft4::options()
-        .build(&schema)
+    // The cached validator, shared with the API tools: one bootstrap call can
+    // check hundreds of declarations against the same few operations.
+    let validator = crate::operation_validator(operation)
         .map_err(|_| "bootstrap operation schema is invalid")?;
     validator
         .validate(&Value::Object(arguments))
@@ -1432,9 +1484,22 @@ fn output_schema() -> Map<String, Value> {
                 "items": {
                     "type": "object",
                     "properties": {
-                        "tool": {"type": "string"},
-                        "operation_id": {"type": "string"},
-                        "arguments": {"type": "object", "additionalProperties": true},
+                        "tool": {
+                            "type": "string",
+                            "description": "published tool to call to undo this step"
+                        },
+                        "operation_id": {
+                            "type": "string",
+                            "description": "upstream operation the step runs; when tool is an API \
+                                            tool, pass it as that tool's operation_id"
+                        },
+                        "arguments": {
+                            "type": "object",
+                            "additionalProperties": true,
+                            "description": "the operation's arguments; pass them as an API \
+                                            tool's arguments field, or as the arguments of any \
+                                            other tool"
+                        },
                         "reason": {"type": "string"}
                     },
                     "required": ["tool", "operation_id", "arguments", "reason"],
@@ -1461,6 +1526,34 @@ fn output_schema() -> Map<String, Value> {
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
+
+    #[test]
+    fn every_undo_step_names_a_published_tool() {
+        // The operation ids bootstrap can return as undo steps, which each
+        // resolve to the API tool that runs them.
+        let published: Vec<String> = crate::GiteaMcp::list_tools_payload()
+            .tools
+            .iter()
+            .map(|tool| tool.name.to_string())
+            .collect();
+        for operation_id in [
+            "repoDelete",
+            "repoDeleteTeam",
+            "repoDeleteBranchProtection",
+            "deleteRepoSecret",
+            "issueDeleteLabel",
+            "repoDeleteHook",
+            "repoDeleteKey",
+            "deleteRepoVariable",
+        ] {
+            let step = Compensation::operation(operation_id, Map::new(), "undo");
+            assert!(
+                published.contains(&step.tool),
+                "{operation_id}: {}",
+                step.tool
+            );
+        }
+    }
 
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1525,18 +1618,91 @@ mod tests {
     }
 
     #[test]
-    fn declaration_validation_rejects_every_invalid_step_before_execution() {
-        let arguments = parse(Some(
+    fn the_published_bootstrap_schema_is_the_schema_its_arguments_are_checked_against() {
+        // `validate_input` uses the shared validator compiled from the published
+        // schema. Publication normalizes schemas for client portability; for
+        // bootstrap that normalization must change nothing, so sharing the
+        // validator cannot change what is accepted or how a refusal is worded.
+        let published = crate::GiteaMcp::list_tools_payload()
+            .tools
+            .into_iter()
+            .find(|tool| tool.name == TOOL_NAME)
+            .expect("bootstrap is published");
+        assert_eq!(published.input_schema, tool().input_schema);
+    }
+
+    #[test]
+    fn checking_a_declaration_again_compiles_no_validator() {
+        let declaration = json!({
+            "owner": "acme",
+            "owner_kind": "organization",
+            "repository": {"name": "widget"},
+            "settings": {"description": "demo"},
+            "topics": ["mcp"],
+            "teams": ["developers", "reviewers"],
+            "collaborators": [
+                {"username": "alice", "permission": "write"},
+                {"username": "bob", "permission": "read"}
+            ],
+            "branch_protections": [
+                {"rule_name": "main", "required_approvals": 1},
+                {"rule_name": "release", "required_approvals": 2}
+            ]
+        });
+        let check = || {
+            validate_input(&declaration).expect("input");
+            let arguments = parse(declaration.clone()).expect("parse");
+            validate(&arguments).expect("declaration");
+        };
+        let compiled = || crate::tests::COMPILATIONS_ON_THIS_THREAD.with(std::cell::Cell::get);
+
+        check();
+        let after_first = compiled();
+        check();
+        assert_eq!(compiled(), after_first, "validators were compiled again");
+    }
+
+    #[test]
+    fn branch_protection_numbers_outside_the_exact_json_range_are_refused() {
+        let limit = crate::MAX_EXACT_JSON_INTEGER;
+        let arguments = |field: &str, value: i64| {
             json!({
                 "owner": "acme",
                 "owner_kind": "organization",
-                "repository": {"name": "widget", "private": true},
-                "collaborators": [{"username": "alice", "permission": "owner"}]
+                "repository": {"name": "widget"},
+                "branch_protections": [{"rule_name": "main", field: value}]
             })
             .as_object()
             .expect("arguments")
-            .clone(),
-        ))
+            .clone()
+        };
+        for field in ["priority", "required_approvals"] {
+            for (value, rule) in [(limit + 1, "maximum"), (-limit - 1, "minimum")] {
+                assert_eq!(
+                    validate_input(&Value::Object(arguments(field, value))),
+                    Err(format!(
+                        "arguments do not match the repository bootstrap schema at /branch_protections/0/{field}: violates `{rule}`"
+                    ))
+                );
+            }
+            for value in [limit, -limit] {
+                assert_eq!(
+                    validate_input(&Value::Object(arguments(field, value))),
+                    Ok(()),
+                    "{field} = {value}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn declaration_validation_rejects_every_invalid_step_before_execution() {
+        let arguments = parse(json!({
+            "owner": "acme",
+            "owner_kind": "organization",
+            "repository": {"name": "widget", "private": true},
+            "collaborators": [{"username": "alice", "permission": "owner"}]
+        }))
         .expect("parse");
         assert_eq!(
             validate(&arguments),
@@ -1577,8 +1743,8 @@ mod tests {
         .expect("arguments")
         .clone();
         assert_eq!(
-            validate_input(&duplicate_topics),
-            Err("arguments do not match the repository bootstrap schema")
+            validate_input(&Value::Object(duplicate_topics)),
+            Err("arguments do not match the repository bootstrap schema at /topics: violates `uniqueItems`".to_string())
         );
 
         let rename = json!({
@@ -1591,8 +1757,8 @@ mod tests {
         .expect("arguments")
         .clone();
         assert_eq!(
-            validate_input(&rename),
-            Err("arguments do not match the repository bootstrap schema")
+            validate_input(&Value::Object(rename)),
+            Err("arguments do not match the repository bootstrap schema at /settings: 1 property is not in the schema".to_string())
         );
 
         let incomplete_hook = json!({
@@ -1608,8 +1774,8 @@ mod tests {
         .expect("arguments")
         .clone();
         assert_eq!(
-            validate_input(&incomplete_hook),
-            Err("arguments do not match the repository bootstrap schema")
+            validate_input(&Value::Object(incomplete_hook)),
+            Err("arguments do not match the repository bootstrap schema at /hooks/0/config: missing required property `content_type`".to_string())
         );
 
         let body_field_dot_segments = parsed(&json!({
@@ -1909,7 +2075,7 @@ mod tests {
 
         assert!(!result.complete);
         assert_eq!(result.compensations.len(), 1);
-        assert_eq!(result.compensations[0].tool, "issue.delete_label");
+        assert_eq!(result.compensations[0].tool, crate::lanes::DESTROY_TOOL);
         assert_eq!(result.compensations[0].operation_id, "issueDeleteLabel");
         assert_eq!(result.compensations[0].arguments["id"], 11);
         assert_eq!(result.steps.last().expect("failure").status, Some(422));
@@ -2156,16 +2322,13 @@ mod tests {
         assert!(!result.complete);
         assert!(result.repository_created);
         assert_eq!(result.compensations.len(), 2);
-        assert_eq!(result.compensations[0].tool, "repository.delete");
+        assert_eq!(result.compensations[0].tool, crate::lanes::DESTROY_TOOL);
         assert_eq!(result.compensations[0].operation_id, "repoDelete");
         assert_eq!(
             result.compensations[0].arguments.get("repo"),
             Some(&json!("widget"))
         );
-        assert_eq!(
-            result.compensations[1].tool,
-            "repository.delete_branch_protection"
-        );
+        assert_eq!(result.compensations[1].tool, crate::lanes::DESTROY_TOOL);
         assert_eq!(
             result.compensations[1].operation_id,
             "repoDeleteBranchProtection"
@@ -2428,7 +2591,7 @@ mod tests {
     }
 
     fn parsed(value: &Value) -> Arguments {
-        parse(Some(value.as_object().expect("arguments").clone())).expect("parse")
+        parse(value.clone()).expect("parse")
     }
 
     fn leak_json(value: &impl Serialize) -> &'static str {

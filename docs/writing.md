@@ -57,10 +57,6 @@ These sources informed the structure and presentation, reviewed on 2026-09-23:
 - [Open Source Guides: Starting a project](https://opensource.guide/starting-a-project/#writing-a-readme)
   connects a useful README with clear expectations, contribution guidance, and
   simple language. Its branding guidance treats writing as part of identity.
-- [Waygate](https://github.com/chrisbennight/waygate) demonstrates a compact
-  identity, task descriptions, an expected tutorial result, and deeper guides.
-  Its [design language](https://github.com/chrisbennight/waygate/blob/main/docs/design.md)
-  separates decorative connections from technical diagrams and status meanings.
 - [mcp-ssh-rs](https://github.com/chrisbennight/mcp-ssh-rs) demonstrates a real
   disposable workflow and explicit prerequisites. Its
   [visual identity](https://github.com/chrisbennight/mcp-ssh-rs/blob/main/docs/branding/README.md)

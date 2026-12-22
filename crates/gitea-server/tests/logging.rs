@@ -59,7 +59,7 @@ async fn exercise_protocol(client: &Client, endpoint: &str) -> Vec<String> {
     )
     .await;
     let (_, token) = rpc(client, endpoint, Some(session), json!({"jsonrpc":"2.0", "id":2, "method":"tools/call", "params":{
-        "name":"access_token.create", "arguments":{"name":"fixture", "scopes":["read:repository"]}
+        "name":"access_token_create", "arguments":{"name":"fixture", "scopes":["read:repository"]}
     }})).await;
     assert!(token.get("result").is_some());
     assert_ne!(token["result"]["isError"], true);
@@ -71,7 +71,7 @@ async fn exercise_protocol(client: &Client, endpoint: &str) -> Vec<String> {
         endpoint,
         Some(session),
         json!({"jsonrpc":"2.0", "id":3, "method":"tools/call", "params":{
-            "name":"server.version", "arguments":{"secret":MARKER}
+            "name":"server_version", "arguments":{"secret":MARKER}
         }}),
     )
     .await;
@@ -103,7 +103,7 @@ async fn exercise_protocol(client: &Client, endpoint: &str) -> Vec<String> {
         .map(|value| value.as_str().unwrap().to_string())
         .collect();
     let (_, logs) = rpc(client, endpoint, Some(session), json!({"jsonrpc":"2.0", "id":6, "method":"tools/call", "params":{
-        "name":"api.read", "arguments":{"operation_id":"downloadActionsRunJobLogs", "arguments":{"owner":"fixture", "repo":"fixture", "job_id":1}}
+        "name":"api_read", "arguments":{"operation_id":"downloadActionsRunJobLogs", "arguments":{"owner":"fixture", "repo":"fixture", "job_id":1}}
     }})).await;
     let uri = logs["result"]["structuredContent"]["payload"]["resource_uri"]
         .as_str()
