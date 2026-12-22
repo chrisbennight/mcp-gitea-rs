@@ -1,4 +1,4 @@
-use std::{env, fmt, time::Duration};
+use std::{env, fmt, path::PathBuf, time::Duration};
 
 use thiserror::Error;
 
@@ -14,6 +14,16 @@ const DEFAULT_MAX_CONCURRENT_REQUESTS: usize = 8;
 const MAX_MAX_CONCURRENT_REQUESTS: usize = 64;
 const MAX_ALLOWED_HOSTS: usize = 32;
 const MAX_HOST_CHARACTERS: usize = 255;
+/// Package files at most this size stay in memory like secrets, so a smaller
+/// maximum would leave disk staging unused.
+const MIN_PACKAGE_MAX_BYTES: u64 = 64 * 1024 + 1;
+/// 2^53 - 1: the maximum appears in a published schema, and JSON clients
+/// cannot read a larger integer exactly.
+const MAX_PACKAGE_BYTES_SETTING: u64 = 9_007_199_254_740_991;
+const DEFAULT_PACKAGE_MAX_PENDING: usize = 4;
+const MAX_PACKAGE_MAX_PENDING: usize = 64;
+const DEFAULT_PACKAGE_TIMEOUT_SECONDS: u64 = 1800;
+const MAX_PACKAGE_TIMEOUT_SECONDS: u64 = 24 * 60 * 60;
 
 #[derive(Clone)]
 pub struct TokenCredentials {
@@ -43,6 +53,9 @@ pub struct Settings {
     pub max_request_bytes: usize,
     pub max_concurrent_requests: usize,
     pub file_public_origin: Option<String>,
+    pub package_uploads: PackageUploadSettings,
+    pub identity: Option<crate::identity::IdentityVerifier>,
+    pub authentik: Option<crate::identity::AuthentikVerifier>,
     pub log_level: String,
 }
 
@@ -62,6 +75,11 @@ impl fmt::Debug for Settings {
                 &self.gateway_bearer_previous.is_some(),
             )
             .field("host", &self.host)
+            .field("identity_verification_configured", &self.identity.is_some())
+            .field(
+                "authentik_verification_configured",
+                &self.authentik.is_some(),
+            )
             .field("port", &self.port)
             .field("allowed_hosts", &self.allowed_hosts)
             .field("allowed_origins", &self.allowed_origins)
@@ -73,8 +91,133 @@ impl fmt::Debug for Settings {
                 "file_public_origin_configured",
                 &self.file_public_origin.is_some(),
             )
+            .field("package_uploads", &self.package_uploads)
             .field("log_level", &self.log_level)
             .finish()
+    }
+}
+
+/// Limits for `package_upload`. Package uploads are off until a staging
+/// directory is set.
+#[derive(Debug, Clone)]
+pub struct PackageUploadSettings {
+    pub staging_dir: Option<PathBuf>,
+    pub max_bytes: u64,
+    pub max_pending: usize,
+    pub max_disk_bytes: u64,
+    pub receive_timeout: Duration,
+    pub send_timeout: Duration,
+}
+
+impl Default for PackageUploadSettings {
+    fn default() -> Self {
+        let max_bytes = gitea_mcp::files::DEFAULT_PACKAGE_MAX_BYTES;
+        Self {
+            staging_dir: None,
+            max_bytes,
+            max_pending: DEFAULT_PACKAGE_MAX_PENDING,
+            max_disk_bytes: default_disk_bytes(max_bytes),
+            receive_timeout: Duration::from_secs(DEFAULT_PACKAGE_TIMEOUT_SECONDS),
+            send_timeout: Duration::from_secs(DEFAULT_PACKAGE_TIMEOUT_SECONDS),
+        }
+    }
+}
+
+/// Twice the largest file, so one upload can arrive while another is sent,
+/// within the range a published integer allows.
+fn default_disk_bytes(max_bytes: u64) -> u64 {
+    max_bytes.saturating_mul(2).min(MAX_PACKAGE_BYTES_SETTING)
+}
+
+impl PackageUploadSettings {
+    /// The staging limits, or `None` when no staging directory is set.
+    #[must_use]
+    pub fn staging(&self) -> Option<gitea_mcp::files::PackageStaging> {
+        self.staging_dir
+            .clone()
+            .map(|directory| gitea_mcp::files::PackageStaging {
+                directory,
+                max_file_bytes: self.max_bytes,
+                max_pending: self.max_pending,
+                max_disk_bytes: self.max_disk_bytes,
+                receive_timeout: self.receive_timeout,
+                send_timeout: self.send_timeout,
+            })
+    }
+
+    fn from_env() -> Result<Self, SettingsError> {
+        let staging_dir = optional("GITEA_MCP_PACKAGE_STAGING_DIR").map(PathBuf::from);
+        if staging_dir.as_ref().is_some_and(|path| !path.is_absolute()) {
+            return Err(SettingsError::Invalid {
+                name: "GITEA_MCP_PACKAGE_STAGING_DIR",
+                message: "must be an absolute path".to_string(),
+            });
+        }
+        let max_bytes = parsed_or(
+            "GITEA_MCP_PACKAGE_MAX_BYTES",
+            gitea_mcp::files::DEFAULT_PACKAGE_MAX_BYTES,
+        )?;
+        let max_disk_bytes = parsed_or(
+            "GITEA_MCP_PACKAGE_MAX_DISK_BYTES",
+            default_disk_bytes(max_bytes),
+        )?;
+        let settings = Self {
+            staging_dir,
+            max_bytes,
+            max_pending: parsed_or("GITEA_MCP_PACKAGE_MAX_PENDING", DEFAULT_PACKAGE_MAX_PENDING)?,
+            max_disk_bytes,
+            receive_timeout: Duration::from_secs(parsed_or(
+                "GITEA_MCP_PACKAGE_RECEIVE_TIMEOUT_SECONDS",
+                DEFAULT_PACKAGE_TIMEOUT_SECONDS,
+            )?),
+            send_timeout: Duration::from_secs(parsed_or(
+                "GITEA_MCP_PACKAGE_SEND_TIMEOUT_SECONDS",
+                DEFAULT_PACKAGE_TIMEOUT_SECONDS,
+            )?),
+        };
+        settings.validate()?;
+        Ok(settings)
+    }
+
+    fn validate(&self) -> Result<(), SettingsError> {
+        if !(MIN_PACKAGE_MAX_BYTES..=MAX_PACKAGE_BYTES_SETTING).contains(&self.max_bytes) {
+            return Err(SettingsError::Invalid {
+                name: "GITEA_MCP_PACKAGE_MAX_BYTES",
+                message: format!(
+                    "must be between {MIN_PACKAGE_MAX_BYTES} and {MAX_PACKAGE_BYTES_SETTING}"
+                ),
+            });
+        }
+        if !(self.max_bytes..=MAX_PACKAGE_BYTES_SETTING).contains(&self.max_disk_bytes) {
+            return Err(SettingsError::Invalid {
+                name: "GITEA_MCP_PACKAGE_MAX_DISK_BYTES",
+                message: format!(
+                    "must be at least GITEA_MCP_PACKAGE_MAX_BYTES and at most \
+                     {MAX_PACKAGE_BYTES_SETTING}"
+                ),
+            });
+        }
+        if !(1..=MAX_PACKAGE_MAX_PENDING).contains(&self.max_pending) {
+            return Err(SettingsError::Invalid {
+                name: "GITEA_MCP_PACKAGE_MAX_PENDING",
+                message: format!("must be between 1 and {MAX_PACKAGE_MAX_PENDING}"),
+            });
+        }
+        for (name, timeout) in [
+            (
+                "GITEA_MCP_PACKAGE_RECEIVE_TIMEOUT_SECONDS",
+                self.receive_timeout,
+            ),
+            ("GITEA_MCP_PACKAGE_SEND_TIMEOUT_SECONDS", self.send_timeout),
+        ] {
+            if !(1..=MAX_PACKAGE_TIMEOUT_SECONDS).contains(&timeout.as_secs()) {
+                return Err(SettingsError::Invalid {
+                    name,
+                    message: format!("must be between 1 and {MAX_PACKAGE_TIMEOUT_SECONDS}"),
+                });
+            }
+        }
+        Ok(())
     }
 }
 
@@ -151,7 +294,16 @@ impl Settings {
                 })
             })
             .transpose()?;
+        let package_uploads = PackageUploadSettings::from_env()?;
+        if package_uploads.staging_dir.is_some() && file_public_origin.is_none() {
+            return Err(SettingsError::Invalid {
+                name: "GITEA_MCP_PACKAGE_STAGING_DIR",
+                message: "package uploads also need GITEA_MCP_FILE_PUBLIC_ORIGIN".to_string(),
+            });
+        }
         Ok(Self {
+            identity: identity_from_env()?,
+            authentik: authentik_from_env()?,
             upstream_url,
             service_token,
             token_credentials,
@@ -166,8 +318,69 @@ impl Settings {
             max_request_bytes,
             max_concurrent_requests,
             file_public_origin,
+            package_uploads,
             log_level: value_or("GITEA_MCP_LOG_LEVEL", "info"),
         })
+    }
+}
+
+fn identity_from_env() -> Result<Option<crate::identity::IdentityVerifier>, SettingsError> {
+    let identity = match (
+        optional("GITEA_MCP_IDENTITY_JWKS_URL"),
+        optional("GITEA_MCP_IDENTITY_ISSUER"),
+        optional("GITEA_MCP_IDENTITY_ACTOR"),
+    ) {
+        (None, None, None) => None,
+        (Some(url), Some(issuer), Some(actor)) => Some(
+            crate::identity::IdentityVerifier::new(&url, issuer, actor).map_err(|message| {
+                SettingsError::Invalid {
+                    name: "GITEA_MCP_IDENTITY_*",
+                    message: message.to_string(),
+                }
+            })?,
+        ),
+        _ => {
+            return Err(SettingsError::Invalid {
+                name: "GITEA_MCP_IDENTITY_*",
+                message: "configure JWKS_URL, ISSUER, and ACTOR together or omit all three"
+                    .to_string(),
+            });
+        }
+    };
+    Ok(identity)
+}
+
+const AUTHENTIK_SETTINGS: [&str; 4] = [
+    "GITEA_MCP_AUTHENTIK_ISSUER",
+    "GITEA_MCP_AUTHENTIK_JWKS_URL",
+    "GITEA_MCP_AUTHENTIK_AUDIENCE",
+    "GITEA_MCP_AUTHENTIK_ACTOR",
+];
+
+fn authentik_from_env() -> Result<Option<crate::identity::AuthentikVerifier>, SettingsError> {
+    authentik_from_values(AUTHENTIK_SETTINGS.map(optional))
+}
+
+/// Accept Authentik tokens only when all four settings are present; a partial
+/// set is a configuration error rather than a silently disabled feature.
+fn authentik_from_values(
+    values: [Option<String>; 4],
+) -> Result<Option<crate::identity::AuthentikVerifier>, SettingsError> {
+    match values {
+        [None, None, None, None] => Ok(None),
+        [Some(issuer), Some(jwks_url), Some(audience), Some(actor)] => {
+            crate::identity::AuthentikVerifier::new(&jwks_url, issuer, audience, actor)
+                .map(Some)
+                .map_err(|message| SettingsError::Invalid {
+                    name: "GITEA_MCP_AUTHENTIK_*",
+                    message: message.to_string(),
+                })
+        }
+        _ => Err(SettingsError::Invalid {
+            name: "GITEA_MCP_AUTHENTIK_*",
+            message: "configure ISSUER, JWKS_URL, AUDIENCE, and ACTOR together or omit all four"
+                .to_string(),
+        }),
     }
 }
 
@@ -321,6 +534,34 @@ mod tests {
     }
 
     #[test]
+    fn authentik_settings_are_all_or_none() {
+        let full = [
+            "https://auth.example.test/application/o/upstream/",
+            "https://auth.example.test/application/o/upstream/jwks/",
+            "http://gitea-mcp:8000/mcp",
+            "tyk-exchange",
+        ];
+        assert!(
+            authentik_from_values([None, None, None, None])
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            authentik_from_values(full.map(|value| Some(value.to_string())))
+                .unwrap()
+                .is_some()
+        );
+        for missing in 0..4 {
+            let mut values = full.map(|value| Some(value.to_string()));
+            values[missing] = None;
+            assert!(authentik_from_values(values).is_err(), "missing {missing}");
+        }
+        let mut invalid_url = full.map(|value| Some(value.to_string()));
+        invalid_url[1] = Some("http://auth.example.test/jwks/".to_string());
+        assert!(authentik_from_values(invalid_url).is_err());
+    }
+
+    #[test]
     fn rotation_bearers_share_the_same_minimum_strength() {
         assert!(validate_bearer("current", "0123456789abcdef0123456789abcdef").is_ok());
         assert!(validate_bearer("previous", "short").is_err());
@@ -338,6 +579,54 @@ mod tests {
         assert!(validate_max_concurrent_requests(DEFAULT_MAX_CONCURRENT_REQUESTS).is_ok());
         assert!(validate_max_concurrent_requests(0).is_err());
         assert!(validate_max_concurrent_requests(MAX_MAX_CONCURRENT_REQUESTS + 1).is_err());
+    }
+
+    #[test]
+    fn package_upload_limits_are_bounded_and_consistent() {
+        let defaults = PackageUploadSettings::default();
+        assert!(defaults.validate().is_ok());
+        assert_eq!(defaults.max_bytes, 2 * 1024 * 1024 * 1024);
+        assert_eq!(defaults.max_disk_bytes, 4 * 1024 * 1024 * 1024);
+        assert!(defaults.staging().is_none(), "off until a directory is set");
+        let largest = MAX_PACKAGE_BYTES_SETTING / 2 + 1;
+        let settings = PackageUploadSettings {
+            max_bytes: largest,
+            max_disk_bytes: default_disk_bytes(largest),
+            ..PackageUploadSettings::default()
+        };
+        assert!(
+            settings.validate().is_ok(),
+            "the default disk total stays in range"
+        );
+        for invalid in [
+            PackageUploadSettings {
+                max_bytes: 64 * 1024,
+                ..PackageUploadSettings::default()
+            },
+            PackageUploadSettings {
+                max_bytes: MAX_PACKAGE_BYTES_SETTING + 1,
+                max_disk_bytes: MAX_PACKAGE_BYTES_SETTING + 1,
+                ..PackageUploadSettings::default()
+            },
+            PackageUploadSettings {
+                max_disk_bytes: defaults.max_bytes - 1,
+                ..PackageUploadSettings::default()
+            },
+            PackageUploadSettings {
+                max_pending: 0,
+                ..PackageUploadSettings::default()
+            },
+            PackageUploadSettings {
+                receive_timeout: Duration::ZERO,
+                ..PackageUploadSettings::default()
+            },
+            PackageUploadSettings {
+                send_timeout: Duration::from_secs(MAX_PACKAGE_TIMEOUT_SECONDS + 1),
+                ..PackageUploadSettings::default()
+            },
+        ] {
+            assert!(invalid.validate().is_err(), "{invalid:?}");
+        }
     }
 
     #[test]
@@ -360,6 +649,9 @@ mod tests {
             max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
             max_concurrent_requests: DEFAULT_MAX_CONCURRENT_REQUESTS,
             file_public_origin: None,
+            package_uploads: PackageUploadSettings::default(),
+            identity: None,
+            authentik: None,
             log_level: "info".to_string(),
         };
 

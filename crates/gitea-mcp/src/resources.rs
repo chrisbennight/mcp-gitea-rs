@@ -9,7 +9,7 @@
 //!
 //! Payloads above the context-scale ceiling are stored here and referenced by
 //! URI instead. The store is deliberately small and forgetful — it is a landing
-//! area for one conversation's oversized reads, not a cache and not a file
+//! area for one identity's oversized reads, not a cache and not a file
 //! server — so it is bounded three ways at once: per object, in aggregate, and
 //! by age. Every one of those bounds can be reached by ordinary use, so each is
 //! enforced rather than documented.
@@ -55,18 +55,85 @@ pub struct StoredResource {
     /// it, so without this the sensitivity of a credential-bearing response
     /// would be known only to the reply that no longer contains it.
     pub sensitive: bool,
-    pub body: Vec<u8>,
+    pub body: RetainedBody,
+}
+
+/// Shared payload bytes whose budget reservation lasts through active readers.
+#[derive(Clone)]
+pub struct RetainedBody(Arc<Payload>);
+
+struct Payload {
+    bytes: Vec<u8>,
+    budget: Option<Arc<ResourceBudget>>,
+}
+
+impl Drop for Payload {
+    fn drop(&mut self) {
+        if let Some(budget) = &self.budget {
+            budget.release(self.bytes.len().saturating_add(ENTRY_OVERHEAD_BYTES));
+        }
+    }
+}
+
+impl std::ops::Deref for RetainedBody {
+    type Target = [u8];
+    fn deref(&self) -> &Self::Target {
+        &self.0.bytes
+    }
+}
+
+impl AsRef<[u8]> for RetainedBody {
+    fn as_ref(&self) -> &[u8] {
+        self
+    }
+}
+
+impl std::fmt::Debug for RetainedBody {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RetainedBody")
+            .field("bytes", &self.len())
+            .finish()
+    }
+}
+
+impl PartialEq for RetainedBody {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_ref() == other.as_ref()
+    }
+}
+impl Eq for RetainedBody {}
+
+impl Default for RetainedBody {
+    fn default() -> Self {
+        Self(Arc::new(Payload {
+            bytes: Vec::new(),
+            budget: None,
+        }))
+    }
+}
+
+#[cfg(test)]
+impl From<Vec<u8>> for RetainedBody {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self(Arc::new(Payload {
+            bytes,
+            budget: None,
+        }))
+    }
 }
 
 /// Why a payload could not be stored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StoreError {
+    /// A fresh opaque reference could not be generated.
+    EntropyUnavailable,
     /// The payload exceeds what the store will ever hold, so no amount of
     /// eviction would make room. Reported rather than silently truncated.
     ObjectTooLarge { bytes: usize, limit: usize },
-    /// The payload fits the caps in principle, but other live sessions are
+    /// The payload fits the caps in principle, but other live identities are
     /// holding enough that it will not fit now. Reported rather than evicting
-    /// another session's data, which this session cannot see and does not own.
+    /// another identity's data, which this identity cannot see and does not own.
     ///
     /// `required` is what retaining the payload would cost, which is its body
     /// plus the per-entry charge — not the body alone. Reporting the body would
@@ -75,18 +142,18 @@ pub enum StoreError {
     BudgetExhausted { required: usize, available: usize },
 }
 
-/// Retained bytes shared by every session's store.
+/// Retained bytes shared by every identity's store.
 ///
-/// Each session owns its payloads, but they all occupy one process. Without a
-/// shared account, N sessions would each be entitled to the full aggregate cap
-/// and total retention would grow without bound in the number of sessions.
+/// Each identity owns its payloads, but they all occupy one process. Without a
+/// shared account, N identities would each be entitled to the full aggregate cap
+/// and total retention would grow without bound in the number of identities.
 pub struct ResourceBudget {
     max_total_bytes: usize,
     used: AtomicUsize,
-    /// Every live store charging this budget, weakly held so a finished session
+    /// Every live store charging this budget, weakly held so a dropped store
     /// is collected normally. Used to reclaim expired charges from a store whose
-    /// own session has gone idle: expiry otherwise runs only when its owner is
-    /// touched, so one quiet conversation could hold capacity it can no longer
+    /// own identity has gone idle: expiry otherwise runs only when its owner is
+    /// touched, so one quiet identity could hold capacity it can no longer
     /// read.
     stores: Mutex<Vec<Weak<ResourceStore>>>,
 }
@@ -120,7 +187,7 @@ impl ResourceBudget {
         };
         for store in stores {
             if let Ok(mut state) = store.state.try_lock() {
-                ResourceStore::expire(&mut state, now, store.limits.time_to_live, self);
+                ResourceStore::expire(&mut state, now, store.limits.time_to_live);
             }
         }
     }
@@ -201,7 +268,7 @@ impl State {
     const fn visit(&self) {}
 }
 
-/// One session's payloads, charged against a process-wide byte budget.
+/// One identity's payloads, charged against a process-wide byte budget.
 pub struct ResourceStore {
     limits: ResourceLimits,
     budget: Arc<ResourceBudget>,
@@ -221,7 +288,7 @@ impl ResourceStore {
     /// A store sharing an existing process-wide budget.
     ///
     /// Returned behind an `Arc` because the budget keeps a weak handle to it, in
-    /// order to reclaim expired charges from a session that has gone idle.
+    /// order to reclaim expired charges from an identity that has gone idle.
     #[must_use]
     pub fn with_budget(limits: ResourceLimits, budget: Arc<ResourceBudget>) -> Arc<Self> {
         let store = Arc::new(Self {
@@ -319,30 +386,34 @@ impl ResourceStore {
             });
         }
 
+        let mut reference = [0u8; 32];
+        getrandom::fill(&mut reference).map_err(|_| StoreError::EntropyUnavailable)?;
+        let reference =
+            base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, reference);
         let mut state = self.lock();
-        Self::expire(&mut state, now, self.limits.time_to_live, &self.budget);
+        Self::expire(&mut state, now, self.limits.time_to_live);
 
-        // Make room within this session first, so a session that keeps reading
+        // Make room within this identity first, so an identity that keeps reading
         // large objects recycles its own space instead of consuming the shared
         // budget indefinitely.
         while state.total_bytes.saturating_add(charge) > self.limits.max_total_bytes {
-            if !Self::evict_oldest(&mut state, &self.budget) {
+            if !Self::evict_oldest(&mut state) {
                 break;
             }
         }
 
-        // Then charge the shared account. If other sessions are holding too
+        // Then charge the shared account. If other identities are holding too
         // much, this insert is refused rather than evicting payloads belonging
-        // to a session this one cannot see and does not own.
+        // to an identity this one cannot see and does not own.
         let mut available = self.budget.reserve(charge).err();
         if available.is_some() {
-            // Another session may be holding capacity for payloads that have
+            // Another identity may be holding capacity for payloads that have
             // already expired but whose owner has not been touched since.
             self.budget.reclaim_expired(now);
             available = self.budget.reserve(charge).err();
         }
         while available.is_some() {
-            if !Self::evict_oldest(&mut state, &self.budget) {
+            if !Self::evict_oldest(&mut state) {
                 break;
             }
             available = self.budget.reserve(charge).err();
@@ -369,13 +440,16 @@ impl ResourceStore {
 
         let sequence = state.next_sequence;
         state.next_sequence += 1;
-        let uri = format!("{RESOURCE_URI_SCHEME}:/{operation_id}/{sequence}");
+        let uri = format!("{RESOURCE_URI_SCHEME}:/{reference}");
         let resource = StoredResource {
             uri: uri.clone(),
             operation_id: operation_id.to_string(),
             content_type: content_type.to_string(),
             sensitive,
-            body,
+            body: RetainedBody(Arc::new(Payload {
+                bytes: body,
+                budget: Some(Arc::clone(&self.budget)),
+            })),
         };
         state.total_bytes = state
             .total_bytes
@@ -396,7 +470,7 @@ impl ResourceStore {
     #[must_use]
     pub fn read_at(&self, now: Instant, uri: &str) -> Option<StoredResource> {
         let mut state = self.lock();
-        Self::expire(&mut state, now, self.limits.time_to_live, &self.budget);
+        Self::expire(&mut state, now, self.limits.time_to_live);
         state.entries.get(uri).map(|entry| entry.resource.clone())
     }
 
@@ -423,7 +497,7 @@ impl ResourceStore {
         limit: usize,
     ) -> (Vec<StoredResource>, Option<String>) {
         let mut state = self.lock();
-        Self::expire(&mut state, now, self.limits.time_to_live, &self.budget);
+        Self::expire(&mut state, now, self.limits.time_to_live);
 
         // Read by range over the insertion index, newest first. Sorting every
         // retained entry would make a fifty-item page cost what the whole store
@@ -466,7 +540,7 @@ impl ResourceStore {
                     operation_id: entry.resource.operation_id.clone(),
                     content_type: entry.resource.content_type.clone(),
                     sensitive: entry.resource.sensitive,
-                    body: Vec::new(),
+                    body: RetainedBody::default(),
                 });
             }
         }
@@ -477,13 +551,13 @@ impl ResourceStore {
     #[must_use]
     pub fn list_at(&self, now: Instant) -> Vec<StoredResource> {
         let mut state = self.lock();
-        Self::expire(&mut state, now, self.limits.time_to_live, &self.budget);
+        Self::expire(&mut state, now, self.limits.time_to_live);
         let mut entries: Vec<_> = state.entries.values().collect();
         entries.sort_by_key(|entry| std::cmp::Reverse(entry.sequence));
         entries
             .into_iter()
             .map(|entry| StoredResource {
-                body: Vec::new(),
+                body: RetainedBody::default(),
                 ..entry.resource.clone()
             })
             .collect()
@@ -518,7 +592,7 @@ impl ResourceStore {
     /// the expired ones are always a prefix of the index. Walking from the front
     /// and stopping at the first live entry costs what it removes; scanning
     /// every entry to find them made a fifty-item page pay for the whole store.
-    fn expire(state: &mut State, now: Instant, time_to_live: Duration, budget: &ResourceBudget) {
+    fn expire(state: &mut State, now: Instant, time_to_live: Duration) {
         while let Some((sequence, uri)) = state
             .order
             .iter()
@@ -534,7 +608,7 @@ impl ResourceStore {
             if now.duration_since(entry.stored_at) < time_to_live {
                 break;
             }
-            Self::remove(state, &uri, budget);
+            Self::remove(state, &uri);
         }
     }
 
@@ -544,7 +618,7 @@ impl ResourceStore {
     /// from the map is pruned rather than retried. Without that, any divergence
     /// between the two would spin the eviction loops forever instead of
     /// surfacing as a wrong answer.
-    fn evict_oldest(state: &mut State, budget: &ResourceBudget) -> bool {
+    fn evict_oldest(state: &mut State) -> bool {
         let Some((sequence, uri)) = state
             .order
             .iter()
@@ -554,14 +628,14 @@ impl ResourceStore {
             return false;
         };
         if state.entries.contains_key(&uri) {
-            Self::remove(state, &uri, budget);
+            Self::remove(state, &uri);
         } else {
             state.order.remove(&sequence);
         }
         true
     }
 
-    fn remove(state: &mut State, uri: &str, budget: &ResourceBudget) {
+    fn remove(state: &mut State, uri: &str) {
         if let Some(entry) = state.entries.remove(uri) {
             state.order.remove(&entry.sequence);
             let charge = entry
@@ -570,20 +644,7 @@ impl ResourceStore {
                 .len()
                 .saturating_add(ENTRY_OVERHEAD_BYTES);
             state.total_bytes = state.total_bytes.saturating_sub(charge);
-            budget.release(charge);
         }
-    }
-}
-
-impl Drop for ResourceStore {
-    fn drop(&mut self) {
-        // A finished session frees its payload bodies with the map, but the
-        // shared account only knows what it was told. Without this, ordinary
-        // session churn would charge the budget permanently and later sessions
-        // would be refused with nothing actually stored.
-        let state = self.state.get_mut().unwrap_or_else(PoisonError::into_inner);
-        self.budget.release(state.total_bytes);
-        state.total_bytes = 0;
     }
 }
 
@@ -605,10 +666,43 @@ mod tests {
     }
 
     #[test]
-    fn a_finished_session_returns_its_bytes_to_the_shared_budget() {
+    fn concurrent_readers_share_bytes_and_hold_the_charge_until_the_last_reader_drops() {
+        let size = 10 * 1024 * 1024;
+        let budget = Arc::new(ResourceBudget::new(charge(size)));
+        let limits = ResourceLimits {
+            max_object_bytes: size,
+            max_total_bytes: charge(size),
+            time_to_live: Duration::from_mins(1),
+        };
+        let store = ResourceStore::with_budget(limits, Arc::clone(&budget));
+        let stored = store
+            .insert("logs", "text/plain", true, vec![b'x'; size])
+            .unwrap();
+        let readers = (0..8)
+            .map(|_| store.read(&stored.uri).unwrap())
+            .collect::<Vec<_>>();
+        assert!(
+            readers
+                .iter()
+                .all(|reader| reader.body.as_ptr() == stored.body.as_ptr())
+        );
+        assert_eq!(budget.used_bytes(), charge(size));
+        drop(stored);
+        drop(store);
+        assert_eq!(
+            budget.used_bytes(),
+            charge(size),
+            "active readers retain their memory reservation"
+        );
+        drop(readers);
+        assert_eq!(budget.used_bytes(), 0);
+    }
+
+    #[test]
+    fn dropping_a_store_returns_its_bytes_to_the_shared_budget() {
         // Dropping a store frees its payload bodies, but the shared account only
-        // knows what it is told. Without drop-time accounting, ordinary session
-        // churn would charge the budget permanently and later sessions would be
+        // knows what it is told. Without drop-time accounting, ordinary store
+        // teardown would charge the budget permanently and later stores would be
         // refused with nothing actually stored.
         let budget = Arc::new(ResourceBudget::new(charge(600)));
         let limits = ResourceLimits {
@@ -617,8 +711,8 @@ mod tests {
             time_to_live: Duration::from_secs(90),
         };
         {
-            let session = ResourceStore::with_budget(limits, Arc::clone(&budget));
-            session
+            let identity = ResourceStore::with_budget(limits, Arc::clone(&budget));
+            identity
                 .insert("a", "text/plain", false, vec![b'a'; 600])
                 .unwrap();
             assert_eq!(budget.used_bytes(), charge(600));
@@ -626,20 +720,20 @@ mod tests {
         assert_eq!(
             budget.used_bytes(),
             0,
-            "a finished session must not hold capacity forever"
+            "a finished identity must not hold capacity forever"
         );
 
         let next = ResourceStore::with_budget(limits, Arc::clone(&budget));
         assert!(
             next.insert("b", "text/plain", false, vec![b'b'; 600])
                 .is_ok(),
-            "the reclaimed capacity is usable by the next session"
+            "the reclaimed capacity is usable by the next identity"
         );
     }
 
     #[test]
-    fn an_idle_sessions_expired_payloads_do_not_hold_shared_capacity() {
-        // Expiry runs when a store is touched. A session that stops asking for
+    fn an_idle_identity_expired_payloads_do_not_hold_shared_capacity() {
+        // Expiry runs when a store is touched. An identity that stops asking for
         // anything would otherwise keep charging the budget for payloads nobody
         // can read any more.
         let budget = Arc::new(ResourceBudget::new(charge(600)));
@@ -652,19 +746,21 @@ mod tests {
         let busy = ResourceStore::with_budget(limits, Arc::clone(&budget));
 
         let start = Instant::now();
-        idle.insert_at(start, "idle", "text/plain", false, vec![b'i'; 600])
-            .unwrap();
+        let idle_uri = idle
+            .insert_at(start, "idle", "text/plain", false, vec![b'i'; 600])
+            .unwrap()
+            .uri;
         assert_eq!(budget.used_bytes(), charge(600));
 
-        // The idle session is never touched again; the busy one asks for space
+        // The idle identity is never touched again; the busy one asks for space
         // after the idle payload's lifetime has elapsed.
         let later = start + Duration::from_secs(91);
         let stored = busy
             .insert_at(later, "busy", "text/plain", false, vec![b'b'; 600])
-            .expect("expired capacity is reclaimed from the idle session");
+            .expect("expired capacity is reclaimed from the idle identity");
 
         assert!(busy.read_at(later, &stored.uri).is_some());
-        assert!(idle.read_at(later, "gitea-response:/idle/0").is_none());
+        assert!(idle.read_at(later, &idle_uri).is_none());
     }
 
     #[test]
@@ -877,7 +973,7 @@ mod tests {
                     "the reported numbers must justify the refusal"
                 );
             }
-            other @ StoreError::ObjectTooLarge { .. } => panic!("unexpected error: {other:?}"),
+            other => panic!("unexpected error: {other:?}"),
         }
     }
 
@@ -888,8 +984,8 @@ mod tests {
         // overhead, the account drifted on each replacement and could wrap,
         // after which nothing could be stored again.
         //
-        // Two sessions are required to reach that retry: a single store evicts
-        // its own entries down to its per-session cap before the shared
+        // Two identities are required to reach that retry: a single store evicts
+        // its own entries down to its per-identity cap before the shared
         // reservation can fail, so the retry never runs.
         let body = 200;
         let budget = Arc::new(ResourceBudget::new(charge(body) * 2));
@@ -901,14 +997,14 @@ mod tests {
         let held = ResourceStore::with_budget(limits, Arc::clone(&budget));
         let busy = ResourceStore::with_budget(limits, Arc::clone(&budget));
 
-        // One session parks a payload, so the shared account is half consumed
-        // and the other session's reservations must go through the retry.
+        // One identity parks a payload, so the shared account is half consumed
+        // and the other identity's reservations must go through the retry.
         held.insert("held", "text/plain", false, vec![b'h'; body])
             .expect("stored");
 
         for index in 0..10 {
             busy.insert(&format!("op{index}"), "text/plain", false, vec![b'b'; body])
-                .expect("the busy session recycles its own space");
+                .expect("the busy identity recycles its own space");
         }
 
         let live = held.list().len() + busy.list().len();
@@ -982,13 +1078,14 @@ mod tests {
         let store = store(1024, charge(60) * 2 - 1, 60);
         let first = store
             .insert("a", "text/plain", false, vec![b'a'; 60])
-            .unwrap();
+            .unwrap()
+            .uri;
         let second = store
             .insert("b", "text/plain", false, vec![b'b'; 60])
             .unwrap();
 
         // The second payload does not fit beside the first, so the first goes.
-        assert!(store.read(&first.uri).is_none());
+        assert!(store.read(&first).is_none());
         assert_eq!(
             store.read(&second.uri).map(|stored| stored.body.len()),
             Some(60)
@@ -1034,12 +1131,13 @@ mod tests {
             latest = Some(
                 store
                     .insert("a", "text/plain", false, vec![b'a'; 60])
-                    .unwrap(),
+                    .unwrap()
+                    .uri,
             );
         }
         let latest = latest.unwrap();
         assert_eq!(
-            store.read(&latest.uri).map(|stored| stored.body.len()),
+            store.read(&latest).map(|stored| stored.body.len()),
             Some(60)
         );
         assert_eq!(store.list().len(), 1);
@@ -1075,13 +1173,14 @@ mod tests {
         let start = Instant::now();
         let first = store
             .insert_at(start, "a", "text/plain", false, vec![b'a'; 90])
-            .unwrap();
+            .unwrap()
+            .uri;
         let later = start + Duration::from_secs(61);
         let second = store
             .insert_at(later, "b", "text/plain", false, vec![b'b'; 90])
             .unwrap();
 
-        assert!(store.read_at(later, &first.uri).is_none());
+        assert!(store.read_at(later, &first).is_none());
         assert!(store.read_at(later, &second.uri).is_some());
     }
 
@@ -1110,9 +1209,12 @@ mod tests {
             .insert("a", "text/plain", false, vec![b'2'; 10])
             .unwrap();
         assert_ne!(first.uri, second.uri);
-        assert_eq!(store.read(&first.uri).map(|s| s.body), Some(vec![b'1'; 10]));
         assert_eq!(
-            store.read(&second.uri).map(|s| s.body),
+            store.read(&first.uri).map(|s| s.body.to_vec()),
+            Some(vec![b'1'; 10])
+        );
+        assert_eq!(
+            store.read(&second.uri).map(|s| s.body.to_vec()),
             Some(vec![b'2'; 10])
         );
     }
