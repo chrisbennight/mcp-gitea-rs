@@ -36,6 +36,13 @@ repository and apply its settings. Optional access-token creation needs
 separate credentials. Partial failures report completed steps and recovery
 options; bootstrap is not a transaction.
 
+**Merge the pull request you reviewed.** `pull_request_merge` requires the
+reviewed head commit, so nothing is merged if the branch has moved since.
+Branch protection and required checks apply, and the source branch is kept
+unless you ask to delete it. It has no forced, scheduled, or "manually merged"
+option; those stay on the generic merge operation. See
+[merging a pull request](docs/architecture/api.md#merging-a-pull-request).
+
 **Manage the configured account's access tokens.** Create, list, or revoke
 personal access tokens (PATs) with the optional token-administration account.
 Token values are sensitive and
