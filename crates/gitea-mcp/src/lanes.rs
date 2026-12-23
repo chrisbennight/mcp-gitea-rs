@@ -96,7 +96,7 @@ pub fn lane_of_call(operation: &OperationSpec, arguments: &Map<String, Value>) -
         .and_then(|body| body.get("force_push"))
         == Some(&Value::Bool(true));
     match lane_of(operation) {
-        Lane::Update if forced => Lane::Destroy,
+        Lane::Update if forced && force_push_rule(operation).is_some() => Lane::Destroy,
         lane => lane,
     }
 }

@@ -315,7 +315,7 @@ class GenerateApiTests(unittest.TestCase):
         self.assertEqual(self.operation("repoEdit")["risk"], "destructive")
         self.assertEqual(self.operation("repoCreateBranch")["risk"], "mutation")
         self.assertEqual(self.operation("userCurrentPutStar")["risk"], "mutation")
-        self.assertEqual(self.operation("orgAddTeamMember")["risk"], "mutation")
+        self.assertEqual(self.operation("repoAddTopic")["risk"], "mutation")
         self.assertTrue(self.operation("repoMigrate")["open_world"])
         self.assertTrue(self.operation("repoTestHook")["open_world"])
         self.assertFalse(self.operation("repoGet")["open_world"])
@@ -325,6 +325,7 @@ class GenerateApiTests(unittest.TestCase):
         # quietly lower one of them.
         for operation_id in (
             "acceptRepoTransfer",
+            "adminCreateHook",
             "adminCronRun",
             "adminDeleteUser",
             "adminEditHook",
@@ -340,6 +341,9 @@ class GenerateApiTests(unittest.TestCase):
             "issueDelete",
             "issueDeleteStopWatch",
             "issueResetTime",
+            "orgAddTeamMember",
+            "orgAddTeamRepository",
+            "orgCreateHook",
             "orgDelete",
             "orgDeleteMember",
             "orgDeleteTeam",
@@ -353,6 +357,9 @@ class GenerateApiTests(unittest.TestCase):
             "renameOrg",
             "repoAddCollaborator",
             "repoAddPushMirror",
+            "repoAddTeam",
+            "repoCreateHook",
+            "repoCreateKey",
             "repoDelete",
             "repoDeleteBranch",
             "repoDeleteBranchProtection",
@@ -363,7 +370,6 @@ class GenerateApiTests(unittest.TestCase):
             "repoEdit",
             "repoEditGitHook",
             "repoEditHook",
-            "repoEditPullRequest",
             "repoEditRelease",
             "repoMergePullRequest",
             "repoMirrorSync",
@@ -375,6 +381,8 @@ class GenerateApiTests(unittest.TestCase):
             "updateUserSecret",
             "updateUserSettings",
             "userBlockUser",
+            "userCreateHook",
+            "userCurrentPostKey",
             "userDeleteAccessToken",
             "userEditHook",
             "userUnblockUser",
@@ -425,6 +433,7 @@ class GenerateApiTests(unittest.TestCase):
             "repoChangeFiles",
             "repoCreateFile",
             "repoEditBranchProtection",
+            "repoEditPullRequest",
             "repoRenameBranch",
             "repoSubmitPullReview",
             "repoUpdateFile",

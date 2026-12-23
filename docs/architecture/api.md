@@ -34,6 +34,13 @@ are updates, and POST is a mutation. Every exception is named in a list there
 with its reason, and generation fails if a listed operation does not exist or is
 in two lists.
 
+Exposing something private means the call itself gives a person, key or outside
+address access to content that already exists, or makes private content public.
+Adding a collaborator, team member, team repository, deploy key or account SSH
+key, editing a team, repository or organization, creating or editing a webhook,
+and editing a release are therefore destructive. Publishing content supplied in
+the same call, such as creating a release, is not.
+
 A class belongs to an operation, with one exception that depends on the
 arguments. A file change (`repoCreateFile`, `repoUpdateFile`, `repoChangeFiles`
 or `repoApplyDiffPatch`) whose body sets `force_push` to true is destructive,

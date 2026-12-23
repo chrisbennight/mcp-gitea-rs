@@ -255,7 +255,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "mutation",
+      "risk": "destructive",
       "secret_result": true,
       "summary": "Create an instance-wide system webhook",
       "tag": "admin",
@@ -9738,7 +9738,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "mutation",
+      "risk": "destructive",
       "secret_result": false,
       "summary": "Add a team member",
       "tag": "organization",
@@ -9809,7 +9809,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "mutation",
+      "risk": "destructive",
       "secret_result": false,
       "summary": "Add a repository to a team",
       "tag": "organization",
@@ -10200,7 +10200,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "mutation",
+      "risk": "destructive",
       "secret_result": true,
       "summary": "Create an organization webhook",
       "tag": "organization",
@@ -15752,7 +15752,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "mutation",
+      "risk": "destructive",
       "secret_result": false,
       "summary": "Add a team to a repository",
       "tag": "repository",
@@ -17181,7 +17181,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "mutation",
+      "risk": "destructive",
       "secret_result": true,
       "summary": "Create a repository webhook",
       "tag": "repository",
@@ -17274,7 +17274,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "mutation",
+      "risk": "destructive",
       "secret_result": false,
       "summary": "Add a key to a repository",
       "tag": "repository",
@@ -21456,7 +21456,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": false,
       "summary": "Update a pull request. If using deadline only the date will be taken into account, and time of day ignored.",
       "tag": "repository",
@@ -32249,7 +32249,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "mutation",
+      "risk": "destructive",
       "secret_result": true,
       "summary": "Create a webhook owned by the signed-in user",
       "tag": "user",
@@ -33423,7 +33423,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "mutation",
+      "risk": "destructive",
       "secret_result": false,
       "summary": "Create a public key",
       "tag": "user",

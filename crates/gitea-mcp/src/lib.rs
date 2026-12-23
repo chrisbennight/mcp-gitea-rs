@@ -130,14 +130,14 @@ and stores it straight into repository Actions secrets without returning it.",
     &INSTRUCTIONS
 }
 
-/// The lane that executes a catalog operation, named by operation name or
-/// upstream operation id.
+/// The tool that usually executes a catalog operation, named by operation name
+/// or upstream operation id. A file change with `force_push` set runs on
+/// `api_destroy` instead, which a name alone cannot show.
 ///
 /// `None` for anything that is not a catalog operation — a hand-written tool,
 /// a lane, or an unknown name — all of which are called directly or not at
 /// all. This is the mapping a caller holding a name from the retired
-/// per-operation surface needs, and the server answers with the same lane when
-/// such a name reaches `tools/call`.
+/// per-operation surface needs.
 #[must_use]
 pub fn lane_for(operation: &str) -> Option<&'static str> {
     exposed_operation(operation)
@@ -4379,6 +4379,11 @@ mod tests {
             }
         }
         let forced = Map::from_iter([("body".to_string(), json!({"force_push": true}))]);
+        // An update that does not take the flag stays where it is, so that its
+        // schema reports the unknown field.
+        let protection = exposed_operation_by_id("repoEditBranchProtection").expect("spec");
+        assert!(lanes::lane_of_call(protection, &forced) == lanes::Lane::Update);
+
         let mut covered = Vec::new();
         for operation in operation_catalog().operations.iter().filter(|operation| {
             operation.exposed && offers(&Value::Object(operation.input_schema.clone()))

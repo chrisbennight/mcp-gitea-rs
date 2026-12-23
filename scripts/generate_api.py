@@ -317,21 +317,29 @@ NON_DELETE_DESTRUCTIVE_OPERATIONS = {
     "updateRepoSecret",
     "updateUserSecret",
     "userUpdateOAuth2Application",
-    # Can make something private visible to others, which undoing does not
-    # recall: a change of visibility or shown membership, access for a person or
-    # team (a collaborator, a team, maintainer edits on a pull request branch),
-    # a published draft release, or a webhook sent to another address.
+    # The call itself gives a person, key or outside address access to content
+    # that already exists, or makes private content public. Undoing it does not
+    # recall what was read. A webhook sends repository events to an address
+    # outside Gitea, and editing a release can publish a draft.
+    "adminCreateHook",
     "adminEditHook",
+    "orgAddTeamMember",
+    "orgAddTeamRepository",
+    "orgCreateHook",
     "orgEdit",
     "orgEditHook",
     "orgEditTeam",
     "orgPublicizeMember",
     "repoAddCollaborator",
+    "repoAddTeam",
+    "repoCreateHook",
+    "repoCreateKey",
     "repoEdit",
     "repoEditHook",
-    "repoEditPullRequest",
     "repoEditRelease",
     "updateUserSettings",
+    "userCreateHook",
+    "userCurrentPostKey",
     "userEditHook",
     # Sends the repository to another server and overwrites what is there.
     "repoAddPushMirror",
@@ -409,9 +417,6 @@ REVERSAL_DELETE_OPERATIONS = {
 #: PUT operations that only add.
 ADDITIVE_PUT_OPERATIONS = {
     "issueAddSubscription",
-    "orgAddTeamMember",
-    "orgAddTeamRepository",
-    "repoAddTeam",
     "repoAddTopic",
     "userCurrentPutFollow",
     "userCurrentPutStar",
