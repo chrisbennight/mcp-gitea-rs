@@ -91,7 +91,21 @@ pub struct ParameterSpec {
 pub enum OperationRisk {
     Read,
     Mutation,
+    Update,
     Destructive,
+}
+
+impl OperationRisk {
+    /// The name the class is published under.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Mutation => "mutation",
+            Self::Update => "update",
+            Self::Destructive => "destructive",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]

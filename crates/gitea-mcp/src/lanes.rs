@@ -1,9 +1,9 @@
-//! Execution lanes: four dispatch tools that execute any catalog operation by
+//! Execution lanes: five dispatch tools that execute any catalog operation by
 //! its identity, one lane per risk class.
 //!
 //! A lane call names its operation explicitly and is validated against that
 //! operation's generated closed schema — exactly the validation the flat tool
-//! carries — so collapsing hundreds of names into four tools loses no
+//! carries — so collapsing hundreds of names into five tools loses no
 //! precision and hides nothing from policy: the executed operation's identity,
 //! risk, and flags ride in the call result's metadata channel.
 //!
@@ -35,14 +35,16 @@ use crate::json_object_schema;
 
 pub const READ_TOOL: &str = "api_read";
 pub const MUTATE_TOOL: &str = "api_mutate";
+pub const UPDATE_TOOL: &str = "api_update";
 pub const DESTROY_TOOL: &str = "api_destroy";
 pub const ADMIN_TOOL: &str = "api_admin";
 
-/// The four lanes, in the order they are published.
+/// The five lanes, in the order they are published.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Lane {
     Read,
     Mutate,
+    Update,
     Destroy,
     Admin,
 }
@@ -52,6 +54,7 @@ impl Lane {
         match self {
             Lane::Read => READ_TOOL,
             Lane::Mutate => MUTATE_TOOL,
+            Lane::Update => UPDATE_TOOL,
             Lane::Destroy => DESTROY_TOOL,
             Lane::Admin => ADMIN_TOOL,
         }
@@ -61,6 +64,7 @@ impl Lane {
         match name {
             READ_TOOL => Some(Lane::Read),
             MUTATE_TOOL => Some(Lane::Mutate),
+            UPDATE_TOOL => Some(Lane::Update),
             DESTROY_TOOL => Some(Lane::Destroy),
             ADMIN_TOOL => Some(Lane::Admin),
             _ => None,
@@ -77,6 +81,7 @@ pub fn lane_of(operation: &OperationSpec) -> Lane {
     match operation.risk {
         OperationRisk::Read => Lane::Read,
         OperationRisk::Mutation => Lane::Mutate,
+        OperationRisk::Update => Lane::Update,
         OperationRisk::Destructive => Lane::Destroy,
     }
 }
@@ -240,14 +245,7 @@ pub fn identity_error_data(operation: &OperationSpec, data: Option<Value>) -> Va
     );
     fields.insert(
         "risk".to_string(),
-        Value::String(
-            match operation.risk {
-                OperationRisk::Read => "read",
-                OperationRisk::Mutation => "mutation",
-                OperationRisk::Destructive => "destructive",
-            }
-            .to_string(),
-        ),
+        Value::String(operation.risk.as_str().to_string()),
     );
     fields.insert(
         "administrative".to_string(),
@@ -266,14 +264,7 @@ pub fn identity_meta(operation: &OperationSpec, meta: Option<MetaObject>) -> Met
     );
     fields.insert(
         "org.cacahuate/risk".to_string(),
-        Value::String(
-            match operation.risk {
-                OperationRisk::Read => "read",
-                OperationRisk::Mutation => "mutation",
-                OperationRisk::Destructive => "destructive",
-            }
-            .to_string(),
-        ),
+        Value::String(operation.risk.as_str().to_string()),
     );
     fields.insert(
         "org.cacahuate/administrative".to_string(),
@@ -282,7 +273,7 @@ pub fn identity_meta(operation: &OperationSpec, meta: Option<MetaObject>) -> Met
     MetaObject(fields)
 }
 
-pub fn tools() -> [Tool; 4] {
+pub fn tools() -> [Tool; 5] {
     [
         lane_tool(
             Lane::Read,
@@ -298,9 +289,17 @@ pub fn tools() -> [Tool; 4] {
             "Mutates Gitea.",
         ),
         lane_tool(
+            Lane::Update,
+            "catalog operation that changes existing state or starts work",
+            "Edits or switches existing Gitea state, commits to branches, or starts or repeats \
+             work such as workflow runs; another ordinary call can put it back or redo it. A \
+             file change with force_push set can overwrite an existing branch.",
+        ),
+        lane_tool(
             Lane::Destroy,
             "destructive catalog operation",
-            "Destructive Gitea mutation.",
+            "Removes data or access, hands over ownership, exposes something private, or \
+             otherwise cannot be put back with an ordinary call.",
         ),
         lane_tool(
             Lane::Admin,
@@ -330,6 +329,9 @@ fn lane_tool(lane: Lane, operations: &str, effect: &str) -> Tool {
     let (read_only, destructive, idempotent, risk_name) = match lane {
         Lane::Read => (true, false, true, "read"),
         Lane::Mutate => (false, false, false, "mutation"),
+        // The specification reserves a false destructive hint for tools that
+        // only add, so changing existing state publishes true.
+        Lane::Update => (false, true, false, "update"),
         // The admin lane shares the destroy lane's worst case: it routes
         // destructive administrative operations.
         Lane::Destroy | Lane::Admin => (false, true, false, "destructive"),

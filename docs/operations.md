@@ -12,25 +12,25 @@ python3 scripts/generate_api.py --check
 ```
 
 `catalog_search` filters the operation catalog — the generated operations
-and the hand-written tools — by keyword, domain, risk, and administrative
-flag, and `catalog_describe` returns one operation's contract — at `full`
-detail, its exact input schema — by operation name, tool name, or upstream
-operation id. Both
-answer from the process-local registry without an upstream call, and both
-describe operations rather than the tool listing: the generated operations
-they describe are executed through the lanes, while the hand-written tools
-they describe — `server_version`, the four access-token tools,
+and the hand-written tools — by keyword, domain,
+[risk class](architecture/api.md#risk-classes), and administrative flag.
+`catalog_describe` returns one operation's contract — at `full` detail, its
+exact input schema — by operation name, tool name, or upstream operation id.
+Both answer from the process-local registry without an upstream call, and both
+describe operations rather than the tool listing: the generated operations they
+describe are executed through the lanes, while the hand-written tools they
+describe — `server_version`, the four access-token tools,
 `repository_bootstrap`, `repository_secret_set`, and `package_upload` — are
 called directly.
 
-A session lists fifteen tools: the four `api_read`, `api_mutate`,
+A session lists sixteen tools: the five `api_read`, `api_mutate`, `api_update`,
 `api_destroy`, and `api_admin` execution lanes, the discovery pair, and the
 nine hand-written tools, including `result_select`. A lane runs any catalog
-operation named by operation name or upstream operation id, validated against that operation's generated schema
-before anything is sent, with lane routing enforced and the executed
-operation's identity in the result metadata. Catalog operations are not
-published individually, and an operation name handed to `tools/call` is refused
-with the lane that runs it.
+operation named by operation name or upstream operation id, validated against
+that operation's generated schema before anything is sent, with lane routing
+enforced and the executed operation's identity in the result metadata. Catalog
+operations are not published individually, and an operation name handed to
+`tools/call` is refused with the lane that runs it.
 
 Search and describe return `execution_tool`, the actual callable MCP tool.
 Generated operations also carry their canonical `operation_id`; pass that ID and

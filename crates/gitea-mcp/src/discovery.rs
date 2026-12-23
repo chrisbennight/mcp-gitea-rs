@@ -23,8 +23,7 @@ use std::{
 };
 
 use gitea_api::catalog::{
-    OperationRisk, OperationSpec, ParameterLocation, exposed_operation, exposed_operation_by_id,
-    operation_catalog,
+    OperationSpec, ParameterLocation, exposed_operation, exposed_operation_by_id, operation_catalog,
 };
 use rmcp::ErrorData as McpError;
 use rmcp::model::{MetaObject, Tool, ToolAnnotations};
@@ -265,10 +264,10 @@ fn validated_limit(arguments: &SearchArguments) -> Result<usize, McpError> {
     SEARCH_LIMIT_RANGE.reject_above_maximum("limit", Some(limit))?;
     SEARCH_OFFSET_RANGE.reject_above_maximum("offset", arguments.offset)?;
     if let Some(risk) = arguments.risk.as_deref()
-        && !matches!(risk, "read" | "mutation" | "destructive")
+        && !matches!(risk, "read" | "mutation" | "update" | "destructive")
     {
         return Err(McpError::invalid_params(
-            "risk must be one of read, mutation, destructive",
+            "risk must be one of read, mutation, update, destructive",
             None,
         ));
     }
@@ -433,7 +432,7 @@ fn build_description(spec: &OperationSpec, detail: DetailLevel) -> Value {
             json!(crate::lanes::lane_of(spec).tool_name()),
         ),
         ("operation_id".to_string(), json!(spec.operation_id)),
-        ("risk".to_string(), json!(risk_name(spec.risk))),
+        ("risk".to_string(), json!(spec.risk.as_str())),
         (
             "domain".to_string(),
             json!(
@@ -557,14 +556,6 @@ fn domain_names(entries: &[IndexEntry]) -> Vec<String> {
     domains
 }
 
-fn risk_name(risk: OperationRisk) -> &'static str {
-    match risk {
-        OperationRisk::Read => "read",
-        OperationRisk::Mutation => "mutation",
-        OperationRisk::Destructive => "destructive",
-    }
-}
-
 fn location_name(location: ParameterLocation) -> &'static str {
     match location {
         ParameterLocation::Path => "path",
@@ -638,7 +629,7 @@ fn search_tool() -> Tool {
         Cow::Borrowed(SEARCH_TOOL),
         Cow::Owned(format!(
             "Search the catalog of Gitea operations, and of this server's tools other than \
-             the four API tools that run those operations, by keyword, domain, risk, or \
+             the five API tools that run those operations, by keyword, domain, risk, or \
              administrative flag. Every query term must match; results are \
              index rows giving each entry's name, the execution_tool that runs it, its risk, \
              and its required arguments. CI and PR aliases are supported. Follow up with \
@@ -657,7 +648,7 @@ fn search_tool() -> Tool {
                     "maxLength": MAX_DOMAIN_CHARS,
                     "description": "exact domain, as in the index"
                 },
-                "risk": {"type": "string", "enum": ["read", "mutation", "destructive"]},
+                "risk": {"type": "string", "enum": ["read", "mutation", "update", "destructive"]},
                 "administrative": {"type": "boolean"},
                 "limit": SEARCH_LIMIT_RANGE.schema("Matches per page."),
                 "offset": SEARCH_OFFSET_RANGE.schema("Matches to skip before this page.")
@@ -923,6 +914,35 @@ mod tests {
     }
 
     #[test]
+    fn the_update_class_is_searchable_and_described() {
+        let value = search_value(&SearchArguments {
+            risk: Some("update".to_string()),
+            administrative: Some(false),
+            limit: Some(1000),
+            ..SearchArguments::default()
+        });
+        assert!(value["total"].as_u64().expect("total") > 0);
+        for row in matches(&value) {
+            assert_eq!(row["risk"], json!("update"));
+            assert_eq!(row["execution_tool"], json!(crate::lanes::UPDATE_TOOL));
+        }
+
+        let described = describe(
+            &DescribeArguments {
+                name: "issueEditIssue".to_string(),
+                detail: Some(DetailLevel::Summary),
+            },
+            &[],
+        )
+        .expect("describe");
+        assert_eq!(described["risk"], json!("update"));
+        assert_eq!(
+            described["execution_tool"],
+            json!(crate::lanes::UPDATE_TOOL)
+        );
+    }
+
+    #[test]
     fn administrative_filter_selects_admin_operations() {
         let value = search_value(&SearchArguments {
             administrative: Some(true),
@@ -1010,7 +1030,11 @@ mod tests {
             entries,
         )
         .expect_err("unknown risk");
-        assert!(error.message.contains("read, mutation, destructive"));
+        assert!(
+            error
+                .message
+                .contains("read, mutation, update, destructive")
+        );
     }
 
     #[test]

@@ -150,7 +150,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": false,
       "summary": "Adopt unadopted files as a repository",
       "tag": "admin",
@@ -1236,7 +1236,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": true,
       "summary": "Update an instance-wide system webhook",
       "tag": "admin",
@@ -2334,7 +2334,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": false,
       "summary": "Update a global runner",
       "tag": "admin",
@@ -3877,7 +3877,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": false,
       "summary": "Remove a reaction from a comment of an issue",
       "tag": "issue",
@@ -4134,7 +4134,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": false,
       "summary": "Remove a reaction from an issue",
       "tag": "issue",
@@ -4423,7 +4423,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": false,
       "summary": "Unsubscribe user from issue",
       "tag": "issue",
@@ -4599,7 +4599,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": false,
       "summary": "Update an issue or pull request comment",
       "tag": "issue",
@@ -4703,7 +4703,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": false,
       "summary": "Update an issue comment (deprecated path)",
       "tag": "issue",
@@ -4828,7 +4828,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": false,
       "summary": "Edit an issue. If using deadline only the date will be taken into account, and time of day ignored.",
       "tag": "issue",
@@ -4932,7 +4932,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": false,
       "summary": "Edit an issue attachment",
       "tag": "issue",
@@ -5036,7 +5036,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": false,
       "summary": "Edit a comment attachment",
       "tag": "issue",
@@ -5130,7 +5130,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": false,
       "summary": "Set an issue deadline. If set to null, the deadline is deleted. If using deadline only the date will be taken into account, and time of day ignored.",
       "tag": "issue",
@@ -5237,7 +5237,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": false,
       "summary": "Update a repository label",
       "tag": "issue",
@@ -5343,7 +5343,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": false,
       "summary": "Update a milestone",
       "tag": "issue",
@@ -7096,7 +7096,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": false,
       "summary": "Lock an issue",
       "tag": "issue",
@@ -7179,7 +7179,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": false,
       "summary": "Moves the Pin to the given Position",
       "tag": "issue",
@@ -7249,7 +7249,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": false,
       "summary": "Pin an Issue",
       "tag": "issue",
@@ -7527,7 +7527,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": false,
       "summary": "Unblock the issue given in the body by the issue in path",
       "tag": "issue",
@@ -7623,7 +7623,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": false,
       "summary": "Remove an issue dependency",
       "tag": "issue",
@@ -7706,7 +7706,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": false,
       "summary": "Remove a label from an issue",
       "tag": "issue",
@@ -7798,7 +7798,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": false,
       "summary": "Replace an issue's labels",
       "tag": "issue",
@@ -8163,7 +8163,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": false,
       "summary": "Start stopwatch on an issue.",
       "tag": "issue",
@@ -8233,7 +8233,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": false,
       "summary": "Stop an issue's existing stopwatch.",
       "tag": "issue",
@@ -8517,7 +8517,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": false,
       "summary": "Unlock an issue",
       "tag": "issue",
@@ -8587,7 +8587,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": false,
       "summary": "Unpin an Issue",
       "tag": "issue",
@@ -9516,7 +9516,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": false,
       "summary": "Mark notification threads as read, pinned or unread",
       "tag": "notification",
@@ -9620,7 +9620,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": false,
       "summary": "Mark notification threads as read, pinned or unread on a specific repo",
       "tag": "notification",
@@ -9678,7 +9678,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": false,
       "summary": "Mark notification thread as read by ID",
       "tag": "notification",
@@ -9990,7 +9990,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": false,
       "summary": "Conceal a user's membership",
       "tag": "organization",
@@ -11474,7 +11474,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": true,
       "summary": "Update an organization webhook",
       "tag": "organization",
@@ -11570,7 +11570,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": false,
       "summary": "Update an organization label",
       "tag": "organization",
@@ -11691,7 +11691,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": false,
       "summary": "Edit a team",
       "tag": "organization",
@@ -14094,7 +14094,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": false,
       "summary": "Update an organization's avatar",
       "tag": "organization",
@@ -14174,7 +14174,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": false,
       "summary": "Update an org-level runner",
       "tag": "organization",
@@ -14348,7 +14348,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": false,
       "summary": "Update an org-level variable",
       "tag": "organization",
@@ -14722,7 +14722,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": false,
       "summary": "Link a package to a repository",
       "tag": "package",
@@ -15068,7 +15068,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": false,
       "summary": "Unlink a package from a repository",
       "tag": "package",
@@ -15193,7 +15193,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": false,
       "summary": "Disable a workflow",
       "tag": "repository",
@@ -15302,7 +15302,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": false,
       "summary": "Create a workflow dispatch event",
       "tag": "repository",
@@ -15370,7 +15370,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": false,
       "summary": "Enable a workflow",
       "tag": "repository",
@@ -15589,7 +15589,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": false,
       "summary": "Add or Update a collaborator to a repository",
       "tag": "repository",
@@ -15683,7 +15683,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "mutation",
+      "risk": "destructive",
       "secret_result": false,
       "summary": "add a push mirror to the repository",
       "tag": "repository",
@@ -15960,7 +15960,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": false,
       "summary": "Apply diff patch to repository",
       "tag": "repository",
@@ -16030,7 +16030,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": false,
       "summary": "Cancel the scheduled auto merge for the given pull request",
       "tag": "repository",
@@ -16212,7 +16212,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": false,
       "summary": "Modify multiple files in a repository",
       "tag": "repository",
@@ -16972,7 +16972,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "mutation",
+      "risk": "update",
       "secret_result": false,
       "summary": "Create a file in a repository",
       "tag": "repository",
@@ -19391,7 +19391,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": false,
       "summary": "cancel review requests for a pull request",
       "tag": "repository",
@@ -20156,7 +20156,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": false,
       "summary": "Delete a topic from a repository",
       "tag": "repository",
@@ -20331,7 +20331,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": false,
       "summary": "Dismiss a review for a pull request",
       "tag": "repository",
@@ -21106,7 +21106,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": false,
       "summary": "Edit a branch protections for a repository. Only fields that are set will be changed",
       "tag": "repository",
@@ -21195,7 +21195,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": false,
       "summary": "Edit a Git hook in a repository",
       "tag": "repository",
@@ -21312,7 +21312,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": true,
       "summary": "Edit a hook in a repository",
       "tag": "repository",
@@ -21456,7 +21456,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": false,
       "summary": "Update a pull request. If using deadline only the date will be taken into account, and time of day ignored.",
       "tag": "repository",
@@ -21567,7 +21567,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": false,
       "summary": "Update a release",
       "tag": "repository",
@@ -21671,7 +21671,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": false,
       "summary": "Edit a release attachment",
       "tag": "repository",
@@ -21774,7 +21774,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": false,
       "summary": "Edit a tag protections for a repository. Only fields that are set will be changed",
       "tag": "repository",
@@ -21871,7 +21871,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": false,
       "summary": "Edit a wiki page",
       "tag": "repository",
@@ -28885,7 +28885,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": false,
       "summary": "Merge a branch from upstream",
       "tag": "repository",
@@ -29410,7 +29410,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": false,
       "summary": "Rename a branch",
       "tag": "repository",
@@ -29478,7 +29478,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": false,
       "summary": "Reruns all failed jobs in a workflow run",
       "tag": "repository",
@@ -29557,7 +29557,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": false,
       "summary": "Reruns a specific workflow job in a run",
       "tag": "repository",
@@ -29625,7 +29625,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": false,
       "summary": "Reruns an entire workflow run",
       "tag": "repository",
@@ -29695,7 +29695,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": false,
       "summary": "Resolve a pull request review comment",
       "tag": "repository",
@@ -30135,7 +30135,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": false,
       "summary": "Submit a pending review to an pull request",
       "tag": "repository",
@@ -30215,7 +30215,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": false,
       "summary": "Test a push webhook",
       "tag": "repository",
@@ -30565,7 +30565,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": false,
       "summary": "Cancel to dismiss a review for a pull request",
       "tag": "repository",
@@ -30635,7 +30635,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": false,
       "summary": "Unresolve a pull request review comment",
       "tag": "repository",
@@ -30713,7 +30713,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": false,
       "summary": "Update a repository's avatar",
       "tag": "repository",
@@ -30894,7 +30894,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": false,
       "summary": "Update the priorities of branch protections for a repository.",
       "tag": "repository",
@@ -31054,7 +31054,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": false,
       "summary": "Update a file in a repository if SHA is set, or create the file if SHA is not set",
       "tag": "repository",
@@ -31139,7 +31139,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": false,
       "summary": "Merge PR's baseBranch into headBranch",
       "tag": "repository",
@@ -31230,7 +31230,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": false,
       "summary": "Update a repo-level runner",
       "tag": "repository",
@@ -31426,7 +31426,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": false,
       "summary": "Update a repo-level variable",
       "tag": "repository",
@@ -31508,7 +31508,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": false,
       "summary": "Replace list of topics for a repository",
       "tag": "repository",
@@ -31622,7 +31622,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": false,
       "summary": "Unwatch a repo",
       "tag": "repository",
@@ -32663,7 +32663,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": false,
       "summary": "Unfollow a user",
       "tag": "user",
@@ -32816,7 +32816,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": false,
       "summary": "Unstar the given repo",
       "tag": "user",
@@ -34077,7 +34077,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": true,
       "summary": "Update a webhook owned by the signed-in user",
       "tag": "user",
@@ -35810,7 +35810,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": false,
       "summary": "Update the signed-in user's avatar",
       "tag": "user",
@@ -35964,7 +35964,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": false,
       "summary": "Update a user-level runner",
       "tag": "user",
@@ -36194,7 +36194,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": false,
       "summary": "Update a user-level variable which is created by current doer",
       "tag": "user",
@@ -36225,7 +36225,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "destructive",
+      "risk": "update",
       "secret_result": false,
       "summary": "Verify a GPG key",
       "tag": "user",

@@ -8,7 +8,7 @@ use base64::{Engine, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use gitea_api::{
     AccessTokenSelector, ApiError, CallOutcome, CreateAccessToken, GiteaClient,
     TokenLifecycleClient,
-    catalog::{OperationRisk, OperationSpec, exposed_operation, operation_catalog},
+    catalog::{OperationSpec, exposed_operation, operation_catalog},
 };
 use rmcp::{
     ErrorData as McpError, RoleServer, ServerHandler,
@@ -71,13 +71,13 @@ Typed Gitea administration and repository automation, served as a layered \
 surface. Select an operation first, then execute it: `{search}` filters \
 the operation index by keyword, domain, risk, and administrative flag, \
 `{describe}` returns one operation's contract including its exact input \
-schema, and the `{read}`, `{mutate}`, `{destroy}`, and `{admin}` \
+schema, and the `{read}`, `{mutate}`, `{update}`, `{destroy}`, and `{admin}` \
 tools execute an operation by operation name or upstream operation id with its \
 arguments validated against that same schema. Each operation belongs to \
 exactly one of them — its risk class, with administrative operations always on \
 `{admin}` — and a call on the wrong one is refused naming the right one. \
 There is no raw-request or shell tool, by design.\n\n\
-Results of those four tools carry the executed operation's identity, risk, and \
+Results of those five tools carry the executed operation's identity, risk, and \
 administrative flag in `org.cacahuate/` metadata, and results that mint or \
 return credentials carry an `org.cacahuate/sensitiveResult` marker; treat \
 that marker as authoritative for handling. Oversized successful payloads are \
@@ -107,6 +107,7 @@ and stores it straight into repository Actions secrets without returning it.",
             describe = discovery::DESCRIBE_TOOL,
             read = lanes::READ_TOOL,
             mutate = lanes::MUTATE_TOOL,
+            update = lanes::UPDATE_TOOL,
             destroy = lanes::DESTROY_TOOL,
             admin = lanes::ADMIN_TOOL,
             select = selection::TOOL,
@@ -566,14 +567,14 @@ impl GiteaMcp {
     }
 
     /// The published surface: the hand-written tools, the discovery pair, and
-    /// the four execution lanes. Catalog operations are not published
+    /// the five execution lanes. Catalog operations are not published
     /// individually — they are selected through discovery and executed through
     /// a lane, which is what keeps their risk classification enforced rather
     /// than advisory.
     #[must_use]
     pub fn list_tools_payload() -> ListToolsResult {
         static TOOLS: LazyLock<ListToolsResult> = LazyLock::new(|| {
-            let mut tools = Vec::with_capacity(15);
+            let mut tools = Vec::with_capacity(16);
             tools.push(server_version_tool());
             tools.extend(access_token_tools());
             tools.push(token_to_secrets::tool());
@@ -2113,7 +2114,11 @@ pub(crate) fn hand_written_domain(tool: &str) -> &'static str {
         package_upload::TOOL_NAME => "package",
         selection::TOOL => "result",
         discovery::SEARCH_TOOL | discovery::DESCRIBE_TOOL => "catalog",
-        lanes::READ_TOOL | lanes::MUTATE_TOOL | lanes::DESTROY_TOOL | lanes::ADMIN_TOOL => "api",
+        lanes::READ_TOOL
+        | lanes::MUTATE_TOOL
+        | lanes::UPDATE_TOOL
+        | lanes::DESTROY_TOOL
+        | lanes::ADMIN_TOOL => "api",
         other => panic!("{other} is not a published tool"),
     }
 }
@@ -2191,11 +2196,7 @@ fn build_index_entries() -> Vec<IndexEntry> {
                     .split_once('.')
                     .map_or_else(|| "server".to_string(), |(domain, _)| domain.to_string()),
                 name: operation.tool_name.clone(),
-                risk: match operation.risk {
-                    OperationRisk::Read => "read",
-                    OperationRisk::Mutation => "mutation",
-                    OperationRisk::Destructive => "destructive",
-                },
+                risk: operation.risk.as_str(),
                 required: required_arguments(&operation.input_schema),
                 summary: operation.summary.clone(),
             }),
@@ -3003,6 +3004,8 @@ fn file_authorization_error(error: &files::FileError) -> McpError {
 mod tests {
     use std::time::Duration;
 
+    use gitea_api::catalog::{OperationRisk, exposed_operation_by_id};
+
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -3685,6 +3688,7 @@ mod tests {
             "catalog_describe",
             "api_read",
             "api_mutate",
+            "api_update",
             "api_destroy",
             "api_admin",
         ] {
@@ -3693,7 +3697,7 @@ mod tests {
         // Exactly those: no catalog operation is published as a tool of its
         // own, which is what keeps its risk class enforced by lane routing
         // rather than merely annotated.
-        assert_eq!(published.len(), 15, "published surface: {names:?}");
+        assert_eq!(published.len(), 16, "published surface: {names:?}");
         assert!(!names.contains(&"repository.get"));
     }
 
@@ -3740,6 +3744,7 @@ mod tests {
             (discovery::DESCRIBE_TOOL, "catalog"),
             (lanes::READ_TOOL, "api"),
             (lanes::MUTATE_TOOL, "api"),
+            (lanes::UPDATE_TOOL, "api"),
             (lanes::DESTROY_TOOL, "api"),
             (lanes::ADMIN_TOOL, "api"),
         ];
@@ -4139,6 +4144,39 @@ mod tests {
             .await
             .expect_rejection("an administrative operation must not run on the mutate lane");
         assert!(error.contains("api_admin"));
+    }
+
+    #[tokio::test]
+    async fn the_wrong_lane_names_the_lane_of_the_operations_class() {
+        let mcp = offline_mcp();
+        for (called, operation_id, owner) in [
+            // Ran on api_destroy before updates had a lane of their own.
+            (lanes::DESTROY_TOOL, "issueEditIssue", lanes::UPDATE_TOOL),
+            (lanes::MUTATE_TOOL, "repoCreateFile", lanes::UPDATE_TOOL),
+            (lanes::MUTATE_TOOL, "repoAddPushMirror", lanes::DESTROY_TOOL),
+            (lanes::UPDATE_TOOL, "repoDelete", lanes::DESTROY_TOOL),
+            (lanes::UPDATE_TOOL, "issueCreateComment", lanes::MUTATE_TOOL),
+            // Administrative operations stay on the admin lane in every class.
+            (lanes::UPDATE_TOOL, "adminEditHook", lanes::ADMIN_TOOL),
+        ] {
+            let error = mcp
+                .invoke_tool(lane_call(called, operation_id, json!({})))
+                .await
+                .expect_rejection("the wrong lane is refused");
+            assert!(
+                error.contains(&format!("belongs to {owner}, not {called}")),
+                "{operation_id}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_update_reports_its_class_in_result_metadata_and_error_data() {
+        let operation = exposed_operation_by_id("issueEditIssue").expect("spec");
+        let meta = lanes::identity_meta(operation, None);
+        assert_eq!(meta.0["org.cacahuate/risk"], json!("update"));
+        let data = lanes::identity_error_data(operation, None);
+        assert_eq!(data["risk"], json!("update"));
     }
 
     #[tokio::test]
@@ -4671,6 +4709,12 @@ mod tests {
                 "api_admin" => {
                     assert_eq!(meta.0["org.cacahuate/administrative"], json!(true));
                     assert_eq!(annotations.destructive_hint, Some(true));
+                }
+                "api_update" => {
+                    assert_eq!(annotations.read_only_hint, Some(false));
+                    assert_eq!(annotations.destructive_hint, Some(true));
+                    assert_eq!(annotations.idempotent_hint, Some(false));
+                    assert_eq!(meta.0["org.cacahuate/risk"], json!("update"));
                 }
                 "api_destroy" => assert_eq!(annotations.destructive_hint, Some(true)),
                 "api_mutate" => {
@@ -7796,7 +7840,7 @@ mod tests {
             assert_eq!(fields.len(), 5, "malformed line: {line}");
             assert!(!fields[0].is_empty(), "tool name: {line}");
             assert!(
-                matches!(fields[1], "read" | "mutation" | "destructive"),
+                matches!(fields[1], "read" | "mutation" | "update" | "destructive"),
                 "risk: {line} — an unrecognised tool yields the placeholder \"unknown\""
             );
             assert!(!fields[2].is_empty(), "domain: {line}");
@@ -7831,6 +7875,7 @@ mod tests {
             let expected_risk = match operation.risk {
                 OperationRisk::Read => "read",
                 OperationRisk::Mutation => "mutation",
+                OperationRisk::Update => "update",
                 OperationRisk::Destructive => "destructive",
             };
             assert_eq!(
