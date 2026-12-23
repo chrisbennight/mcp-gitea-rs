@@ -374,6 +374,35 @@ class GenerateApiTests(unittest.TestCase):
             with self.subTest(operation_id=operation_id):
                 self.assertEqual(self.operation(operation_id)["risk"], "destructive")
 
+    def test_only_the_named_reversals_leave_delete_destructive(self):
+        # Every other DELETE removes data or access, including ones added by a
+        # later specification.
+        not_destructive = {
+            operation["operation_id"]
+            for operation in self.catalog["operations"]
+            if operation["method"] == "DELETE" and operation["risk"] != "destructive"
+        }
+        self.assertEqual(
+            not_destructive,
+            {
+                "issueDeleteCommentReaction",
+                "issueDeleteIssueReaction",
+                "issueDeleteSubscription",
+                "issueRemoveIssueBlocking",
+                "issueRemoveIssueDependencies",
+                "issueRemoveLabel",
+                "issueUnlockIssue",
+                "orgConcealMember",
+                "repoCancelScheduledAutoMerge",
+                "repoDeletePullReviewRequests",
+                "repoDeleteTopic",
+                "unpinIssue",
+                "userCurrentDeleteFollow",
+                "userCurrentDeleteStar",
+                "userCurrentDeleteSubscription",
+            },
+        )
+
     def test_changes_that_can_be_put_back_are_updates(self):
         for operation_id in (
             "ActionsDispatchWorkflow",

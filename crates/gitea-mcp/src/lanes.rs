@@ -293,7 +293,8 @@ pub fn tools() -> [Tool; 5] {
             "catalog operation that changes existing state or starts work",
             "Edits or switches existing Gitea state, commits to branches, or starts or repeats \
              work such as workflow runs; another ordinary call can put it back or redo it. A \
-             file change with force_push set can overwrite an existing branch.",
+             file change with force_push set can overwrite an existing branch, and a pull \
+             request branch update with style rebase rewrites its commits.",
         ),
         lane_tool(
             Lane::Destroy,

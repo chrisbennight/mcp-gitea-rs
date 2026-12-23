@@ -477,13 +477,21 @@ fn build_description(spec: &OperationSpec, detail: DetailLevel) -> Value {
 
 fn describe_hand_written(tool: &Tool, detail: DetailLevel) -> Value {
     let annotations = tool.annotations.as_ref();
-    let risk = if annotations.and_then(|a| a.destructive_hint) == Some(true) {
+    let hinted = if annotations.and_then(|a| a.destructive_hint) == Some(true) {
         "destructive"
     } else if annotations.and_then(|a| a.read_only_hint) == Some(true) {
         "read"
     } else {
         "mutation"
     };
+    // A class stated in the tool's metadata wins: the hints cannot tell an
+    // update from a destructive change.
+    let risk = tool
+        .meta
+        .as_ref()
+        .and_then(|meta| meta.0.get("org.cacahuate/risk"))
+        .and_then(Value::as_str)
+        .unwrap_or(hinted);
     let mut result = Map::from_iter([
         ("name".to_string(), json!(tool.name)),
         ("execution_tool".to_string(), json!(tool.name)),
@@ -940,6 +948,38 @@ mod tests {
             described["execution_tool"],
             json!(crate::lanes::UPDATE_TOOL)
         );
+    }
+
+    #[test]
+    fn every_published_tool_is_described_with_the_class_it_states() {
+        let tools = crate::GiteaMcp::list_tools_payload().tools;
+        for tool in &tools {
+            let Some(stated) = tool
+                .meta
+                .as_ref()
+                .and_then(|meta| meta.0.get("org.cacahuate/risk"))
+            else {
+                continue;
+            };
+            let described = describe(
+                &DescribeArguments {
+                    name: tool.name.to_string(),
+                    detail: Some(DetailLevel::Summary),
+                },
+                &tools,
+            )
+            .expect("describe");
+            assert_eq!(&described["risk"], stated, "{}", tool.name);
+        }
+        let update = describe(
+            &DescribeArguments {
+                name: crate::lanes::UPDATE_TOOL.to_string(),
+                detail: None,
+            },
+            &tools,
+        )
+        .expect("describe");
+        assert_eq!(update["risk"], json!("update"));
     }
 
     #[test]
