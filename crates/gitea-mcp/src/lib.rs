@@ -8,7 +8,7 @@ use base64::{Engine, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use gitea_api::{
     AccessTokenSelector, ApiError, CallOutcome, CreateAccessToken, GiteaClient,
     TokenLifecycleClient,
-    catalog::{OperationRisk, OperationSpec, exposed_operation, operation_catalog},
+    catalog::{OperationSpec, exposed_operation, operation_catalog},
 };
 use rmcp::{
     ErrorData as McpError, RoleServer, ServerHandler,
@@ -72,13 +72,14 @@ Typed Gitea administration and repository automation, served as a layered \
 surface. Select an operation first, then execute it: `{search}` filters \
 the operation index by keyword, domain, risk, and administrative flag, \
 `{describe}` returns one operation's contract including its exact input \
-schema, and the `{read}`, `{mutate}`, `{destroy}`, and `{admin}` \
+schema, and the `{read}`, `{mutate}`, `{update}`, `{destroy}`, and `{admin}` \
 tools execute an operation by operation name or upstream operation id with its \
 arguments validated against that same schema. Each operation belongs to \
 exactly one of them — its risk class, with administrative operations always on \
-`{admin}` — and a call on the wrong one is refused naming the right one. \
+`{admin}` — and a call on the wrong one is refused naming the right one. A \
+file change with `force_push` true is destructive and runs on `{destroy}`. \
 There is no raw-request or shell tool, by design.\n\n\
-Results of those four tools carry the executed operation's identity, risk, and \
+Results of those five tools carry the executed operation's identity, risk, and \
 administrative flag in `org.cacahuate/` metadata, and results that mint or \
 return credentials carry an `org.cacahuate/sensitiveResult` marker; treat \
 that marker as authoritative for handling. Oversized successful payloads are \
@@ -110,6 +111,7 @@ and stores it straight into repository Actions secrets without returning it.",
             describe = discovery::DESCRIBE_TOOL,
             read = lanes::READ_TOOL,
             mutate = lanes::MUTATE_TOOL,
+            update = lanes::UPDATE_TOOL,
             destroy = lanes::DESTROY_TOOL,
             admin = lanes::ADMIN_TOOL,
             select = selection::TOOL,
@@ -128,14 +130,14 @@ and stores it straight into repository Actions secrets without returning it.",
     &INSTRUCTIONS
 }
 
-/// The lane that executes a catalog operation, named by operation name or
-/// upstream operation id.
+/// The tool that usually executes a catalog operation, named by operation name
+/// or upstream operation id. A file change with `force_push` set runs on
+/// `api_destroy` instead, which a name alone cannot show.
 ///
 /// `None` for anything that is not a catalog operation — a hand-written tool,
 /// a lane, or an unknown name — all of which are called directly or not at
 /// all. This is the mapping a caller holding a name from the retired
-/// per-operation surface needs, and the server answers with the same lane when
-/// such a name reaches `tools/call`.
+/// per-operation surface needs.
 #[must_use]
 pub fn lane_for(operation: &str) -> Option<&'static str> {
     exposed_operation(operation)
@@ -322,7 +324,7 @@ impl GiteaMcp {
         response: gitea_api::OperationResponse,
         sensitive: bool,
         declared: Option<&str>,
-        identity: Option<&OperationSpec>,
+        identity: Option<(&OperationSpec, lanes::Lane)>,
     ) -> Result<CallToolResult, McpError> {
         let meta = result_meta(sensitive, identity);
         if !response.success {
@@ -570,14 +572,14 @@ impl GiteaMcp {
     }
 
     /// The published surface: the hand-written tools, the discovery pair, and
-    /// the four execution lanes. Catalog operations are not published
+    /// the five execution lanes. Catalog operations are not published
     /// individually — they are selected through discovery and executed through
     /// a lane, which is what keeps their risk classification enforced rather
     /// than advisory.
     #[must_use]
     pub fn list_tools_payload() -> ListToolsResult {
         static TOOLS: LazyLock<ListToolsResult> = LazyLock::new(|| {
-            let mut tools = Vec::with_capacity(16);
+            let mut tools = Vec::with_capacity(17);
             tools.push(server_version_tool());
             tools.extend(access_token_tools());
             tools.push(token_to_secrets::tool());
@@ -615,7 +617,7 @@ impl GiteaMcp {
     ) -> Result<CallToolResult, McpError> {
         let _permit = self.execution_permit()?;
         if !is_published_tool(&params.name) {
-            return Err(unknown_tool(&params.name));
+            return Err(unknown_tool(&params.name, params.arguments.as_ref()));
         }
         if let Some(arguments) = params.arguments.as_mut() {
             rewrite_whole_numbers(arguments);
@@ -849,12 +851,16 @@ impl GiteaMcp {
             .await;
         let mut response = match response {
             Ok(response) => response,
-            Err(error) => return gitea_failure(self, &error, Some(operation)),
+            Err(error) => {
+                let identity = (operation, lanes::lane_of(operation));
+                return gitea_failure(self, &error, Some(identity));
+            }
         };
         // The workflow contract is status-only. Even an unexpected successful
         // upstream echo must not turn a credential input into output.
         response.data = Value::Null;
-        self.operation_result(response, false, None, Some(operation))
+        let identity = (operation, lanes::lane_of(operation));
+        self.operation_result(response, false, None, Some(identity))
     }
 
     /// Create a token for another account and write it into repository
@@ -1162,15 +1168,16 @@ impl GiteaMcp {
             .client
             .execute_operation(operation, operation_arguments)
             .await;
+        let identity = (operation, lanes::lane_of(operation));
         let mut response = match response {
             Ok(response) => response,
-            Err(error) => return gitea_failure(self, &error, Some(operation)),
+            Err(error) => return gitea_failure(self, &error, Some(identity)),
         };
         // A refusal keeps Gitea's reason.
         if response.success {
             response.data = merged;
         }
-        self.operation_result(response, false, None, Some(operation))
+        self.operation_result(response, false, None, Some(identity))
     }
 
     /// Execute one catalog operation through a lane: same schema validation,
@@ -1191,13 +1198,13 @@ impl GiteaMcp {
             .await;
         let response = match response {
             Ok(response) => response,
-            Err(error) => return gitea_failure(self, &error, Some(operation)),
+            Err(error) => return gitea_failure(self, &error, Some((operation, lane))),
         };
         self.operation_result(
             response,
             operation.secret_result,
             operation.produces.as_slice().first().map(String::as_str),
-            Some(operation),
+            Some((operation, lane)),
         )
     }
 
@@ -1682,9 +1689,12 @@ fn is_published_tool(name: &str) -> bool {
 /// its own; accepting the operation name here as well would leave that routing
 /// bypassable. It is refused with the API tool to call, because a caller holding
 /// an operation name deserves the one-line correction rather than a bare miss.
-fn unknown_tool(name: &str) -> McpError {
+fn unknown_tool(name: &str, arguments: Option<&Map<String, Value>>) -> McpError {
     if let Some(operation) = exposed_operation(name) {
-        let lane = lanes::lane_of(operation);
+        let lane = arguments.map_or_else(
+            || lanes::lane_of(operation),
+            |arguments| lanes::lane_of_call(operation, arguments),
+        );
         return McpError::invalid_params(
             format!(
                 "{} is a catalog operation, not a tool; call {} with operation_id {}",
@@ -1715,19 +1725,23 @@ fn is_caller_rejection(error: &McpError) -> bool {
 fn gitea_failure(
     mcp: &GiteaMcp,
     error: &ApiError,
-    operation: Option<&OperationSpec>,
+    identity: Option<(&OperationSpec, lanes::Lane)>,
 ) -> Result<CallToolResult, McpError> {
     if error.is_server_fault() {
         let mut mapped = map_operation_error(error);
-        if let Some(operation) = operation {
-            mapped.data = Some(lanes::identity_error_data(operation, mapped.data.take()));
+        if let Some((operation, lane)) = identity {
+            mapped.data = Some(lanes::identity_error_data(
+                operation,
+                lane,
+                mapped.data.take(),
+            ));
         }
         return Err(mapped);
     }
     let outcome = error.call_outcome();
     let fields = Map::from_iter([(OUTCOME_META.to_string(), outcome_data(outcome))]);
-    let meta = match operation {
-        Some(operation) => lanes::identity_meta(operation, Some(MetaObject(fields))),
+    let meta = match identity {
+        Some((operation, lane)) => lanes::identity_meta(operation, lane, Some(MetaObject(fields))),
         None => MetaObject(fields),
     };
     Ok(mcp.failure_result(
@@ -1894,13 +1908,20 @@ fn text_preview(data: &Value, payload: &[u8]) -> Option<String> {
 /// is sensitive, plus the executed operation's identity when the call arrived
 /// through a lane. Built before any measurement so nothing rides outside the
 /// ceiling.
-fn result_meta(sensitive: bool, identity: Option<&OperationSpec>) -> Option<MetaObject> {
+fn result_meta(
+    sensitive: bool,
+    identity: Option<(&OperationSpec, lanes::Lane)>,
+) -> Option<MetaObject> {
     let mut fields = Map::new();
     if sensitive {
         fields.insert(SENSITIVE_RESULT_META.to_string(), Value::Bool(true));
     }
-    if let Some(operation) = identity {
-        return Some(lanes::identity_meta(operation, Some(MetaObject(fields))));
+    if let Some((operation, lane)) = identity {
+        return Some(lanes::identity_meta(
+            operation,
+            lane,
+            Some(MetaObject(fields)),
+        ));
     }
     if fields.is_empty() {
         return None;
@@ -2154,7 +2175,11 @@ pub(crate) fn hand_written_domain(tool: &str) -> &'static str {
         package_upload::TOOL_NAME => "package",
         selection::TOOL => "result",
         discovery::SEARCH_TOOL | discovery::DESCRIBE_TOOL => "catalog",
-        lanes::READ_TOOL | lanes::MUTATE_TOOL | lanes::DESTROY_TOOL | lanes::ADMIN_TOOL => "api",
+        lanes::READ_TOOL
+        | lanes::MUTATE_TOOL
+        | lanes::UPDATE_TOOL
+        | lanes::DESTROY_TOOL
+        | lanes::ADMIN_TOOL => "api",
         other => panic!("{other} is not a published tool"),
     }
 }
@@ -2232,11 +2257,7 @@ fn build_index_entries() -> Vec<IndexEntry> {
                     .split_once('.')
                     .map_or_else(|| "server".to_string(), |(domain, _)| domain.to_string()),
                 name: operation.tool_name.clone(),
-                risk: match operation.risk {
-                    OperationRisk::Read => "read",
-                    OperationRisk::Mutation => "mutation",
-                    OperationRisk::Destructive => "destructive",
-                },
+                risk: operation.risk.as_str(),
                 required: required_arguments(&operation.input_schema),
                 summary: operation.summary.clone(),
             }),
@@ -3044,6 +3065,8 @@ fn file_authorization_error(error: &files::FileError) -> McpError {
 mod tests {
     use std::time::Duration;
 
+    use gitea_api::catalog::{OperationRisk, exposed_operation_by_id};
+
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -3727,6 +3750,7 @@ mod tests {
             "catalog_describe",
             "api_read",
             "api_mutate",
+            "api_update",
             "api_destroy",
             "api_admin",
         ] {
@@ -3735,7 +3759,7 @@ mod tests {
         // Exactly those: no catalog operation is published as a tool of its
         // own, which is what keeps its risk class enforced by lane routing
         // rather than merely annotated.
-        assert_eq!(published.len(), 16, "published surface: {names:?}");
+        assert_eq!(published.len(), 17, "published surface: {names:?}");
         assert!(!names.contains(&"repository.get"));
     }
 
@@ -3783,6 +3807,7 @@ mod tests {
             (discovery::DESCRIBE_TOOL, "catalog"),
             (lanes::READ_TOOL, "api"),
             (lanes::MUTATE_TOOL, "api"),
+            (lanes::UPDATE_TOOL, "api"),
             (lanes::DESTROY_TOOL, "api"),
             (lanes::ADMIN_TOOL, "api"),
         ];
@@ -4185,6 +4210,212 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_wrong_lane_names_the_lane_of_the_operations_class() {
+        let mcp = offline_mcp();
+        for (called, operation_id, owner) in [
+            // Ran on api_destroy before updates had a lane of their own.
+            (lanes::DESTROY_TOOL, "issueEditIssue", lanes::UPDATE_TOOL),
+            (lanes::MUTATE_TOOL, "repoCreateFile", lanes::UPDATE_TOOL),
+            (lanes::MUTATE_TOOL, "repoAddPushMirror", lanes::DESTROY_TOOL),
+            (lanes::UPDATE_TOOL, "repoDelete", lanes::DESTROY_TOOL),
+            (lanes::UPDATE_TOOL, "issueCreateComment", lanes::MUTATE_TOOL),
+            // Administrative operations stay on the admin lane in every class.
+            (lanes::UPDATE_TOOL, "adminEditHook", lanes::ADMIN_TOOL),
+        ] {
+            let error = mcp
+                .invoke_tool(lane_call(called, operation_id, json!({})))
+                .await
+                .expect_rejection("the wrong lane is refused");
+            assert!(
+                error.contains(&format!("belongs to {owner}, not {called}")),
+                "{operation_id}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_update_reports_its_class_in_result_metadata_and_error_data() {
+        let operation = exposed_operation_by_id("issueEditIssue").expect("spec");
+        let meta = lanes::identity_meta(operation, lanes::Lane::Update, None);
+        assert_eq!(meta.0["org.cacahuate/risk"], json!("update"));
+        let data = lanes::identity_error_data(operation, lanes::Lane::Update, None);
+        assert_eq!(data["risk"], json!("update"));
+    }
+
+    /// The updates whose body offers `force_push`, with arguments that satisfy
+    /// each one's schema.
+    fn file_changes(force_push: Option<bool>) -> Vec<(&'static str, Value)> {
+        let target = json!({"owner": "o", "repo": "r"});
+        let file = json!({"owner": "o", "repo": "r", "filepath": "README.md"});
+        [
+            ("repoApplyDiffPatch", &target, json!({"content": "aGk="})),
+            ("repoChangeFiles", &target, json!({"files": []})),
+            ("repoCreateFile", &file, json!({"content": "aGk="})),
+            (
+                "repoUpdateFile",
+                &file,
+                json!({"content": "aGk=", "sha": "abc"}),
+            ),
+        ]
+        .into_iter()
+        .map(|(operation_id, path, mut body)| {
+            if let Some(force_push) = force_push {
+                body["force_push"] = json!(force_push);
+            }
+            let mut arguments = path.clone();
+            arguments["body"] = body;
+            (operation_id, arguments)
+        })
+        .collect()
+    }
+
+    #[tokio::test]
+    async fn a_forced_file_change_is_refused_on_the_update_lane_before_anything_is_sent() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let url = format!("http://{}", listener.local_addr().expect("address"));
+        let mcp = test_mcp(Arc::new(
+            GiteaClient::new(&url, "test-token", Duration::from_secs(1)).expect("client"),
+        ));
+        for (operation_id, arguments) in file_changes(Some(true)) {
+            let error = mcp
+                .invoke_tool(lane_call(lanes::UPDATE_TOOL, operation_id, arguments))
+                .await
+                .expect_rejection("a forced change is not an update");
+            assert!(
+                error.contains("with force_push true belongs to api_destroy, not api_update"),
+                "{operation_id}: {error}"
+            );
+        }
+        assert_eq!(
+            listener.accept().expect_err("no request").kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unforced_file_change_is_refused_on_the_destroy_lane() {
+        let mcp = offline_mcp();
+        for force_push in [None, Some(false)] {
+            for (operation_id, arguments) in file_changes(force_push) {
+                let error = mcp
+                    .invoke_tool(lane_call(lanes::DESTROY_TOOL, operation_id, arguments))
+                    .await
+                    .expect_rejection("an unforced change is an update");
+                assert!(
+                    error.contains("belongs to api_update, not api_destroy"),
+                    "{operation_id}: {error}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_forced_file_change_runs_on_the_destroy_lane_and_reports_destructive() {
+        let (upstream_url, upstream) = loopback_json_with_request_body(
+            "PUT /api/v1/repos/o/r/contents/README.md HTTP/1.1\r\n",
+            r#"{"content":"aGk=","force_push":true,"sha":"abc"}"#,
+            "{}",
+        )
+        .await;
+        let mcp = test_mcp(Arc::new(
+            GiteaClient::new(&upstream_url, "test-token", Duration::from_secs(1)).expect("client"),
+        ));
+        let (operation_id, arguments) = file_changes(Some(true)).remove(3);
+        let result = mcp
+            .invoke_tool(lane_call(lanes::DESTROY_TOOL, operation_id, arguments))
+            .await
+            .expect("forced change runs");
+        assert_eq!(result.is_error, Some(false), "{result:?}");
+        let meta = result.meta.expect("identity metadata");
+        assert_eq!(meta.0["org.cacahuate/risk"], json!("destructive"));
+        upstream.await.expect("upstream task");
+
+        // A call that fails reports the same class.
+        let (operation_id, arguments) = file_changes(Some(true)).remove(3);
+        let failed = offline_mcp()
+            .invoke_tool(lane_call(lanes::DESTROY_TOOL, operation_id, arguments))
+            .await
+            .expect("tool result");
+        assert_eq!(failed.is_error, Some(true), "{failed:?}");
+        let meta = failed.meta.expect("identity metadata");
+        assert_eq!(meta.0["org.cacahuate/risk"], json!("destructive"));
+        let operation = exposed_operation_by_id(operation_id).expect("spec");
+        let data = lanes::identity_error_data(operation, lanes::Lane::Destroy, None);
+        assert_eq!(data["risk"], json!("destructive"));
+    }
+
+    #[tokio::test]
+    async fn a_forced_change_called_by_operation_name_is_sent_to_the_destroy_lane() {
+        let (_, arguments) = file_changes(Some(true)).remove(3);
+        let Value::Object(arguments) = arguments else {
+            panic!("arguments are an object");
+        };
+        let error = offline_mcp()
+            .invoke_tool(
+                CallToolRequestParams::new("repository.update_file").with_arguments(arguments),
+            )
+            .await
+            .expect_err("an operation name is not a tool");
+        assert!(
+            error.message.contains("call api_destroy with operation_id"),
+            "{}",
+            error.message
+        );
+    }
+
+    #[test]
+    fn every_operation_offering_force_push_is_destructive_when_it_is_set() {
+        fn offers(value: &Value) -> bool {
+            match value {
+                Value::Object(fields) => {
+                    fields
+                        .get("properties")
+                        .is_some_and(|properties| properties.get("force_push").is_some())
+                        || fields.values().any(offers)
+                }
+                Value::Array(items) => items.iter().any(offers),
+                _ => false,
+            }
+        }
+        let forced = Map::from_iter([("body".to_string(), json!({"force_push": true}))]);
+        // An update that does not take the flag stays where it is, so that its
+        // schema reports the unknown field.
+        let protection = exposed_operation_by_id("repoEditBranchProtection").expect("spec");
+        assert!(lanes::lane_of_call(protection, &forced) == lanes::Lane::Update);
+
+        let mut covered = Vec::new();
+        for operation in operation_catalog().operations.iter().filter(|operation| {
+            operation.exposed && offers(&Value::Object(operation.input_schema.clone()))
+        }) {
+            assert!(
+                lanes::lane_of_call(operation, &forced) == lanes::Lane::Destroy,
+                "{} offers force_push but does not move to api_destroy",
+                operation.operation_id
+            );
+            let described = lanes::force_push_rule(operation).is_some();
+            assert_eq!(
+                described,
+                lanes::lane_of(operation) == lanes::Lane::Update,
+                "{}",
+                operation.operation_id
+            );
+            covered.push(operation.operation_id.as_str());
+        }
+        covered.sort_unstable();
+        assert_eq!(
+            covered,
+            [
+                "repoApplyDiffPatch",
+                "repoChangeFiles",
+                "repoCreateFile",
+                "repoDeleteFile",
+                "repoUpdateFile",
+            ]
+        );
+    }
+
+    #[tokio::test]
     async fn lane_arguments_are_validated_before_the_upstream_call() {
         let client = Arc::new(
             GiteaClient::new(
@@ -4460,7 +4691,8 @@ mod tests {
         // have applied it. The tool result must say so in both the text and
         // `_meta`, and must name the operation that may have run.
         let operation = exposed_operation("repository.create_branch").expect("spec");
-        let result = gitea_failure(&offline_mcp(), &ApiError::ResponseTooLarge, Some(operation))
+        let identity = (operation, lanes::lane_of(operation));
+        let result = gitea_failure(&offline_mcp(), &ApiError::ResponseTooLarge, Some(identity))
             .expect("a transport failure is a tool result");
         let meta = result.meta.clone().expect("failure metadata");
         let text = rejection_text(Ok(result), "an unanswered change");
@@ -4518,7 +4750,8 @@ mod tests {
     #[test]
     fn result_meta_carries_sensitivity_and_identity_together() {
         let operation = exposed_operation("repository.get").expect("spec");
-        let meta = result_meta(true, Some(operation)).expect("meta");
+        let identity = (operation, lanes::lane_of(operation));
+        let meta = result_meta(true, Some(identity)).expect("meta");
         assert_eq!(meta.0[SENSITIVE_RESULT_META], json!(true));
         assert_eq!(meta.0["org.cacahuate/operationId"], json!("repoGet"));
         assert!(result_meta(false, None).is_none());
@@ -4714,6 +4947,12 @@ mod tests {
                 "api_admin" => {
                     assert_eq!(meta.0["org.cacahuate/administrative"], json!(true));
                     assert_eq!(annotations.destructive_hint, Some(true));
+                }
+                "api_update" => {
+                    assert_eq!(annotations.read_only_hint, Some(false));
+                    assert_eq!(annotations.destructive_hint, Some(true));
+                    assert_eq!(annotations.idempotent_hint, Some(false));
+                    assert_eq!(meta.0["org.cacahuate/risk"], json!("update"));
                 }
                 "api_destroy" => assert_eq!(annotations.destructive_hint, Some(true)),
                 "api_mutate" => {
@@ -7839,7 +8078,7 @@ mod tests {
             assert_eq!(fields.len(), 5, "malformed line: {line}");
             assert!(!fields[0].is_empty(), "tool name: {line}");
             assert!(
-                matches!(fields[1], "read" | "mutation" | "destructive"),
+                matches!(fields[1], "read" | "mutation" | "update" | "destructive"),
                 "risk: {line} — an unrecognised tool yields the placeholder \"unknown\""
             );
             assert!(!fields[2].is_empty(), "domain: {line}");
@@ -7874,6 +8113,7 @@ mod tests {
             let expected_risk = match operation.risk {
                 OperationRisk::Read => "read",
                 OperationRisk::Mutation => "mutation",
+                OperationRisk::Update => "update",
                 OperationRisk::Destructive => "destructive",
             };
             assert_eq!(

@@ -7,23 +7,51 @@
 
 Operations are not published as individual MCP tools. A caller finds one with
 `catalog_search`, `catalog_describe`, or the `gitea-catalog:/index` resource,
-then runs it with one of four API tools. The exceptions are Gitea's version
+then runs it with one of five API tools. The exceptions are Gitea's version
 operation and its three access-token operations: these are served only by the
 hand-written tools below, and the API tools refuse them with the tool to use. Operations that Gitea marks deprecated
 still run by exact name but are hidden from listings and search.
 
 ## Risk classes
 
-Each operation has a risk class (read, mutation, or destructive) and flags for
-administrative use and for results that contain credentials. The class decides
-which API tool runs it:
+Each operation has a risk class (read, mutation, update, or destructive) and
+flags for administrative use and for results that contain credentials. The class
+decides which API tool runs it:
 
-| Tool | Runs |
-| --- | --- |
-| `api_read` | Read operations |
-| `api_mutate` | Non-destructive changes |
-| `api_destroy` | Destructive changes |
-| `api_admin` | Administrative operations of any risk |
+| Tool | Class | Runs operations that | Destructive hint |
+| --- | --- | --- | --- |
+| `api_read` | `read` | change nothing | false |
+| `api_mutate` | `mutation` | only add something | false |
+| `api_update` | `update` | change existing state, or start or repeat work, and can be put back or redone with another ordinary call | true |
+| `api_destroy` | `destructive` | remove data or access, hand over ownership, expose something private, or otherwise cannot be put back with an ordinary call | true |
+| `api_admin` | any | are administrative, whatever their class | true |
+
+`api_update` publishes a true destructive hint because the MCP specification
+reserves false for tools that only add.
+
+`scripts/generate_api.py` sets the class. DELETE is destructive, PATCH and PUT
+are updates, and POST is a mutation. Every exception is named in a list there
+with its reason, and generation fails if a listed operation does not exist or is
+in two lists.
+
+Exposing something private means the call itself gives a person, key or outside
+address access to content that already exists, or makes private content public.
+Adding a collaborator, team member, team repository, deploy key or account SSH
+key, editing a team, repository or organization, creating or editing a webhook,
+and editing a release are therefore destructive. Publishing content supplied in
+the same call, such as creating a release, is not.
+
+A class belongs to an operation, with one exception that depends on the
+arguments. A file change (`repoCreateFile`, `repoUpdateFile`, `repoChangeFiles`
+or `repoApplyDiffPatch`) whose body sets `force_push` to true is destructive,
+because overwriting an existing `new_branch` can lose commits. Such a call runs
+only on `api_destroy`: `api_update` refuses it before anything is sent, and its
+result metadata and error data report `destructive`. Without `force_push`, or
+with it false, the call runs only on `api_update`. (Gitea 1.26.4 ignores the flag
+when applying a patch; that operation follows the same rule.)
+
+Updating a pull request branch with `style` set to `rebase` stays an update. It
+rewrites the branch's commits, but replays the work rather than discarding it.
 
 Calling the wrong tool is refused with the name of the right one. Operation
 names cannot be called as tools directly, so this routing cannot be bypassed.
@@ -31,7 +59,7 @@ names cannot be called as tools directly, so this routing cannot be bypassed.
 Every tool publishes the standard MCP hints (read-only, destructive,
 idempotent, open-world). Tools that call Gitea also publish, in `_meta` under
 the `org.cacahuate/` prefix, their risk, administrative flag, and whether
-results can be sensitive. For the four
+results can be sensitive. For the five
 API tools these describe the most dangerous operation each can run. The exact
 risk and operation id of a single operation are given by `catalog_describe` and
 in the `_meta` of each call's result.

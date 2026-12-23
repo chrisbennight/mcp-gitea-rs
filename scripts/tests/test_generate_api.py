@@ -2,6 +2,7 @@ import importlib.util
 import json
 import unittest
 from pathlib import Path
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -314,10 +315,154 @@ class GenerateApiTests(unittest.TestCase):
         self.assertEqual(self.operation("repoEdit")["risk"], "destructive")
         self.assertEqual(self.operation("repoCreateBranch")["risk"], "mutation")
         self.assertEqual(self.operation("userCurrentPutStar")["risk"], "mutation")
-        self.assertEqual(self.operation("orgAddTeamMember")["risk"], "mutation")
+        self.assertEqual(self.operation("repoAddTopic")["risk"], "mutation")
         self.assertTrue(self.operation("repoMigrate")["open_world"])
         self.assertTrue(self.operation("repoTestHook")["open_world"])
         self.assertFalse(self.operation("repoGet")["open_world"])
+
+    def test_operations_that_cannot_be_put_back_stay_destructive(self):
+        # Named one by one so that a later change to the general rule cannot
+        # quietly lower one of them.
+        for operation_id in (
+            "acceptRepoTransfer",
+            "adminCreateHook",
+            "adminCronRun",
+            "adminDeleteUser",
+            "adminEditHook",
+            "adminEditUser",
+            "adminRenameUser",
+            "deleteActionRun",
+            "deleteOrgSecret",
+            "deletePackage",
+            "deletePackageVersion",
+            "deleteRepoSecret",
+            "deleteUserSecret",
+            "issueClearLabels",
+            "issueDelete",
+            "issueDeleteStopWatch",
+            "issueResetTime",
+            "orgAddTeamMember",
+            "orgAddTeamRepository",
+            "orgCreateHook",
+            "orgDelete",
+            "orgDeleteMember",
+            "orgDeleteTeam",
+            "orgEdit",
+            "orgEditHook",
+            "orgEditTeam",
+            "orgPublicizeMember",
+            "organizationBlockUser",
+            "organizationUnblockUser",
+            "rejectRepoTransfer",
+            "renameOrg",
+            "repoAddCollaborator",
+            "repoAddPushMirror",
+            "repoAddTeam",
+            "repoCreateHook",
+            "repoCreateKey",
+            "repoDelete",
+            "repoDeleteBranch",
+            "repoDeleteBranchProtection",
+            "repoDeleteCollaborator",
+            "repoDeleteFile",
+            "repoDeleteRelease",
+            "repoDeleteTag",
+            "repoEdit",
+            "repoEditGitHook",
+            "repoEditHook",
+            "repoEditRelease",
+            "repoMergePullRequest",
+            "repoMirrorSync",
+            "repoPushMirrorSync",
+            "repoTransfer",
+            "repoUpdateBranch",
+            "updateOrgSecret",
+            "updateRepoSecret",
+            "updateUserSecret",
+            "updateUserSettings",
+            "userBlockUser",
+            "userCreateHook",
+            "userCurrentPostKey",
+            "userDeleteAccessToken",
+            "userEditHook",
+            "userUnblockUser",
+            "userUpdateOAuth2Application",
+        ):
+            with self.subTest(operation_id=operation_id):
+                self.assertEqual(self.operation(operation_id)["risk"], "destructive")
+
+    def test_only_the_named_reversals_leave_delete_destructive(self):
+        # Every other DELETE removes data or access, including ones added by a
+        # later specification.
+        not_destructive = {
+            operation["operation_id"]
+            for operation in self.catalog["operations"]
+            if operation["method"] == "DELETE" and operation["risk"] != "destructive"
+        }
+        self.assertEqual(
+            not_destructive,
+            {
+                "issueDeleteCommentReaction",
+                "issueDeleteIssueReaction",
+                "issueDeleteSubscription",
+                "issueRemoveIssueBlocking",
+                "issueRemoveIssueDependencies",
+                "issueRemoveLabel",
+                "issueUnlockIssue",
+                "orgConcealMember",
+                "repoCancelScheduledAutoMerge",
+                "repoDeletePullReviewRequests",
+                "repoDeleteTopic",
+                "unpinIssue",
+                "userCurrentDeleteFollow",
+                "userCurrentDeleteStar",
+                "userCurrentDeleteSubscription",
+            },
+        )
+
+    def test_changes_that_can_be_put_back_are_updates(self):
+        for operation_id in (
+            "ActionsDispatchWorkflow",
+            "issueEditComment",
+            "issueEditIssue",
+            "issueRemoveLabel",
+            "issueReplaceLabels",
+            "pinIssue",
+            "unpinIssue",
+            "repoCancelScheduledAutoMerge",
+            "repoChangeFiles",
+            "repoCreateFile",
+            "repoEditBranchProtection",
+            "repoEditPullRequest",
+            "repoRenameBranch",
+            "repoSubmitPullReview",
+            "repoUpdateFile",
+            "repoUpdatePullRequest",
+        ):
+            with self.subTest(operation_id=operation_id):
+                self.assertEqual(self.operation(operation_id)["risk"], "update")
+
+    def test_an_unlisted_delete_is_destructive(self):
+        self.assertEqual(
+            generate_api.operation_risk("delete", "somethingNew"), "destructive"
+        )
+        self.assertEqual(generate_api.operation_risk("patch", "somethingNew"), "update")
+        self.assertEqual(generate_api.operation_risk("put", "somethingNew"), "update")
+        self.assertEqual(generate_api.operation_risk("post", "somethingNew"), "mutation")
+
+    def test_a_listed_operation_must_exist(self):
+        with mock.patch.object(
+            generate_api, "UPDATE_POST_OPERATIONS", {"noSuchOperation"}
+        ):
+            with self.assertRaisesRegex(ValueError, "unknown operation"):
+                generate_api.generate(generate_api.SOURCE.read_bytes())
+
+    def test_a_listed_operation_may_be_in_only_one_list(self):
+        with mock.patch.object(
+            generate_api, "UPDATE_POST_OPERATIONS", {"repoMergePullRequest"}
+        ):
+            with self.assertRaisesRegex(ValueError, "is in both"):
+                generate_api.generate(generate_api.SOURCE.read_bytes())
 
 
 if __name__ == "__main__":

@@ -138,7 +138,7 @@ async fn a_connected_session_lists_the_published_surface() {
         tools.iter().any(|tool| tool.name == "pull_request_merge"),
         "a session lists the named merge tool"
     );
-    assert_eq!(tools.len(), 16);
+    assert_eq!(tools.len(), 17);
 
     peer.cancel().await.expect("client shuts down");
     server.cancel().await.expect("server shuts down");

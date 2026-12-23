@@ -292,48 +292,131 @@ SECRET_RESULT_OPERATIONS = {
     "userGetOauth2Application",
     "userUpdateOAuth2Application",
 }
+#: Risk classes of write operations. The HTTP method decides most of them:
+#: DELETE is destructive, PATCH and PUT are updates, and POST adds something
+#: (mutation). The lists below name every exception, and an operation may appear
+#: in only one of them.
+#:
+#: destructive: removes data or access, hands over ownership, exposes something
+#: private, or otherwise cannot be put back with an ordinary call.
+#: update: changes existing state, or starts or repeats work, and can be put
+#: back or redone with another ordinary call.
 NON_DELETE_DESTRUCTIVE_OPERATIONS = {
-    "ActionsDispatchWorkflow",
+    # A merge can be forced past checks or only recorded as done.
+    "repoMergePullRequest",
+    # Ownership or a public address changes hands.
     "acceptRepoTransfer",
-    "adminAdoptRepository",
-    "adminCronRun",
     "adminRenameUser",
-    "issueEditIssueDeadline",
-    "issueStartStopWatch",
-    "issueStopStopWatch",
-    "linkPackage",
-    "orgUpdateAvatar",
-    "pinIssue",
     "rejectRepoTransfer",
     "renameOrg",
-    "repoApplyDiffPatch",
-    "repoChangeFiles",
-    "repoDismissPullReview",
-    "repoMergePullRequest",
-    "repoMergeUpstream",
-    "repoMirrorSync",
-    "repoPushMirrorSync",
-    "repoResolvePullReviewComment",
-    "repoSubmitPullReview",
-    "repoTestHook",
     "repoTransfer",
-    "repoUnDismissPullReview",
-    "repoUnresolvePullReviewComment",
-    "repoUpdateAvatar",
-    "repoUpdateBranchProtectionPriories",
-    "repoUpdatePullRequest",
+    # The previous secret or password cannot be read back and is lost. Editing
+    # an OAuth2 application also generates a new client secret.
+    "adminEditUser",
+    "updateOrgSecret",
+    "updateRepoSecret",
+    "updateUserSecret",
+    "userUpdateOAuth2Application",
+    # The call itself gives a person, key or outside address access to content
+    # that already exists, or makes private content public. Undoing it does not
+    # recall what was read. A webhook sends repository events to an address
+    # outside Gitea, and editing a release can publish a draft.
+    "adminCreateHook",
+    "adminEditHook",
+    "orgAddTeamMember",
+    "orgAddTeamRepository",
+    "orgCreateHook",
+    "orgEdit",
+    "orgEditHook",
+    "orgEditTeam",
+    "orgPublicizeMember",
+    "repoAddCollaborator",
+    "repoAddTeam",
+    "repoCreateHook",
+    "repoCreateKey",
+    "repoEdit",
+    "repoEditHook",
+    "repoEditRelease",
+    "updateUserSettings",
+    "userCreateHook",
+    "userCurrentPostKey",
+    "userEditHook",
+    # Sends the repository to another server and overwrites what is there.
+    "repoAddPushMirror",
+    "repoPushMirrorSync",
+    # Can discard commits: a forced branch move, or a mirror fetch that follows
+    # rewritten or deleted upstream branches and tags.
+    "repoMirrorSync",
+    "repoUpdateBranch",
+    # Blocking also removes collaborator access, follows, stars, watches, issue
+    # assignments, and pending transfers. Unblocking restores none of them.
+    "organizationBlockUser",
+    "userBlockUser",
+    # Runs any maintenance task, including ones that delete data.
+    "adminCronRun",
+    # Installs code that runs on the server; editing the hook back does not undo
+    # what already ran.
+    "repoEditGitHook",
+}
+UPDATE_POST_OPERATIONS = {
+    # Starts or repeats work.
+    "ActionsDispatchWorkflow",
+    "repoTestHook",
     "rerunFailedWorkflowRun",
     "rerunWorkflowJob",
     "rerunWorkflowRun",
-    "unlinkPackage",
-    "userUpdateAvatar",
+    # Flips a switch or edits an existing setting.
+    "issueEditIssueDeadline",
+    "issueStartStopWatch",
+    "issueStopStopWatch",
+    "pinIssue",
+    "repoUpdateBranchProtectionPriories",
     "userVerifyGPGKey",
+    # Changes a review's state; each change has a reverse.
+    "repoDismissPullReview",
+    "repoResolvePullReviewComment",
+    "repoSubmitPullReview",
+    "repoUnDismissPullReview",
+    "repoUnresolvePullReviewComment",
+    # Commits to a branch, so Git history keeps the previous content. A file
+    # change with force_push set is the exception; the server treats that call
+    # as destructive.
+    "repoApplyDiffPatch",
+    "repoChangeFiles",
+    "repoCreateFile",
+    "repoMergeUpstream",
+    "repoUpdatePullRequest",
+    # Replaces an avatar.
+    "orgUpdateAvatar",
+    "repoUpdateAvatar",
+    "userUpdateAvatar",
+    # Changes what an existing package or repository on disk belongs to.
+    "adminAdoptRepository",
+    "linkPackage",
+    "unlinkPackage",
 }
+#: DELETE operations that only undo a link or a flag. One ordinary call restores
+#: it and nothing is lost.
+REVERSAL_DELETE_OPERATIONS = {
+    "issueDeleteCommentReaction",
+    "issueDeleteIssueReaction",
+    "issueDeleteSubscription",
+    "issueRemoveIssueBlocking",
+    "issueRemoveIssueDependencies",
+    "issueRemoveLabel",
+    "issueUnlockIssue",
+    "orgConcealMember",
+    "repoCancelScheduledAutoMerge",
+    "repoDeletePullReviewRequests",
+    "repoDeleteTopic",
+    "unpinIssue",
+    "userCurrentDeleteFollow",
+    "userCurrentDeleteStar",
+    "userCurrentDeleteSubscription",
+}
+#: PUT operations that only add.
 ADDITIVE_PUT_OPERATIONS = {
     "issueAddSubscription",
-    "orgAddTeamMember",
-    "orgAddTeamRepository",
-    "repoAddTeam",
     "repoAddTopic",
     "userCurrentPutFollow",
     "userCurrentPutStar",
@@ -564,6 +647,42 @@ def build_input_schema(
     return attach_definitions(specification, schema)
 
 
+def operation_risk(method: str, operation_id: str) -> str:
+    if method == "get" or operation_id in READ_ONLY_POST_OPERATIONS:
+        return "read"
+    if operation_id in NON_DELETE_DESTRUCTIVE_OPERATIONS or (
+        method == "delete" and operation_id not in REVERSAL_DELETE_OPERATIONS
+    ):
+        return "destructive"
+    if (
+        method in {"delete", "patch"}
+        or (method == "put" and operation_id not in ADDITIVE_PUT_OPERATIONS)
+        or operation_id in UPDATE_POST_OPERATIONS
+    ):
+        return "update"
+    return "mutation"
+
+
+def check_risk_lists(operation_ids: set[str]) -> None:
+    lists = {
+        "ADDITIVE_PUT_OPERATIONS": ADDITIVE_PUT_OPERATIONS,
+        "NON_DELETE_DESTRUCTIVE_OPERATIONS": NON_DELETE_DESTRUCTIVE_OPERATIONS,
+        "READ_ONLY_POST_OPERATIONS": READ_ONLY_POST_OPERATIONS,
+        "REVERSAL_DELETE_OPERATIONS": REVERSAL_DELETE_OPERATIONS,
+        "UPDATE_POST_OPERATIONS": UPDATE_POST_OPERATIONS,
+    }
+    listed: dict[str, str] = {}
+    for list_name, members in lists.items():
+        for operation_id in sorted(members):
+            if operation_id not in operation_ids:
+                raise ValueError(f"{list_name} names an unknown operation: {operation_id}")
+            if operation_id in listed:
+                raise ValueError(
+                    f"{operation_id} is in both {listed[operation_id]} and {list_name}"
+                )
+            listed[operation_id] = list_name
+
+
 def compatibility(operation_id: str) -> tuple[bool, str, str | None]:
     if operation_id == "getVersion":
         return False, "covered", "server_version"
@@ -712,15 +831,6 @@ def generate(source_bytes: bytes) -> dict[str, Any]:
             names.add(name)
             parameters = operation_parameters(specification, path_item, operation)
             exposed, state, replacement = compatibility(operation_id)
-            risk = (
-                "read"
-                if method == "get" or operation_id in READ_ONLY_POST_OPERATIONS
-                else "destructive"
-                if method in {"delete", "patch"}
-                or (method == "put" and operation_id not in ADDITIVE_PUT_OPERATIONS)
-                or operation_id in NON_DELETE_DESTRUCTIVE_OPERATIONS
-                else "mutation"
-            )
             record = {
                 "tool_name": name,
                 "operation_id": operation_id,
@@ -746,7 +856,7 @@ def generate(source_bytes: bytes) -> dict[str, Any]:
                 "input_schema": strip_go_codegen_extensions(
                     build_input_schema(specification, parameters)
                 ),
-                "risk": risk,
+                "risk": operation_risk(method, operation_id),
                 "administrative": path.startswith("/admin/") or tag == "admin",
                 "open_world": operation_id in OPEN_WORLD_OPERATIONS,
                 "secret_result": operation_has_sensitive_result(
@@ -795,13 +905,11 @@ def generate(source_bytes: bytes) -> dict[str, Any]:
         BASIC_AUTH_OPERATIONS
         | BASIC_AUTH_REPLACEMENTS.keys()
         | SECRET_RESULT_OPERATIONS
-        | NON_DELETE_DESTRUCTIVE_OPERATIONS
-        | ADDITIVE_PUT_OPERATIONS
         | OPEN_WORLD_OPERATIONS
-        | READ_ONLY_POST_OPERATIONS
     )
     if missing := classified_ids - operation_ids:
         raise ValueError(f"classified operations are absent from the spec: {missing}")
+    check_risk_lists(operation_ids)
     return {
         "schema_version": 2,
         "gitea_version": version,

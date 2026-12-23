@@ -147,8 +147,8 @@ In your client's tool interface:
 
 A successful private-repository read confirms authenticated access for that
 operation. Use a disposable repository for your first mutation. Operations are
-run through the `api_read`, `api_mutate`, `api_destroy`, and `api_admin`
-tools, not called directly as MCP tools. See [the operation reference](docs/operations.md).
+run through the `api_read`, `api_mutate`, `api_update`, `api_destroy`, and
+`api_admin` tools, not called directly as MCP tools. See [the operation reference](docs/operations.md).
 
 When finished, stop and remove the local container:
 

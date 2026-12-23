@@ -1,15 +1,16 @@
-//! Execution lanes: four dispatch tools that execute any catalog operation by
+//! Execution lanes: five dispatch tools that execute any catalog operation by
 //! its identity, one lane per risk class.
 //!
 //! A lane call names its operation explicitly and is validated against that
 //! operation's generated closed schema — exactly the validation the flat tool
-//! carries — so collapsing hundreds of names into four tools loses no
+//! carries — so collapsing hundreds of names into five tools loses no
 //! precision and hides nothing from policy: the executed operation's identity,
 //! risk, and flags ride in the call result's metadata channel.
 //!
 //! Lane routing is an enforced invariant, not advice. An administrative
 //! operation executes only through `api_admin`; everything else only through
-//! the lane matching its generated risk class. A mismatch is refused as an
+//! the lane matching its generated risk class, except that a file change with
+//! `force_push` set runs on `api_destroy`. A mismatch is refused as an
 //! argument error naming the correct lane, never a silent redirect, so
 //! neither a caller nor an audit line can launder a destructive call through
 //! a read lane.
@@ -35,14 +36,16 @@ use crate::json_object_schema;
 
 pub const READ_TOOL: &str = "api_read";
 pub const MUTATE_TOOL: &str = "api_mutate";
+pub const UPDATE_TOOL: &str = "api_update";
 pub const DESTROY_TOOL: &str = "api_destroy";
 pub const ADMIN_TOOL: &str = "api_admin";
 
-/// The four lanes, in the order they are published.
+/// The five lanes, in the order they are published.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Lane {
     Read,
     Mutate,
+    Update,
     Destroy,
     Admin,
 }
@@ -52,6 +55,7 @@ impl Lane {
         match self {
             Lane::Read => READ_TOOL,
             Lane::Mutate => MUTATE_TOOL,
+            Lane::Update => UPDATE_TOOL,
             Lane::Destroy => DESTROY_TOOL,
             Lane::Admin => ADMIN_TOOL,
         }
@@ -61,6 +65,7 @@ impl Lane {
         match name {
             READ_TOOL => Some(Lane::Read),
             MUTATE_TOOL => Some(Lane::Mutate),
+            UPDATE_TOOL => Some(Lane::Update),
             DESTROY_TOOL => Some(Lane::Destroy),
             ADMIN_TOOL => Some(Lane::Admin),
             _ => None,
@@ -77,7 +82,49 @@ pub fn lane_of(operation: &OperationSpec) -> Lane {
     match operation.risk {
         OperationRisk::Read => Lane::Read,
         OperationRisk::Mutation => Lane::Mutate,
+        OperationRisk::Update => Lane::Update,
         OperationRisk::Destructive => Lane::Destroy,
+    }
+}
+
+/// The lane one call runs on. Gitea's file operations overwrite an existing new
+/// branch when the body sets `force_push`, which can lose its commits, so such a
+/// call of an update is destructive.
+pub fn lane_of_call(operation: &OperationSpec, arguments: &Map<String, Value>) -> Lane {
+    let forced = arguments
+        .get("body")
+        .and_then(|body| body.get("force_push"))
+        == Some(&Value::Bool(true));
+    match lane_of(operation) {
+        Lane::Update if forced && force_push_rule(operation).is_some() => Lane::Destroy,
+        lane => lane,
+    }
+}
+
+/// What `catalog_describe` says about an update that `force_push` can move to
+/// another lane.
+pub fn force_push_rule(operation: &OperationSpec) -> Option<&'static str> {
+    let offered = operation
+        .input_schema
+        .get("definitions")
+        .and_then(Value::as_object)
+        .is_some_and(|definitions| {
+            definitions
+                .values()
+                .any(|definition| definition.pointer("/properties/force_push").is_some())
+        });
+    (offered && lane_of(operation) == Lane::Update).then_some(
+        "With force_push true in the body this call can overwrite an existing branch, so it is \
+         destructive and runs only on api_destroy.",
+    )
+}
+
+/// The class one call reports: whatever runs on the destroy lane is destructive.
+fn risk_on(operation: &OperationSpec, lane: Lane) -> OperationRisk {
+    if lane == Lane::Destroy {
+        OperationRisk::Destructive
+    } else {
+        operation.risk
     }
 }
 
@@ -98,6 +145,24 @@ pub const MISNAMED_FIELDS: &[(&str, &str)] = &[
     ("tool", "operation_id"),
     ("args", "arguments"),
 ];
+
+/// The refusal of a call made on a lane other than its own.
+fn wrong_lane(operation: &OperationSpec, owner: Lane, called: Lane) -> McpError {
+    let forced = if owner == lane_of(operation) {
+        ""
+    } else {
+        " with force_push true"
+    };
+    McpError::invalid_params(
+        format!(
+            "{}{forced} belongs to {}, not {}; call it there",
+            operation.tool_name,
+            owner.tool_name(),
+            called.tool_name()
+        ),
+        None,
+    )
+}
 
 /// Resolve a lane call to its operation, enforcing routing.
 ///
@@ -210,17 +275,9 @@ pub fn resolve(lane: Lane, arguments: &LaneArguments) -> Result<&'static Operati
             None,
         ));
     };
-    let owner = lane_of(operation);
+    let owner = lane_of_call(operation, &arguments.arguments);
     if owner != lane {
-        return Err(McpError::invalid_params(
-            format!(
-                "{} belongs to {}, not {}; call it there",
-                operation.tool_name,
-                owner.tool_name(),
-                lane.tool_name()
-            ),
-            None,
-        ));
+        return Err(wrong_lane(operation, owner, lane));
     }
     Ok(operation)
 }
@@ -228,7 +285,7 @@ pub fn resolve(lane: Lane, arguments: &LaneArguments) -> Result<&'static Operati
 /// The resolved operation's identity, merged into a failed lane call's error
 /// data so audit sees which operation may have run even when no result
 /// exists to carry metadata.
-pub fn identity_error_data(operation: &OperationSpec, data: Option<Value>) -> Value {
+pub fn identity_error_data(operation: &OperationSpec, lane: Lane, data: Option<Value>) -> Value {
     let mut fields = match data {
         Some(Value::Object(fields)) => fields,
         Some(other) => Map::from_iter([("detail".to_string(), other)]),
@@ -240,14 +297,7 @@ pub fn identity_error_data(operation: &OperationSpec, data: Option<Value>) -> Va
     );
     fields.insert(
         "risk".to_string(),
-        Value::String(
-            match operation.risk {
-                OperationRisk::Read => "read",
-                OperationRisk::Mutation => "mutation",
-                OperationRisk::Destructive => "destructive",
-            }
-            .to_string(),
-        ),
+        Value::String(risk_on(operation, lane).as_str().to_string()),
     );
     fields.insert(
         "administrative".to_string(),
@@ -258,7 +308,11 @@ pub fn identity_error_data(operation: &OperationSpec, data: Option<Value>) -> Va
 
 /// The executed operation's identity, merged into a lane result's metadata so
 /// audit and policy see the true operation behind the shared lane name.
-pub fn identity_meta(operation: &OperationSpec, meta: Option<MetaObject>) -> MetaObject {
+pub fn identity_meta(
+    operation: &OperationSpec,
+    lane: Lane,
+    meta: Option<MetaObject>,
+) -> MetaObject {
     let mut fields = meta.map(|meta| meta.0).unwrap_or_default();
     fields.insert(
         "org.cacahuate/operationId".to_string(),
@@ -266,14 +320,7 @@ pub fn identity_meta(operation: &OperationSpec, meta: Option<MetaObject>) -> Met
     );
     fields.insert(
         "org.cacahuate/risk".to_string(),
-        Value::String(
-            match operation.risk {
-                OperationRisk::Read => "read",
-                OperationRisk::Mutation => "mutation",
-                OperationRisk::Destructive => "destructive",
-            }
-            .to_string(),
-        ),
+        Value::String(risk_on(operation, lane).as_str().to_string()),
     );
     fields.insert(
         "org.cacahuate/administrative".to_string(),
@@ -282,7 +329,7 @@ pub fn identity_meta(operation: &OperationSpec, meta: Option<MetaObject>) -> Met
     MetaObject(fields)
 }
 
-pub fn tools() -> [Tool; 4] {
+pub fn tools() -> [Tool; 5] {
     [
         lane_tool(
             Lane::Read,
@@ -298,9 +345,18 @@ pub fn tools() -> [Tool; 4] {
             "Mutates Gitea.",
         ),
         lane_tool(
+            Lane::Update,
+            "catalog operation that changes existing state or starts work",
+            "Edits or switches existing Gitea state, commits to branches, or starts or repeats \
+             work such as workflow runs; another ordinary call can put it back or redo it. A \
+             file change with force_push true in its body runs on api_destroy instead. A pull \
+             request branch update with style rebase rewrites the branch's commits.",
+        ),
+        lane_tool(
             Lane::Destroy,
             "destructive catalog operation",
-            "Destructive Gitea mutation.",
+            "Removes data or access, hands over ownership, exposes something private, or \
+             otherwise cannot be put back with an ordinary call.",
         ),
         lane_tool(
             Lane::Admin,
@@ -330,6 +386,9 @@ fn lane_tool(lane: Lane, operations: &str, effect: &str) -> Tool {
     let (read_only, destructive, idempotent, risk_name) = match lane {
         Lane::Read => (true, false, true, "read"),
         Lane::Mutate => (false, false, false, "mutation"),
+        // The specification reserves a false destructive hint for tools that
+        // only add, so changing existing state publishes true.
+        Lane::Update => (false, true, false, "update"),
         // The admin lane shares the destroy lane's worst case: it routes
         // destructive administrative operations.
         Lane::Destroy | Lane::Admin => (false, true, false, "destructive"),
