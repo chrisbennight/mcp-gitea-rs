@@ -12,8 +12,8 @@ permissions:
 # Runs for different commits of main never wait for or cancel each other. Runs for one commit take
 # turns, so that it gets one image.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   advisories:
@@ -82,21 +82,12 @@ jobs:
       - name: Verify publication evidence
         run: python3 scripts/image_artifact.py verify "$RUNNER_TEMP/validated-image"
       - name: Publish tested artifact
-        id: publish
         env:
           REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REGISTRY_USER: ${{ github.actor }}
         run: |
           set -euo pipefail
           python3 scripts/image_artifact.py publish "$RUNNER_TEMP/validated-image"
-      - name: Retain verified publication record
-        if: steps.publish.outcome == 'success'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: gitea-publication-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/validated-image/gitea-publication.json
-          if-no-files-found: error
-          retention-days: 90
       - name: Remove qualified local image
         if: always()
         env:
