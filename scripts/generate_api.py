@@ -314,11 +314,22 @@ NON_DELETE_DESTRUCTIVE_OPERATIONS = {
     "updateRepoSecret",
     "updateUserSecret",
     "userUpdateOAuth2Application",
-    # Can make something private visible to others.
+    # Can make something private visible to others, which undoing does not
+    # recall: a change of visibility or shown membership, access for a person or
+    # team (a collaborator, a team, maintainer edits on a pull request branch),
+    # a published draft release, or a webhook sent to another address.
+    "adminEditHook",
     "orgEdit",
+    "orgEditHook",
+    "orgEditTeam",
     "orgPublicizeMember",
+    "repoAddCollaborator",
     "repoEdit",
+    "repoEditHook",
+    "repoEditPullRequest",
+    "repoEditRelease",
     "updateUserSettings",
+    "userEditHook",
     # Sends the repository to another server and overwrites what is there.
     "repoAddPushMirror",
     "repoPushMirrorSync",

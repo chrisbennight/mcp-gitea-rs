@@ -1236,7 +1236,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "update",
+      "risk": "destructive",
       "secret_result": true,
       "summary": "Update an instance-wide system webhook",
       "tag": "admin",
@@ -11474,7 +11474,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "update",
+      "risk": "destructive",
       "secret_result": true,
       "summary": "Update an organization webhook",
       "tag": "organization",
@@ -11691,7 +11691,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "update",
+      "risk": "destructive",
       "secret_result": false,
       "summary": "Edit a team",
       "tag": "organization",
@@ -15589,7 +15589,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "update",
+      "risk": "destructive",
       "secret_result": false,
       "summary": "Add or Update a collaborator to a repository",
       "tag": "repository",
@@ -21312,7 +21312,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "update",
+      "risk": "destructive",
       "secret_result": true,
       "summary": "Edit a hook in a repository",
       "tag": "repository",
@@ -21456,7 +21456,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "update",
+      "risk": "destructive",
       "secret_result": false,
       "summary": "Update a pull request. If using deadline only the date will be taken into account, and time of day ignored.",
       "tag": "repository",
@@ -21567,7 +21567,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "update",
+      "risk": "destructive",
       "secret_result": false,
       "summary": "Update a release",
       "tag": "repository",
@@ -34077,7 +34077,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "update",
+      "risk": "destructive",
       "secret_result": true,
       "summary": "Update a webhook owned by the signed-in user",
       "tag": "user",

@@ -611,7 +611,7 @@ impl GiteaMcp {
     ) -> Result<CallToolResult, McpError> {
         let _permit = self.execution_permit()?;
         if !is_published_tool(&params.name) {
-            return Err(unknown_tool(&params.name));
+            return Err(unknown_tool(&params.name, params.arguments.as_ref()));
         }
         if let Some(arguments) = params.arguments.as_mut() {
             rewrite_whole_numbers(arguments);
@@ -1648,9 +1648,12 @@ fn is_published_tool(name: &str) -> bool {
 /// its own; accepting the operation name here as well would leave that routing
 /// bypassable. It is refused with the API tool to call, because a caller holding
 /// an operation name deserves the one-line correction rather than a bare miss.
-fn unknown_tool(name: &str) -> McpError {
+fn unknown_tool(name: &str, arguments: Option<&Map<String, Value>>) -> McpError {
     if let Some(operation) = exposed_operation(name) {
-        let lane = lanes::lane_of(operation);
+        let lane = arguments.map_or_else(
+            || lanes::lane_of(operation),
+            |arguments| lanes::lane_of_call(operation, arguments),
+        );
         return McpError::invalid_params(
             format!(
                 "{} is a catalog operation, not a tool; call {} with operation_id {}",
@@ -4295,6 +4298,25 @@ mod tests {
         let operation = exposed_operation_by_id(operation_id).expect("spec");
         let data = lanes::identity_error_data(operation, lanes::Lane::Destroy, None);
         assert_eq!(data["risk"], json!("destructive"));
+    }
+
+    #[tokio::test]
+    async fn a_forced_change_called_by_operation_name_is_sent_to_the_destroy_lane() {
+        let (_, arguments) = file_changes(Some(true)).remove(3);
+        let Value::Object(arguments) = arguments else {
+            panic!("arguments are an object");
+        };
+        let error = offline_mcp()
+            .invoke_tool(
+                CallToolRequestParams::new("repository.update_file").with_arguments(arguments),
+            )
+            .await
+            .expect_err("an operation name is not a tool");
+        assert!(
+            error.message.contains("call api_destroy with operation_id"),
+            "{}",
+            error.message
+        );
     }
 
     #[test]
