@@ -587,6 +587,9 @@ pub(crate) fn nearest_names(name: &str, candidates: &[&str]) -> Vec<String> {
         })
         .collect();
     scored.sort_by(|left, right| (left.0, left.1).cmp(&(right.0, right.1)));
+    // A hand-written tool can publish the operation id of a catalog operation,
+    // so one name can be offered twice.
+    scored.dedup();
     scored
         .into_iter()
         .take(SUGGESTION_COUNT)

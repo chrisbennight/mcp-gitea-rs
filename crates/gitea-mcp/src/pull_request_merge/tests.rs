@@ -375,3 +375,18 @@ async fn discovery_leads_to_the_named_tool_and_keeps_the_generic_operation() {
     assert_eq!(forced.is_error, Some(false), "{forced:?}");
     assert_eq!(only_request(&fake).body["force_merge"], json!(true));
 }
+
+#[tokio::test]
+async fn a_mistyped_merge_operation_is_suggested_once() {
+    let (mcp, _fake) = connected(Answer::Merge, HEAD).await;
+
+    let result = call(
+        &mcp,
+        crate::discovery::DESCRIBE_TOOL,
+        &json!({"operation_id": "repoMergePullReques"}),
+    )
+    .await;
+
+    let text = &result.content[0].as_text().unwrap().text;
+    assert_eq!(text.matches("repoMergePullRequest").count(), 1, "{text}");
+}
