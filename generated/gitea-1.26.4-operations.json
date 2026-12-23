@@ -28694,7 +28694,7 @@
     },
     {
       "administrative": false,
-      "agent_guidance": "Use to merge a pull request after independently verifying review and status gates. The body selects merge, rebase, squash, or fast-forward.",
+      "agent_guidance": "For an ordinary merge use the pull_request_merge tool, which requires the reviewed head commit. Use this operation to merge a pull request with force_merge, merge_when_checks_succeed or manually-merged, after independently verifying review and status gates. The body selects merge, rebase, squash, or fast-forward.",
       "auth_lane": "service_pat",
       "consumes": [
         "application/json"
