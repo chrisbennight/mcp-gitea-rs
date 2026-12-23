@@ -8,9 +8,6 @@ from pathlib import Path
 import re
 import secrets
 import subprocess
-import tomllib
-
-from release_version import release_tag
 
 ROOT = Path(__file__).resolve().parents[1]
 REPOSITORY = "chrisbennight/mcp-gitea-rs"
@@ -53,15 +50,9 @@ def context():
 
 
 def trusted(ctx):
-    ref = ctx["GITHUB_REF"]
     return (ctx["GITHUB_REPOSITORY"] == REPOSITORY
-            and ctx["GITHUB_EVENT_NAME"] == "push"
-            and (ref == "refs/heads/main" or ref.startswith("refs/tags/v")))
-
-
-def version_tag(ctx):
-    version = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
-    return release_tag(ctx["GITHUB_REF"], version)
+            and ctx["GITHUB_EVENT_NAME"] in {"push", "workflow_dispatch"}
+            and ctx["GITHUB_REF"] == "refs/heads/main")
 
 
 def remote_digest(reference):
@@ -97,13 +88,12 @@ def identity(archive, ctx):
 
 def prepare(directory):
     ctx = context()
-    version_tag(ctx)
     archive = directory / "image.oci.tar"
     directory.mkdir(parents=True, exist_ok=False)
     revision = IMAGE + ":sha-" + ctx["GITHUB_SHA"]
     existing = remote_digest(revision) if trusted(ctx) else None
     if existing:
-        # A rerun or version-tag run validates the already immutable revision.
+        # A rerun validates the already immutable revision.
         command(["skopeo", "copy", "--preserve-digests", "docker://" + IMAGE + "@" + existing,
                  "oci-archive:" + str(archive)])
     else:
@@ -151,33 +141,29 @@ def record(directory):
 def verify(directory):
     ctx = context()
     if not trusted(ctx):
-        raise ArtifactError("publication requires a canonical main or version-tag push")
-    tag = version_tag(ctx)
+        raise ArtifactError("publication requires a push or a manual run on canonical main")
     evidence = json.loads((directory / "validated.json").read_text())
     expected = {"context": ctx, **identity(directory / "image.oci.tar", ctx), "checks": CHECKS}
     if evidence != expected:
         raise ArtifactError("missing, stale, or mismatched validation evidence")
-    return ctx, tag, expected
+    return ctx, expected
 
 
 def publish(directory):
     publication = directory / "gitea-publication.json"
     publication.unlink(missing_ok=True)
-    ctx, tag, evidence = verify(directory)
+    ctx, evidence = verify(directory)
     expected = evidence["manifest_digest"]
     revision = IMAGE + ":sha-" + ctx["GITHUB_SHA"]
-    immutable = [revision] + ([IMAGE + ":" + tag] if tag else [])
-    existing = {reference: remote_digest(reference) for reference in immutable}
-    if any(value is not None and value != expected for value in existing.values()):
+    existing = remote_digest(revision)
+    if existing is not None and existing != expected:
         raise ArtifactError("immutable tag already names different image contents")
-    targets = immutable + ([IMAGE + ":latest"] if ctx["GITHUB_REF"] == "refs/heads/main" else [])
-    for reference in targets:
-        if existing.get(reference) != expected:
-            command(["skopeo", "copy", "--preserve-digests", "oci-archive:" + str(directory / "image.oci.tar"),
-                     "docker://" + reference])
-        if remote_digest(reference) != expected:
-            raise ArtifactError("published manifest digest differs from validated artifact")
-        print(reference + " = " + expected)
+    if existing is None:
+        command(["skopeo", "copy", "--preserve-digests", "oci-archive:" + str(directory / "image.oci.tar"),
+                 "docker://" + revision])
+    if remote_digest(revision) != expected:
+        raise ArtifactError("published manifest digest differs from validated artifact")
+    print(revision + " = " + expected)
     publication.write_text(json.dumps({
         "schema_version": 1,
         "source_repository": ctx["GITHUB_REPOSITORY"],

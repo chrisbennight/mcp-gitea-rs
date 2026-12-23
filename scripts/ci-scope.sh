@@ -13,7 +13,6 @@ case "${GITHUB_EVENT_NAME:?event is required}" in
   workflow_dispatch|schedule) full=true ;;
   push|pull_request)
     full=false
-    if [[ "$GITHUB_EVENT_NAME" == push && "${GITHUB_REF:-}" == refs/tags/* ]]; then full=true; fi
     ;;
   *) echo 'Unsupported CI event' >&2; exit 1 ;;
 esac
@@ -46,7 +45,7 @@ else
       generated/*) rust=true; catalog=true; python=true; integration=true; image=true ;;
       openapi/*) catalog=true; python=true ;;
       scripts/compatibility/*.md) docs=true ;;
-      Dockerfile|.dockerignore|scripts/image_artifact.py|scripts/dependency_inventory.py|scripts/smoke-image.sh|scripts/compatibility/*|scripts/release_version.py|LICENSE|THIRD_PARTY_NOTICES.md)
+      Dockerfile|.dockerignore|scripts/image_artifact.py|scripts/dependency_inventory.py|scripts/smoke-image.sh|scripts/compatibility/*|LICENSE|THIRD_PARTY_NOTICES.md)
         image=true ;;
       scripts/test_token_scope.sh|scripts/test_bootstrap.sh) integration=true ;;
       scripts/check_advisories.py) deps=true ;;
@@ -64,7 +63,9 @@ else
     esac
     case "$path" in
       crates/*/tests/*|crates/*/benches/*|crates/*/examples/*|crates/*/*.md) ;;
-      Cargo.toml|Cargo.lock|rust-toolchain.toml|rust-toolchain|crates/*|generated/*|Dockerfile|.dockerignore|scripts/release_version.py|scripts/dependency_inventory.py|LICENSE|THIRD_PARTY_NOTICES.md) publish=true ;;
+      # This workflow and script decide how the published image is built.
+      .github/workflows/ci.yml|scripts/image_artifact.py) publish=true ;;
+      Cargo.toml|Cargo.lock|rust-toolchain.toml|rust-toolchain|crates/*|generated/*|Dockerfile|.dockerignore|scripts/dependency_inventory.py|LICENSE|THIRD_PARTY_NOTICES.md) publish=true ;;
     esac
     if [[ ! -e "$path" ]]; then docs=true; fi
   done <"$changed_files"
