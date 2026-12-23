@@ -50,6 +50,12 @@ class CIScopeTests(unittest.TestCase):
             self.assertEqual(flags["docs"], "true")
             self.assertEqual(flags["rust"], "false")
             self.assertEqual(flags["image"], "false")
+            for name in (".github/workflows/ci.yml", "scripts/image_artifact.py"):
+                (root / name).parent.mkdir(parents=True)
+                (root / name).write_text("changed\n")
+                commit()
+                self.assertEqual(select(base)[1]["publish"], "true")
+                git("reset", "-q", "--hard", "HEAD~1")
             (root / "Dockerfile").write_text("FROM scratch\nLABEL candidate=changed\n")
             commit()
             result, flags = select(base)

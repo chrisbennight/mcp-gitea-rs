@@ -96,7 +96,8 @@ class ImageArtifactTests(unittest.TestCase):
     def test_pull_requests_dispatch_forks_and_untrusted_refs_cannot_publish(self):
         self.receipt()
         for changed in [{"GITHUB_EVENT_NAME": "pull_request"}, {"GITHUB_EVENT_NAME": "workflow_dispatch"},
-                        {"GITHUB_REPOSITORY": "someone/fork"}, {"GITHUB_REF": "refs/heads/topic"}]:
+                        {"GITHUB_REPOSITORY": "someone/fork"}, {"GITHUB_REF": "refs/heads/topic"},
+                        {"GITHUB_REF": "refs/tags/v0.1.0"}]:
             with patch.dict(os.environ, changed), patch.object(artifact, "command") as command:
                 with self.assertRaisesRegex(artifact.ArtifactError, "canonical"):
                     artifact.publish(self.directory)
@@ -113,7 +114,7 @@ class ImageArtifactTests(unittest.TestCase):
     def test_published_digest_must_equal_validated_digest_and_collisions_prevent_writes(self):
         evidence = self.receipt()
         expected = evidence["manifest_digest"]
-        for observed, should_pass in [([None, expected, expected], True),
+        for observed, should_pass in [([None, expected], True),
                                       (["sha256:" + "b" * 64], False),
                                       ([None, "sha256:" + "b" * 64], False)]:
             calls = []
@@ -124,7 +125,8 @@ class ImageArtifactTests(unittest.TestCase):
             with patch.object(artifact, "command", side_effect=command), patch.object(artifact, "remote_digest", side_effect=observed):
                 if should_pass:
                     artifact.publish(self.directory)
-                    self.assertEqual(len(calls), 2)
+                    self.assertEqual([call[-1] for call in calls],
+                                     ["docker://" + artifact.IMAGE + ":sha-" + self.ctx["GITHUB_SHA"]])
                     self.assertTrue(all("--preserve-digests" in call for call in calls))
                 else:
                     with self.assertRaises(artifact.ArtifactError):
@@ -156,7 +158,7 @@ class ImageArtifactTests(unittest.TestCase):
             record_path.write_text("stale publication")
             with self.subTest(changed=changed), patch.dict(os.environ, changed), \
                     patch.object(artifact, "command", side_effect=command), \
-                    patch.object(artifact, "remote_digest", side_effect=[None, expected, "sha256:" + "b" * 64]):
+                    patch.object(artifact, "remote_digest", side_effect=[None, "sha256:" + "b" * 64]):
                 with self.assertRaises(artifact.ArtifactError):
                     artifact.publish(self.directory)
             self.assertFalse(record_path.exists())
@@ -166,18 +168,6 @@ class ImageArtifactTests(unittest.TestCase):
             with patch.object(artifact, "command", side_effect=command), patch.object(artifact, "remote_digest", return_value=expected):
                 artifact.publish(self.directory)
         self.assertEqual(json.loads(record_path.read_text())["run_attempt"], 2)
-
-    def test_version_conflict_blocks_revision_publication_and_version_never_advances_latest(self):
-        version = artifact.tomllib.loads((artifact.ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
-        self.ctx["GITHUB_REF"] = "refs/tags/v" + version
-        with patch.dict(os.environ, self.ctx):
-            expected = self.receipt()["manifest_digest"]
-            with patch.object(artifact, "command", side_effect=self.inspect), patch.object(artifact, "remote_digest", side_effect=[None, "conflict"]):
-                with self.assertRaisesRegex(artifact.ArtifactError, "immutable"):
-                    artifact.publish(self.directory)
-            with patch.object(artifact, "command", side_effect=self.inspect), patch.object(artifact, "remote_digest", return_value=expected) as remote:
-                artifact.publish(self.directory)
-                self.assertFalse(any(":latest" in call.args[0] for call in remote.call_args_list))
 
     def test_registry_failure_is_not_absence_and_has_no_automatic_retry(self):
         for message, missing in [(b"manifest unknown", True), (b"unauthorized", False), (b"timeout", False)]:
