@@ -103,6 +103,19 @@ class ImageArtifactTests(unittest.TestCase):
                     artifact.publish(self.directory)
                 command.assert_not_called()
 
+    def test_a_manual_run_on_main_publishes(self):
+        self.ctx["GITHUB_EVENT_NAME"] = "workflow_dispatch"
+        with patch.dict(os.environ, self.ctx):
+            expected = self.receipt()["manifest_digest"]
+            calls = []
+            def command(argv, **kwargs):
+                if argv[1] == "inspect":
+                    return self.inspect(argv)
+                calls.append(argv)
+            with patch.object(artifact, "command", side_effect=command), patch.object(artifact, "remote_digest", side_effect=[None, expected]):
+                artifact.publish(self.directory)
+        self.assertEqual([call[:2] for call in calls], [["skopeo", "copy"]])
+
     def test_configuration_must_match_architecture_source_and_digest(self):
         original = self.config
         for changed in [{"architecture": "arm64"}, {"config": {}}, {"extra": "changed bytes"}]:

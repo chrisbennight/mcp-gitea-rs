@@ -9,8 +9,10 @@ on:
 permissions:
   contents: read
 
+# Runs for different commits of main never wait for or cancel each other. Runs for one commit take
+# turns, so that it gets one image.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
