@@ -20,8 +20,8 @@ keep it accurate.
 - Keep request sizes, response sizes, counts, and durations bounded.
 - Tests use local fakes or a throwaway Gitea container, never live services.
   A behavior change needs a test that fails without it.
-- CI publishes the image only from pushes to `main` and `v*` tags in this
-  repository. Pull-request jobs never get package-write permission.
+- CI publishes the image only from `main` in this repository, after a push or
+  a manual run. A `v*` tag names a published image. Pull-request jobs never get package-write permission.
 
 ## Before each commit
 

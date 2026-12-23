@@ -9,8 +9,10 @@ on:
 permissions:
   contents: read
 
+# Runs for different commits of main never wait for or cancel each other. Runs for one commit take
+# turns, so that it gets one image.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -29,13 +31,17 @@ jobs:
 
   publish:
     needs: [test, image, advisories]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'chrisbennight/mcp-gitea-rs' && needs.image.outputs.publish_selected == 'true'
+    if: github.ref == 'refs/heads/main' && github.repository == 'chrisbennight/mcp-gitea-rs' && needs.image.outputs.publish_selected == 'true'
     permissions:
       contents: read
       packages: write
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
+      # GitHub ignores case when its conditions compare a branch name, so check the exact name.
+      - name: Require the main branch
+        run: test "$GITHUB_REF" = refs/heads/main
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false

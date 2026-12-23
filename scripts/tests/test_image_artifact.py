@@ -93,15 +93,28 @@ class ImageArtifactTests(unittest.TestCase):
                         artifact.publish(self.directory)
                     remote.assert_not_called()
 
-    def test_pull_requests_dispatch_forks_and_untrusted_refs_cannot_publish(self):
+    def test_pull_requests_forks_and_untrusted_refs_cannot_publish(self):
         self.receipt()
-        for changed in [{"GITHUB_EVENT_NAME": "pull_request"}, {"GITHUB_EVENT_NAME": "workflow_dispatch"},
+        for changed in [{"GITHUB_EVENT_NAME": "pull_request"}, {"GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REF": "refs/heads/topic"},
                         {"GITHUB_REPOSITORY": "someone/fork"}, {"GITHUB_REF": "refs/heads/topic"},
                         {"GITHUB_REF": "refs/tags/v0.1.0"}]:
             with patch.dict(os.environ, changed), patch.object(artifact, "command") as command:
                 with self.assertRaisesRegex(artifact.ArtifactError, "canonical"):
                     artifact.publish(self.directory)
                 command.assert_not_called()
+
+    def test_a_manual_run_on_main_publishes(self):
+        self.ctx["GITHUB_EVENT_NAME"] = "workflow_dispatch"
+        with patch.dict(os.environ, self.ctx):
+            expected = self.receipt()["manifest_digest"]
+            calls = []
+            def command(argv, **kwargs):
+                if argv[1] == "inspect":
+                    return self.inspect(argv)
+                calls.append(argv)
+            with patch.object(artifact, "command", side_effect=command), patch.object(artifact, "remote_digest", side_effect=[None, expected]):
+                artifact.publish(self.directory)
+        self.assertEqual([call[:2] for call in calls], [["skopeo", "copy"]])
 
     def test_configuration_must_match_architecture_source_and_digest(self):
         original = self.config

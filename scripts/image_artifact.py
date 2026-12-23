@@ -51,7 +51,7 @@ def context():
 
 def trusted(ctx):
     return (ctx["GITHUB_REPOSITORY"] == REPOSITORY
-            and ctx["GITHUB_EVENT_NAME"] == "push"
+            and ctx["GITHUB_EVENT_NAME"] in {"push", "workflow_dispatch"}
             and ctx["GITHUB_REF"] == "refs/heads/main")
 
 
@@ -141,7 +141,7 @@ def record(directory):
 def verify(directory):
     ctx = context()
     if not trusted(ctx):
-        raise ArtifactError("publication requires a canonical main push")
+        raise ArtifactError("publication requires a push or a manual run on canonical main")
     evidence = json.loads((directory / "validated.json").read_text())
     expected = {"context": ctx, **identity(directory / "image.oci.tar", ctx), "checks": CHECKS}
     if evidence != expected:
