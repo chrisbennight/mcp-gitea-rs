@@ -24,6 +24,8 @@ case "$1 $2 $3" in
 esac
 """
 GH = """#!/bin/sh
+query="repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&branch=main&event=push&status=success"
+[ "$1 $2 $3 $4" = "api $query --jq .total_count" ] || exit 1
 cat "$STATE/successful-runs"
 """
 
