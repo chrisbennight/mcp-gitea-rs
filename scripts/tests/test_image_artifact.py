@@ -128,6 +128,7 @@ class ImageArtifactTests(unittest.TestCase):
         evidence = self.receipt()
         expected = evidence["manifest_digest"]
         for observed, should_pass in [([None, expected], True),
+                                      ([expected, expected], True),
                                       (["sha256:" + "b" * 64], False),
                                       ([None, "sha256:" + "b" * 64], False)]:
             calls = []
@@ -139,7 +140,7 @@ class ImageArtifactTests(unittest.TestCase):
                 if should_pass:
                     artifact.publish(self.directory)
                     self.assertEqual([call[-1] for call in calls],
-                                     ["docker://" + artifact.IMAGE + ":sha-" + self.ctx["GITHUB_SHA"]])
+                                     ["docker://" + artifact.IMAGE + ":sha-" + self.ctx["GITHUB_SHA"]] * observed.count(None))
                     self.assertTrue(all("--preserve-digests" in call for call in calls))
                 else:
                     with self.assertRaises(artifact.ArtifactError):
