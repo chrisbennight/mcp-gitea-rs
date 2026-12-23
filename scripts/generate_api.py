@@ -255,8 +255,11 @@ CURATED_AGENT_GUIDANCE = {
         "enabled features, merge policy, permissions, and clone URLs."
     ),
     "repoMergePullRequest": (
-        "Use to merge a pull request after independently verifying review and "
-        "status gates. The body selects merge, rebase, squash, or fast-forward."
+        "For an ordinary merge use the pull_request_merge tool, which requires "
+        "the reviewed head commit. Use this operation to merge a pull request "
+        "with force_merge, merge_when_checks_succeed or manually-merged, after "
+        "independently verifying review and status gates. The body selects merge, "
+        "rebase, squash, or fast-forward."
     ),
     "repoUpdatePullRequest": (
         "Use to bring a pull request head branch up to date with its base branch. "

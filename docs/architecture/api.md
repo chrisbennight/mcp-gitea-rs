@@ -66,8 +66,8 @@ informational only.
 
 `server_version`, `access_token_create`, `access_token_list`,
 `access_token_revoke`, `access_token_to_secrets`, `repository_bootstrap`,
-`repository_secret_set`, `package_upload`, and `result_select` are written in
-this repository and called directly.
+`repository_secret_set`, `package_upload`, `pull_request_merge`, and
+`result_select` are written in this repository and called directly.
 
 `package_upload` sends one file to Gitea's generic package registry
 (`PUT /api/packages/{owner}/generic/{name}/{version}/{filename}`). That
@@ -80,6 +80,38 @@ Gitea refuses a file name that already exists in that version with HTTP 409;
 it compares package and file names without regard to case. Other package
 formats and package downloads are not part of this tool. See
 [package uploads](security.md#package-uploads).
+
+## Merging a pull request
+
+`pull_request_merge` merges one pull request at the commit that was reviewed.
+It takes `owner`, `repo`, `index`, `head_commit_id`, and `style` (`merge`,
+`rebase`, `rebase-merge`, `squash`, or `fast-forward-only`), with optional
+`title`, `message`, and `delete_branch_after_merge`. It exists so that a client
+rule can permit merging without permitting the other changes `api_destroy`
+runs. It is marked destructive and not idempotent.
+
+The tool sends the generic `repository.merge_pull_request` operation once, so
+limits, refusals, and unknown outcomes are reported as for any other write.
+
+- `head_commit_id` is the full commit id in lower case: 40 hexadecimal
+  characters, or 64 in a SHA-256 repository. Without it, nothing is sent. Gitea
+  skips its head comparison when the id is absent or empty.
+- If the head has moved, Gitea answers HTTP 409 with `head out of date`. A
+  refusal by branch protection or failing checks carries Gitea's reason.
+- `delete_branch_after_merge` is always sent, as `false` when omitted, so a
+  repository default cannot delete a branch the caller did not mention. Gitea
+  reports a merge as successful even if deleting the branch then fails.
+- A successful reply names the owner, repository, pull request, merged head
+  commit, and style. Gitea does not return the id of the commit it created on
+  the base branch.
+
+`force_merge`, `merge_when_checks_succeed`, and the `manually-merged` style are
+not offered. Forced and "manually merged" merges can skip branch protection,
+and Gitea 1.26.4 does not keep the expected commit when it schedules a merge,
+so a later commit could be merged
+([API handler](https://github.com/go-gitea/gitea/blob/v1.26.4/routers/api/v1/repo/pull.go),
+[auto-merge](https://github.com/go-gitea/gitea/blob/v1.26.4/services/automerge/automerge.go)).
+They stay available through `repository.merge_pull_request` on `api_destroy`.
 
 ## Tool and operation names
 
@@ -183,6 +215,7 @@ Each bound comes from what the field means:
 | `access_token_list` | `page` | 1 to 2,147,483,647 | The largest signed 32-bit number, the smallest integer limit seen among model APIs. |
 | `access_token_list` | `limit` | 1 to 100 | The page size the server allows. |
 | `access_token_revoke` | `id` | 1 to 2^53 - 1 | Gitea IDs are 64-bit, but not every JSON client can send a larger one exactly. A token can also be revoked by name. |
+| `pull_request_merge` | `index` | 1 to 2^53 - 1 | Gitea declares a 64-bit integer, and pull request numbers start at 1. |
 | `repository_bootstrap` | `branch_protections[].priority`, `branch_protections[].required_approvals` | -(2^53 - 1) to 2^53 - 1 | Gitea declares 64-bit integers with no narrower range. |
 
 Before this rule, `result_select` and `catalog_search` had no maximum at all.

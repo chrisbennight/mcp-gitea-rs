@@ -28,6 +28,7 @@ pub mod files;
 mod lanes;
 mod owners;
 pub mod package_upload;
+mod pull_request_merge;
 pub use owners::ResourceOwner;
 mod repository_secret;
 pub mod resources;
@@ -75,7 +76,8 @@ schema, and the `{read}`, `{mutate}`, `{update}`, `{destroy}`, and `{admin}` \
 tools execute an operation by operation name or upstream operation id with its \
 arguments validated against that same schema. Each operation belongs to \
 exactly one of them — its risk class, with administrative operations always on \
-`{admin}` — and a call on the wrong one is refused naming the right one. \
+`{admin}` — and a call on the wrong one is refused naming the right one. A \
+file change with `force_push` true is destructive and runs on `{destroy}`. \
 There is no raw-request or shell tool, by design.\n\n\
 Results of those five tools carry the executed operation's identity, risk, and \
 administrative flag in `org.cacahuate/` metadata, and results that mint or \
@@ -97,6 +99,8 @@ returned.\n\n\
 `{package}` publishes one file to Gitea's generic package registry: pass its \
 `data_file` as an MCP file upload too. The file is sent once with the server's \
 own credential; Gitea refuses a file that already exists in that version.\n\n\
+`{merge}` merges a pull request at the reviewed head commit, and Gitea's \
+checks apply to it.\n\n\
 `{bootstrap}` prepares a repository in one call, and `{version}` reports \
 the upstream Gitea version. Access-token lifecycle operations use a separate \
 credential lane and are exposed as `{token_create}`, `{token_list}`, and \
@@ -114,6 +118,7 @@ and stores it straight into repository Actions secrets without returning it.",
             index = CATALOG_INDEX_URI,
             secret = repository_secret::TOOL_NAME,
             package = package_upload::TOOL_NAME,
+            merge = pull_request_merge::TOOL_NAME,
             bootstrap = bootstrap::TOOL_NAME,
             version = SERVER_VERSION_TOOL,
             token_create = ACCESS_TOKEN_CREATE_TOOL,
@@ -574,13 +579,14 @@ impl GiteaMcp {
     #[must_use]
     pub fn list_tools_payload() -> ListToolsResult {
         static TOOLS: LazyLock<ListToolsResult> = LazyLock::new(|| {
-            let mut tools = Vec::with_capacity(16);
+            let mut tools = Vec::with_capacity(17);
             tools.push(server_version_tool());
             tools.extend(access_token_tools());
             tools.push(token_to_secrets::tool());
             tools.push(bootstrap::tool());
             tools.push(repository_secret::tool());
             tools.push(package_upload::tool());
+            tools.push(pull_request_merge::tool());
             tools.push(selection::tool());
             tools.extend(discovery::tools());
             tools.extend(lanes::tools());
@@ -716,6 +722,9 @@ impl GiteaMcp {
         }
         if params.name == package_upload::TOOL_NAME {
             return self.package_upload_result(params.arguments).await;
+        }
+        if params.name == pull_request_merge::TOOL_NAME {
+            return self.pull_request_merge_result(params.arguments).await;
         }
 
         if let Some(lane) = lanes::Lane::from_tool_name(&params.name) {
@@ -1137,6 +1146,38 @@ impl GiteaMcp {
             ),
             Some(MetaObject(fields)),
         ))
+    }
+
+    async fn pull_request_merge_result(
+        &self,
+        raw_arguments: Option<Map<String, Value>>,
+    ) -> Result<CallToolResult, McpError> {
+        let arguments = parse_arguments::<pull_request_merge::Arguments>(
+            pull_request_merge::TOOL_NAME,
+            raw_arguments,
+        )?;
+        let operation =
+            gitea_api::catalog::exposed_operation_by_id(pull_request_merge::OPERATION_ID)
+                .ok_or_else(|| {
+                    McpError::internal_error("pull request merge operation is absent", None)
+                })?;
+        let merged = arguments.merged();
+        let operation_arguments =
+            validate_arguments(operation, arguments.into_operation_arguments())?;
+        let response = self
+            .client
+            .execute_operation(operation, operation_arguments)
+            .await;
+        let identity = (operation, lanes::lane_of(operation));
+        let mut response = match response {
+            Ok(response) => response,
+            Err(error) => return gitea_failure(self, &error, Some(identity)),
+        };
+        // A refusal keeps Gitea's reason.
+        if response.success {
+            response.data = merged;
+        }
+        self.operation_result(response, false, None, Some(identity))
     }
 
     /// Execute one catalog operation through a lane: same schema validation,
@@ -2128,7 +2169,9 @@ pub(crate) fn hand_written_domain(tool: &str) -> &'static str {
         | ACCESS_TOKEN_LIST_TOOL
         | ACCESS_TOKEN_REVOKE_TOOL
         | token_to_secrets::TOOL_NAME => "access_token",
-        bootstrap::TOOL_NAME | repository_secret::TOOL_NAME => "repository",
+        bootstrap::TOOL_NAME | repository_secret::TOOL_NAME | pull_request_merge::TOOL_NAME => {
+            "repository"
+        }
         package_upload::TOOL_NAME => "package",
         selection::TOOL => "result",
         discovery::SEARCH_TOOL | discovery::DESCRIBE_TOOL => "catalog",
@@ -3701,6 +3744,7 @@ mod tests {
             "repository_bootstrap",
             "repository_secret_set",
             "package_upload",
+            "pull_request_merge",
             "result_select",
             "catalog_search",
             "catalog_describe",
@@ -3715,7 +3759,7 @@ mod tests {
         // Exactly those: no catalog operation is published as a tool of its
         // own, which is what keeps its risk class enforced by lane routing
         // rather than merely annotated.
-        assert_eq!(published.len(), 16, "published surface: {names:?}");
+        assert_eq!(published.len(), 17, "published surface: {names:?}");
         assert!(!names.contains(&"repository.get"));
     }
 
@@ -3757,6 +3801,7 @@ mod tests {
             (bootstrap::TOOL_NAME, "repository"),
             (repository_secret::TOOL_NAME, "repository"),
             (package_upload::TOOL_NAME, "package"),
+            (pull_request_merge::TOOL_NAME, "repository"),
             (selection::TOOL, "result"),
             (discovery::SEARCH_TOOL, "catalog"),
             (discovery::DESCRIBE_TOOL, "catalog"),
