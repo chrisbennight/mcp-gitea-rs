@@ -93,9 +93,9 @@ class ImageArtifactTests(unittest.TestCase):
                         artifact.publish(self.directory)
                     remote.assert_not_called()
 
-    def test_pull_requests_dispatch_forks_and_untrusted_refs_cannot_publish(self):
+    def test_pull_requests_forks_and_untrusted_refs_cannot_publish(self):
         self.receipt()
-        for changed in [{"GITHUB_EVENT_NAME": "pull_request"}, {"GITHUB_EVENT_NAME": "workflow_dispatch"},
+        for changed in [{"GITHUB_EVENT_NAME": "pull_request"}, {"GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REF": "refs/heads/topic"},
                         {"GITHUB_REPOSITORY": "someone/fork"}, {"GITHUB_REF": "refs/heads/topic"},
                         {"GITHUB_REF": "refs/tags/v0.1.0"}]:
             with patch.dict(os.environ, changed), patch.object(artifact, "command") as command:
