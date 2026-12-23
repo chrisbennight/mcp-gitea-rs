@@ -54,7 +54,6 @@ class BuildWorkflowTests(unittest.TestCase):
         publish, retained = publication.split("      - name: Retain verified publication record\n", 1)
         retained = retained.split("      - name: Remove qualified local image\n", 1)[0]
         self.assertIn("        id: publish\n", publish)
-        self.assertIn("steps.release_scope.outputs.current == 'true'", publish)
         self.assertIn("        if: steps.publish.outcome == 'success'\n", retained)
         self.assertIn("name: gitea-publication-${{ github.run_id }}-${{ github.run_attempt }}", retained)
         self.assertIn("path: ${{ runner.temp }}/validated-image/gitea-publication.json", retained)
