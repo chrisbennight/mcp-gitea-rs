@@ -21195,7 +21195,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "update",
+      "risk": "destructive",
       "secret_result": false,
       "summary": "Edit a Git hook in a repository",
       "tag": "repository",

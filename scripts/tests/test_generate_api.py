@@ -357,6 +357,7 @@ class GenerateApiTests(unittest.TestCase):
             "repoDeleteRelease",
             "repoDeleteTag",
             "repoEdit",
+            "repoEditGitHook",
             "repoMergePullRequest",
             "repoMirrorSync",
             "repoPushMirrorSync",

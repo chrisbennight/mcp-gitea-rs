@@ -34,10 +34,17 @@ are updates, and POST is a mutation. Every exception is named in a list there
 with its reason, and generation fails if a listed operation does not exist or is
 in two lists.
 
-A class belongs to an operation, not to its arguments. Two kinds of update can
-therefore rewrite a branch: creating or changing files with `force_push` set
-overwrites `new_branch` if it already exists, and updating a pull request branch
-with `style` set to `rebase` replaces its commits.
+A class belongs to an operation, with one exception that depends on the
+arguments. A file change (`repoCreateFile`, `repoUpdateFile`, `repoChangeFiles`
+or `repoApplyDiffPatch`) whose body sets `force_push` to true is destructive,
+because overwriting an existing `new_branch` can lose commits. Such a call runs
+only on `api_destroy`: `api_update` refuses it before anything is sent, and its
+result metadata and error data report `destructive`. Without `force_push`, or
+with it false, the call runs only on `api_update`. (Gitea 1.26.4 ignores the flag
+when applying a patch; that operation follows the same rule.)
+
+Updating a pull request branch with `style` set to `rebase` stays an update. It
+rewrites the branch's commits, but replays the work rather than discarding it.
 
 Calling the wrong tool is refused with the name of the right one. Operation
 names cannot be called as tools directly, so this routing cannot be bypassed.

@@ -332,6 +332,9 @@ NON_DELETE_DESTRUCTIVE_OPERATIONS = {
     "userBlockUser",
     # Runs any maintenance task, including ones that delete data.
     "adminCronRun",
+    # Installs code that runs on the server; editing the hook back does not undo
+    # what already ran.
+    "repoEditGitHook",
 }
 UPDATE_POST_OPERATIONS = {
     # Starts or repeats work.
@@ -353,8 +356,9 @@ UPDATE_POST_OPERATIONS = {
     "repoSubmitPullReview",
     "repoUnDismissPullReview",
     "repoUnresolvePullReviewComment",
-    # Commits to a branch, so Git history keeps the previous content. Creating
-    # or changing files can also overwrite a branch when force_push is set.
+    # Commits to a branch, so Git history keeps the previous content. A file
+    # change with force_push set is the exception; the server treats that call
+    # as destructive.
     "repoApplyDiffPatch",
     "repoChangeFiles",
     "repoCreateFile",

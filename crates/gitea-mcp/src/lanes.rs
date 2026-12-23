@@ -9,7 +9,8 @@
 //!
 //! Lane routing is an enforced invariant, not advice. An administrative
 //! operation executes only through `api_admin`; everything else only through
-//! the lane matching its generated risk class. A mismatch is refused as an
+//! the lane matching its generated risk class, except that a file change with
+//! `force_push` set runs on `api_destroy`. A mismatch is refused as an
 //! argument error naming the correct lane, never a silent redirect, so
 //! neither a caller nor an audit line can launder a destructive call through
 //! a read lane.
@@ -86,6 +87,47 @@ pub fn lane_of(operation: &OperationSpec) -> Lane {
     }
 }
 
+/// The lane one call runs on. Gitea's file operations overwrite an existing new
+/// branch when the body sets `force_push`, which can lose its commits, so such a
+/// call of an update is destructive.
+pub fn lane_of_call(operation: &OperationSpec, arguments: &Map<String, Value>) -> Lane {
+    let forced = arguments
+        .get("body")
+        .and_then(|body| body.get("force_push"))
+        == Some(&Value::Bool(true));
+    match lane_of(operation) {
+        Lane::Update if forced => Lane::Destroy,
+        lane => lane,
+    }
+}
+
+/// What `catalog_describe` says about an update that `force_push` can move to
+/// another lane.
+pub fn force_push_rule(operation: &OperationSpec) -> Option<&'static str> {
+    let offered = operation
+        .input_schema
+        .get("definitions")
+        .and_then(Value::as_object)
+        .is_some_and(|definitions| {
+            definitions
+                .values()
+                .any(|definition| definition.pointer("/properties/force_push").is_some())
+        });
+    (offered && lane_of(operation) == Lane::Update).then_some(
+        "With force_push true in the body this call can overwrite an existing branch, so it is \
+         destructive and runs only on api_destroy.",
+    )
+}
+
+/// The class one call reports: whatever runs on the destroy lane is destructive.
+fn risk_on(operation: &OperationSpec, lane: Lane) -> OperationRisk {
+    if lane == Lane::Destroy {
+        OperationRisk::Destructive
+    } else {
+        operation.risk
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LaneArguments {
@@ -103,6 +145,24 @@ pub const MISNAMED_FIELDS: &[(&str, &str)] = &[
     ("tool", "operation_id"),
     ("args", "arguments"),
 ];
+
+/// The refusal of a call made on a lane other than its own.
+fn wrong_lane(operation: &OperationSpec, owner: Lane, called: Lane) -> McpError {
+    let forced = if owner == lane_of(operation) {
+        ""
+    } else {
+        " with force_push true"
+    };
+    McpError::invalid_params(
+        format!(
+            "{}{forced} belongs to {}, not {}; call it there",
+            operation.tool_name,
+            owner.tool_name(),
+            called.tool_name()
+        ),
+        None,
+    )
+}
 
 /// Resolve a lane call to its operation, enforcing routing.
 ///
@@ -215,17 +275,9 @@ pub fn resolve(lane: Lane, arguments: &LaneArguments) -> Result<&'static Operati
             None,
         ));
     };
-    let owner = lane_of(operation);
+    let owner = lane_of_call(operation, &arguments.arguments);
     if owner != lane {
-        return Err(McpError::invalid_params(
-            format!(
-                "{} belongs to {}, not {}; call it there",
-                operation.tool_name,
-                owner.tool_name(),
-                lane.tool_name()
-            ),
-            None,
-        ));
+        return Err(wrong_lane(operation, owner, lane));
     }
     Ok(operation)
 }
@@ -233,7 +285,7 @@ pub fn resolve(lane: Lane, arguments: &LaneArguments) -> Result<&'static Operati
 /// The resolved operation's identity, merged into a failed lane call's error
 /// data so audit sees which operation may have run even when no result
 /// exists to carry metadata.
-pub fn identity_error_data(operation: &OperationSpec, data: Option<Value>) -> Value {
+pub fn identity_error_data(operation: &OperationSpec, lane: Lane, data: Option<Value>) -> Value {
     let mut fields = match data {
         Some(Value::Object(fields)) => fields,
         Some(other) => Map::from_iter([("detail".to_string(), other)]),
@@ -245,7 +297,7 @@ pub fn identity_error_data(operation: &OperationSpec, data: Option<Value>) -> Va
     );
     fields.insert(
         "risk".to_string(),
-        Value::String(operation.risk.as_str().to_string()),
+        Value::String(risk_on(operation, lane).as_str().to_string()),
     );
     fields.insert(
         "administrative".to_string(),
@@ -256,7 +308,11 @@ pub fn identity_error_data(operation: &OperationSpec, data: Option<Value>) -> Va
 
 /// The executed operation's identity, merged into a lane result's metadata so
 /// audit and policy see the true operation behind the shared lane name.
-pub fn identity_meta(operation: &OperationSpec, meta: Option<MetaObject>) -> MetaObject {
+pub fn identity_meta(
+    operation: &OperationSpec,
+    lane: Lane,
+    meta: Option<MetaObject>,
+) -> MetaObject {
     let mut fields = meta.map(|meta| meta.0).unwrap_or_default();
     fields.insert(
         "org.cacahuate/operationId".to_string(),
@@ -264,7 +320,7 @@ pub fn identity_meta(operation: &OperationSpec, meta: Option<MetaObject>) -> Met
     );
     fields.insert(
         "org.cacahuate/risk".to_string(),
-        Value::String(operation.risk.as_str().to_string()),
+        Value::String(risk_on(operation, lane).as_str().to_string()),
     );
     fields.insert(
         "org.cacahuate/administrative".to_string(),
@@ -293,8 +349,8 @@ pub fn tools() -> [Tool; 5] {
             "catalog operation that changes existing state or starts work",
             "Edits or switches existing Gitea state, commits to branches, or starts or repeats \
              work such as workflow runs; another ordinary call can put it back or redo it. A \
-             file change with force_push set can overwrite an existing branch, and a pull \
-             request branch update with style rebase rewrites its commits.",
+             file change with force_push true in its body runs on api_destroy instead. A pull \
+             request branch update with style rebase rewrites the branch's commits.",
         ),
         lane_tool(
             Lane::Destroy,

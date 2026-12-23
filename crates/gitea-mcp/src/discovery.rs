@@ -460,8 +460,14 @@ fn build_description(spec: &OperationSpec, detail: DetailLevel) -> Value {
             ),
         ),
     ]);
-    if let Some(guidance) = &spec.agent_guidance {
-        result.insert("guidance".to_string(), json!(guidance));
+    let guidance: Vec<&str> = spec
+        .agent_guidance
+        .as_deref()
+        .into_iter()
+        .chain(crate::lanes::force_push_rule(spec))
+        .collect();
+    if !guidance.is_empty() {
+        result.insert("guidance".to_string(), json!(guidance.join(" ")));
     }
     if detail == DetailLevel::Full {
         result.insert(
@@ -1075,6 +1081,24 @@ mod tests {
                 .message
                 .contains("read, mutation, update, destructive")
         );
+    }
+
+    #[test]
+    fn describe_states_the_force_push_rule_on_file_changes() {
+        for operation_id in [
+            "repoApplyDiffPatch",
+            "repoChangeFiles",
+            "repoCreateFile",
+            "repoUpdateFile",
+        ] {
+            let spec = gitea_api::catalog::exposed_operation_by_id(operation_id).expect("spec");
+            let described = build_description(spec, DetailLevel::Summary);
+            let guidance = described["guidance"].as_str().expect("guidance");
+            assert!(
+                guidance.contains("force_push") && guidance.contains("api_destroy"),
+                "{operation_id}: {guidance}"
+            );
+        }
     }
 
     #[test]
