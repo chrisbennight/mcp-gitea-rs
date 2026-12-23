@@ -83,7 +83,8 @@ impl Arguments {
 pub(crate) fn tool() -> Tool {
     let description = format!(
         "Merge a pull request into its base branch. This changes the base branch, and no \
-         ordinary call undoes it. head_commit_id must be the reviewed head commit of the pull \
+         ordinary call undoes it. style selects merge, rebase, rebase-merge, squash or \
+         fast-forward-only. head_commit_id must be the reviewed head commit of the pull \
          request: if the head has moved, Gitea refuses with HTTP 409 and nothing is merged. \
          Branch protection and required checks apply. The request is sent once and never \
          retried. The source branch is kept unless delete_branch_after_merge is true; Gitea \

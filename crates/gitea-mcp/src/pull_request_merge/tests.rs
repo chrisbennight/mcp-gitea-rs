@@ -390,3 +390,28 @@ async fn a_mistyped_merge_operation_is_suggested_once() {
     let text = &result.content[0].as_text().unwrap().text;
     assert_eq!(text.matches("repoMergePullRequest").count(), 1, "{text}");
 }
+
+#[tokio::test]
+async fn a_search_by_merge_style_finds_both_ways_to_merge() {
+    let (mcp, _fake) = connected(Answer::Merge, HEAD).await;
+
+    for style in ["squash", "rebase", "fast-forward"] {
+        let found = call(
+            &mcp,
+            crate::discovery::SEARCH_TOOL,
+            &json!({"query": format!("{style} pull request"), "limit": 100}),
+        )
+        .await
+        .structured_content
+        .expect("structured");
+        let names: Vec<&str> = found["matches"]
+            .as_array()
+            .expect("matches")
+            .iter()
+            .filter_map(|row| row["name"].as_str())
+            .collect();
+        for name in [super::TOOL_NAME, "repository.merge_pull_request"] {
+            assert!(names.contains(&name), "{style}: {names:?}");
+        }
+    }
+}
