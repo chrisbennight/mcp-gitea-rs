@@ -55,7 +55,7 @@ the typed interface, subject to the configured account's permissions.
 ## Run with Docker
 
 The source repository is public. The validated container platform is Linux
-amd64 and the pinned upstream is Gitea 1.26.4.
+amd64 and the pinned upstream is Gitea 28.5.0.
 
 You need Docker, Python 3 for the bearer-generation step below, a reachable
 Gitea instance, a service PAT, and an MCP client supporting Streamable HTTP,

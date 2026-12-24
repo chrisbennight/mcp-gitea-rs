@@ -1558,7 +1558,7 @@ mod tests {
                 "/api/v1/version",
                 get(|State(probe): State<Arc<ConcurrencyProbe>>| async move {
                     blocking_handler(State(probe)).await;
-                    Json(serde_json::json!({"version":"1.26.4"}))
+                    Json(serde_json::json!({"version":"28.5.0"}))
                 }),
             )
             .with_state(Arc::clone(&probe));

@@ -33,7 +33,7 @@ impl GenericPackageFile<'_> {
     /// Apply Gitea's own rules for generic packages, so a call Gitea would
     /// refuse is refused here before anything is sent.
     ///
-    /// The rules mirror Gitea 1.26: owners use ASCII letters, digits, and
+    /// The rules mirror the pinned Gitea release: owners use ASCII letters, digits, and
     /// `-_.`; in the generic registry, package names use ASCII
     /// letters, digits, and `-_+.`; a one-character name is a letter or digit;
     /// file names use ASCII letters, digits, spaces, and

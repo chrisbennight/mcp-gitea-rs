@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -127,8 +128,8 @@ class GenerateApiTests(unittest.TestCase):
                 self.assertNotEqual(summary.strip().lower(), upstream[operation_id].strip().lower())
 
     def test_catalog_is_exhaustive_and_stably_named(self):
-        self.assertEqual(self.catalog["operation_count"], 471)
-        self.assertEqual(self.catalog["exposed_operation_count"], 467)
+        self.assertEqual(self.catalog["operation_count"], 537)
+        self.assertEqual(self.catalog["exposed_operation_count"], 533)
         names = [
             operation["tool_name"] for operation in self.catalog["operations"]
         ]
@@ -456,6 +457,51 @@ class GenerateApiTests(unittest.TestCase):
         ):
             with self.assertRaisesRegex(ValueError, "unknown operation"):
                 generate_api.generate(generate_api.SOURCE.read_bytes())
+
+    def test_version_and_count_come_from_the_pinned_specification(self):
+        specification = json.loads(generate_api.SOURCE.read_bytes())
+        self.assertEqual(
+            generate_api.SOURCE.name,
+            f"gitea-{specification['info']['version']}.json",
+        )
+        self.assertEqual(
+            self.catalog["gitea_version"], specification["info"]["version"]
+        )
+        self.assertEqual(
+            self.catalog["operation_count"],
+            generate_api.specification_operation_count(specification),
+        )
+
+    def test_an_unfilled_upstream_version_placeholder_is_refused(self):
+        specification = json.loads(generate_api.SOURCE.read_bytes())
+        specification["info"]["version"] = "0.0.0+GITEA-API-APP-VERSION"
+        with self.assertRaisesRegex(ValueError, "not a Gitea release"):
+            generate_api.generate(json.dumps(specification).encode())
+
+    def test_a_file_name_that_disagrees_with_its_version_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "name it gitea-"):
+            generate_api.generate(
+                generate_api.SOURCE.read_bytes(), "gitea-0.0.1.json"
+            )
+
+    def test_an_operation_the_generator_skips_is_reported(self):
+        specification = json.loads(generate_api.SOURCE.read_bytes())
+        specification["paths"]["/version"]["head"] = {"operationId": "headVersion"}
+        with self.assertRaisesRegex(ValueError, "generated"):
+            generate_api.generate(json.dumps(specification).encode())
+
+    def test_exactly_one_pinned_specification_is_accepted(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            with self.assertRaisesRegex(ValueError, "exactly one"):
+                generate_api.pinned_source(folder)
+            (folder / "gitea-1.0.0.json").write_text("{}")
+            self.assertEqual(
+                generate_api.pinned_source(folder), folder / "gitea-1.0.0.json"
+            )
+            (folder / "gitea-2.0.0.json").write_text("{}")
+            with self.assertRaisesRegex(ValueError, "exactly one"):
+                generate_api.pinned_source(folder)
 
     def test_a_listed_operation_may_be_in_only_one_list(self):
         with mock.patch.object(

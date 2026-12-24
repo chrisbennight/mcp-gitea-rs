@@ -2,7 +2,7 @@
 
 ## Generated API catalog
 
-The byte-for-byte source and its provenance are in
+The pinned source, how it was filled in, and its provenance are in
 [`openapi/`](../openapi/SOURCE.md). Regenerate and verify the checked-in catalog
 with:
 

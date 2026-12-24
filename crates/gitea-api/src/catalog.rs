@@ -6,7 +6,7 @@ use std::{
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-const CATALOG_JSON: &str = include_str!("../../../generated/gitea-1.26.4-operations.json");
+const CATALOG_JSON: &str = include_str!("../../../generated/gitea-operations.json");
 
 #[derive(Debug, Deserialize)]
 pub struct OperationCatalog {
@@ -177,8 +177,8 @@ mod tests {
     fn catalog_is_complete_and_names_are_unique() {
         let catalog = operation_catalog();
         assert_eq!(catalog.schema_version, 2);
-        assert_eq!(catalog.gitea_version, "1.26.4");
-        assert_eq!(catalog.operation_count, 471);
+        assert_eq!(catalog.gitea_version, "28.5.0");
+        assert_eq!(catalog.operation_count, 537);
         assert_eq!(catalog.operations.len(), catalog.operation_count);
         assert_eq!(
             catalog
