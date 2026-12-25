@@ -748,3 +748,59 @@ async fn the_page_summary_hides_mirror_credentials() {
     assert!(shown.contains("body.mirror_token"), "{shown}");
     assert!(fake.requests().is_empty());
 }
+
+#[tokio::test]
+async fn a_pending_token_sent_with_another_call_is_a_mismatch() {
+    let fake = FakeGitea::start().await;
+    let approval = service();
+    let mcp = server(&fake, Some(Arc::clone(&approval)));
+    let arguments = json!({"org": "acme"});
+    let (token, _) = approval_request(
+        &mcp.invoke_tool(lane_call("orgDelete", &arguments, None))
+            .await
+            .unwrap(),
+    );
+    let other = refusal(
+        &mcp.invoke_tool(lane_call(
+            "orgDelete",
+            &json!({"org": "other"}),
+            Some(&token),
+        ))
+        .await
+        .unwrap(),
+    );
+    assert_eq!(other["approval"]["reason"], "requestMismatch", "{other}");
+    assert!(other["approval"].get("approvalToken").is_none(), "{other}");
+    // The matching call still reports that the request is pending.
+    let same = refusal(
+        &mcp.invoke_tool(lane_call("orgDelete", &arguments, Some(&token)))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(same["approval"]["reason"], "pending", "{same}");
+    assert!(fake.requests().is_empty());
+}
+
+#[tokio::test]
+async fn hand_written_tool_refusals_report_that_nothing_was_sent() {
+    let fake = FakeGitea::start().await;
+    let approval = service();
+    let mcp = server(&fake, Some(Arc::clone(&approval)));
+    let unavailable = server(&fake, None);
+    for result in [
+        mcp.invoke_tool(revoke_call(7, None)).await.unwrap(),
+        mcp.invoke_tool(bootstrap_call("adopt", false, None))
+            .await
+            .unwrap(),
+        unavailable.invoke_tool(revoke_call(7, None)).await.unwrap(),
+    ] {
+        assert_eq!(result.is_error, Some(true), "{result:?}");
+        let meta = result.meta.as_ref().expect("metadata");
+        assert_eq!(
+            meta.0[crate::OUTCOME_META]["outcome"],
+            "not_sent",
+            "{meta:?}"
+        );
+    }
+    assert!(fake.requests().is_empty());
+}

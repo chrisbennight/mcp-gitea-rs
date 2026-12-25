@@ -127,11 +127,15 @@ impl GiteaMcp {
                 conditional_reason(&operation.operation_id, arguments).map(Some)
             }
         };
-        let binding = json!({
-            "operation_id": operation.operation_id,
-            "arguments": arguments,
-        });
-        let refusal = self.gate(lane.tool_name(), reason.is_some(), &binding, token, || {
+        // Built only for a gated call, so an ordinary call never copies its
+        // arguments here.
+        let binding = || {
+            json!({
+                "operation_id": operation.operation_id,
+                "arguments": arguments,
+            })
+        };
+        let refusal = self.gate(lane.tool_name(), reason.is_some(), binding, token, || {
             let mut lines = vec![SummaryLine::new("Action", &operation.summary)];
             if operation.operation_id == "deleteCurrentToken" {
                 lines.push(SummaryLine::new(
@@ -156,18 +160,9 @@ impl GiteaMcp {
             }
             lines
         })?;
-        // A refusal sent nothing, and says which operation it was for.
+        // A refusal also says which operation it was for.
         Ok(refusal.map(|mut result| {
-            let mut fields = result.meta.take().map(|meta| meta.0).unwrap_or_default();
-            fields.insert(
-                OUTCOME_META.to_string(),
-                crate::outcome_data(gitea_api::CallOutcome::NotSent),
-            );
-            result.meta = Some(lanes::identity_meta(
-                operation,
-                lane,
-                Some(MetaObject(fields)),
-            ));
+            result.meta = Some(lanes::identity_meta(operation, lane, result.meta.take()));
             result
         }))
     }
@@ -179,8 +174,8 @@ impl GiteaMcp {
         name: Option<&str>,
         token: Option<&str>,
     ) -> Result<Option<CallToolResult>, McpError> {
-        let binding = json!({ "id": id, "name": name });
-        self.gate(ACCESS_TOKEN_REVOKE_TOOL, true, &binding, token, || {
+        let binding = || json!({ "id": id, "name": name });
+        self.gate(ACCESS_TOKEN_REVOKE_TOOL, true, binding, token, || {
             let mut lines = vec![
                 SummaryLine::new(
                     "Action",
@@ -209,11 +204,11 @@ impl GiteaMcp {
     pub(crate) fn bootstrap_approval(
         &self,
         needed: bool,
-        arguments: &Map<String, Value>,
+        arguments: &Value,
         token: Option<&str>,
     ) -> Result<Option<CallToolResult>, McpError> {
-        let binding = Value::Object(arguments.clone());
-        self.gate(crate::bootstrap::TOOL_NAME, needed, &binding, token, || {
+        let binding = || arguments.clone();
+        self.gate(crate::bootstrap::TOOL_NAME, needed, binding, token, || {
             let mut lines = vec![
                 SummaryLine::new(
                     "Action",
@@ -226,7 +221,7 @@ impl GiteaMcp {
                 ),
                 self.requester_line(),
             ];
-            for (name, value) in arguments {
+            for (name, value) in arguments.as_object().into_iter().flatten() {
                 argument_lines(name, value, &mut lines);
             }
             lines
@@ -234,12 +229,34 @@ impl GiteaMcp {
     }
 
     /// The shared decision. The approval is bound to `tool`, `binding`, and
-    /// the verified caller, so another caller cannot use it.
+    /// the verified caller, so another caller cannot use it. Every refusal
+    /// reports that nothing was sent.
     fn gate(
         &self,
         tool: &'static str,
         needed: bool,
-        binding: &Value,
+        binding: impl FnOnce() -> Value,
+        token: Option<&str>,
+        summary: impl FnOnce() -> Vec<SummaryLine>,
+    ) -> Result<Option<CallToolResult>, McpError> {
+        Ok(self
+            .decide_gate(tool, needed, binding, token, summary)?
+            .map(|mut result| {
+                let mut fields = result.meta.take().map(|meta| meta.0).unwrap_or_default();
+                fields.insert(
+                    OUTCOME_META.to_string(),
+                    crate::outcome_data(gitea_api::CallOutcome::NotSent),
+                );
+                result.meta = Some(MetaObject(fields));
+                result
+            }))
+    }
+
+    fn decide_gate(
+        &self,
+        tool: &'static str,
+        needed: bool,
+        binding: impl FnOnce() -> Value,
         token: Option<&str>,
         summary: impl FnOnce() -> Vec<SummaryLine>,
     ) -> Result<Option<CallToolResult>, McpError> {
@@ -256,7 +273,7 @@ impl GiteaMcp {
             return Ok(Some(approval_unavailable(tool)));
         };
         let binding = json!({
-            "call": binding,
+            "call": binding(),
             "caller": self.caller.as_ref().map(|caller| {
                 json!({"issuer": caller.issuer(), "subject": caller.subject()})
             }),

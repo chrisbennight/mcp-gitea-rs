@@ -323,8 +323,8 @@ fn access_token_schema() -> Value {
 }
 
 /// Read checked arguments, moving their strings rather than copying them.
-pub fn parse(arguments: Value) -> Result<Arguments, &'static str> {
-    serde_json::from_value(arguments)
+pub fn parse(arguments: &Value) -> Result<Arguments, &'static str> {
+    Arguments::deserialize(arguments)
         .map_err(|_| "arguments do not match the repository bootstrap schema")
 }
 
@@ -1671,7 +1671,7 @@ mod tests {
         });
         let check = || {
             validate_input(&declaration).expect("input");
-            let arguments = parse(declaration.clone()).expect("parse");
+            let arguments = parse(&declaration).expect("parse");
             validate(&arguments).expect("declaration");
         };
         let compiled = || crate::tests::COMPILATIONS_ON_THIS_THREAD.with(std::cell::Cell::get);
@@ -1717,7 +1717,7 @@ mod tests {
 
     #[test]
     fn declaration_validation_rejects_every_invalid_step_before_execution() {
-        let arguments = parse(json!({
+        let arguments = parse(&json!({
             "owner": "acme",
             "owner_kind": "organization",
             "repository": {"name": "widget", "private": true},
@@ -2611,7 +2611,7 @@ mod tests {
     }
 
     fn parsed(value: &Value) -> Arguments {
-        parse(value.clone()).expect("parse")
+        parse(value).expect("parse")
     }
 
     fn leak_json(value: &impl Serialize) -> &'static str {

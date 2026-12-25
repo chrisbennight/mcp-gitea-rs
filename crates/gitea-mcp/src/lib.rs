@@ -812,16 +812,16 @@ impl GiteaMcp {
         &self,
         raw_arguments: Option<Map<String, Value>>,
     ) -> Result<CallToolResult, McpError> {
-        let mut raw_arguments = raw_arguments.unwrap_or_default();
-        bootstrap::validate_input(&Value::Object(raw_arguments.clone()))
+        let mut instance = Value::Object(raw_arguments.unwrap_or_default());
+        bootstrap::validate_input(&instance)
             .map_err(|message| McpError::invalid_params(message, None))?;
-        // The published schema types the token as a string.
-        let approval_token = raw_arguments
-            .remove("approval_token")
+        // The published schema types the token as a string. The approval binds
+        // the arguments without the token.
+        let approval_token = instance
+            .as_object_mut()
+            .and_then(|fields| fields.remove("approval_token"))
             .and_then(|token| token.as_str().map(str::to_owned));
-        // The approval binds the arguments without the token.
-        let binding = raw_arguments.clone();
-        let arguments = bootstrap::parse(Value::Object(raw_arguments))
+        let arguments = bootstrap::parse(&instance)
             .map_err(|message| McpError::invalid_params(message, None))?;
         bootstrap::validate(&arguments)
             .map_err(|message| McpError::invalid_params(message, None))?;
@@ -832,7 +832,7 @@ impl GiteaMcp {
         // approval is never needed part way through.
         if let Some(refusal) = self.bootstrap_approval(
             bootstrap::may_make_existing_repository_public(&arguments),
-            &binding,
+            &instance,
             approval_token.as_deref(),
         )? {
             return Ok(refusal);

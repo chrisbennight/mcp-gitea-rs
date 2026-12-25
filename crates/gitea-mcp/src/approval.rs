@@ -387,17 +387,19 @@ impl ApprovalStore {
             .get_mut(&token.digest())
             .ok_or((ApprovalError::UnknownSession, None))?;
         session.refresh(now);
-        let refusal = match session.state {
-            ApprovalState::Approved
-                if session.tool == tool && session.fingerprint == fingerprint =>
-            {
-                None
+        let matches = session.tool == tool && session.fingerprint == fingerprint;
+        let refusal = match (&session.state, matches) {
+            (ApprovalState::Approved, true) => None,
+            // A token sent with another call is refused as a mismatch while the
+            // request is still open, so the caller never shows an approver a
+            // link for a request other than the one it is making.
+            (ApprovalState::Approved | ApprovalState::Pending, false) => {
+                Some(ApprovalError::RequestMismatch)
             }
-            ApprovalState::Approved => Some(ApprovalError::RequestMismatch),
-            ApprovalState::Pending => Some(ApprovalError::Pending),
-            ApprovalState::Denied => Some(ApprovalError::Denied),
-            ApprovalState::Consumed => Some(ApprovalError::Consumed),
-            ApprovalState::Expired => Some(ApprovalError::Expired),
+            (ApprovalState::Pending, true) => Some(ApprovalError::Pending),
+            (ApprovalState::Denied, _) => Some(ApprovalError::Denied),
+            (ApprovalState::Consumed, _) => Some(ApprovalError::Consumed),
+            (ApprovalState::Expired, _) => Some(ApprovalError::Expired),
         };
         if let Some(error) = refusal {
             return Err((error, Some(session.view(now))));
