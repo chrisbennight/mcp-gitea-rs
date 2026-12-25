@@ -303,7 +303,7 @@ impl GiteaMcp {
 /// field by field, so each value is short enough to read; any other value is
 /// shown as compact JSON.
 fn argument_lines(label: &str, value: &Value, lines: &mut Vec<SummaryLine>) {
-    if hidden(label) && !value.is_null() {
+    if hidden(label, value) && !value.is_null() {
         let shown = match value {
             Value::String(text) => {
                 format!("(hidden credential, {} characters)", text.chars().count())
@@ -329,10 +329,16 @@ fn argument_lines(label: &str, value: &Value, lines: &mut Vec<SummaryLine>) {
 }
 
 /// Whether the argument at `label` holds a credential: a field named like
-/// one, or the value of a secret that `repository_bootstrap` stores.
-fn hidden(label: &str) -> bool {
+/// one, a text field whose name looks like a credential by the rule used to
+/// redact Gitea's error messages (such as a webhook's free-form `bot_token`
+/// setting), or the value of a secret that `repository_bootstrap` stores.
+/// A field named `data` is a credential only under `actions_secrets`, so
+/// Actions variables stay visible.
+fn hidden(label: &str, value: &Value) -> bool {
     let name = label.rsplit('.').next().unwrap_or(label);
-    HIDDEN_ARGUMENTS.contains(&name) || (label.starts_with("actions_secrets[") && name == "data")
+    HIDDEN_ARGUMENTS.contains(&name)
+        || (value.is_string() && name != "data" && gitea_api::is_sensitive_name(name))
+        || (label.starts_with("actions_secrets[") && name == "data")
 }
 
 #[cfg(test)]

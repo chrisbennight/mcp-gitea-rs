@@ -805,3 +805,38 @@ async fn hand_written_tool_refusals_report_that_nothing_was_sent() {
     }
     assert!(fake.requests().is_empty());
 }
+
+#[tokio::test]
+async fn the_page_summary_hides_credential_named_hook_settings() {
+    let fake = FakeGitea::start().await;
+    let approval = service();
+    let mcp = server(&fake, Some(Arc::clone(&approval)));
+    let bot_token = "synthetic-telegram-bot-token";
+    let arguments = json!({"body": {
+        "type": "telegram",
+        "config": {"bot_token": bot_token, "chat_id": "42", "content_type": "json"},
+        "active": true,
+    }});
+    let result = mcp
+        .invoke_tool(lane_call("adminCreateHook", &arguments, None))
+        .await
+        .unwrap();
+    approval_request(&result);
+    let views = approval.store().views();
+    let shown = serde_json::to_string(&views).unwrap();
+    assert!(!shown.contains(bot_token), "{shown}");
+    let summary = &views[0].summary;
+    assert!(
+        summary
+            .iter()
+            .any(|line| line.label == "body.config.bot_token"
+                && line.value == "(hidden credential, 28 characters)")
+    );
+    // Settings that are not credentials, and plain flags, stay visible.
+    assert!(
+        summary
+            .iter()
+            .any(|line| line.label == "body.config.chat_id" && line.value == "\"42\"")
+    );
+    assert!(fake.requests().is_empty());
+}

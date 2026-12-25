@@ -130,8 +130,10 @@ conditional call, the operation ID with its HTTP method and path, who asked,
 and every argument, with objects shown field by field. `deleteCurrentToken`
 carries a warning that the server stops working until it gets a new token.
 Arguments named like credentials (`password`, `secret`, `token`,
-`authorization_header`, `mirror_password`, `mirror_token` and similar) are shown only as present with their
-length; the approval still binds their exact value. Anything other than
+`authorization_header`, `mirror_password`, `mirror_token` and similar), and
+text settings whose names contain `password`, `secret`, `token`, `credential`,
+`authorization` or `private_key` (such as a webhook's `bot_token`), are shown
+only as present with their length; the approval still binds their exact value. Anything other than
 printable ASCII is shown as `\u{code}`, as is a space at either end, and a
 backslash is shown twice, so hidden or look-alike characters stay visible. A
 request is limited to 64 lines, 64 bytes per label, 2,048 bytes per value, and

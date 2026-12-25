@@ -581,7 +581,10 @@ fn collect_sensitive_values(value: &Value, key: Option<&str>, found: &mut Vec<St
     }
 }
 
-fn is_sensitive_name(name: &str) -> bool {
+/// Whether a field name looks like it holds a credential, ignoring case and
+/// treating `-` like `_`.
+#[must_use]
+pub fn is_sensitive_name(name: &str) -> bool {
     let normalized = name.to_ascii_lowercase().replace('-', "_");
     normalized.contains("password")
         || normalized.contains("secret")
