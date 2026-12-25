@@ -651,3 +651,100 @@ async fn the_bootstrap_page_summary_hides_secret_values() {
     assert!(!serde_json::to_string(&summary).unwrap().contains(value));
     assert!(fake.requests().is_empty());
 }
+
+#[tokio::test]
+async fn a_call_refused_locally_never_asks_for_approval() {
+    let fake = FakeGitea::start().await;
+    let approval = service();
+    let mcp = server(&fake, Some(Arc::clone(&approval)));
+    for repo in ["", ".."] {
+        let arguments = json!({"owner": "acme", "repo": repo});
+        let result = mcp
+            .invoke_tool(lane_call("repoDelete", &arguments, None))
+            .await
+            .expect("tool result");
+        assert_eq!(result.is_error, Some(true), "{result:?}");
+        assert!(
+            !format!("{result:?}").contains("approval_required"),
+            "{result:?}"
+        );
+    }
+    for call in [
+        revoke_call(0, None),
+        CallToolRequestParams::new(ACCESS_TOKEN_REVOKE_TOOL)
+            .with_arguments(Map::from_iter([("name".to_string(), json!("123"))])),
+    ] {
+        let result = mcp.invoke_tool(call).await.expect("tool result");
+        assert_eq!(result.is_error, Some(true), "{result:?}");
+        assert!(
+            !format!("{result:?}").contains("approval_required"),
+            "{result:?}"
+        );
+    }
+    assert!(approval.store().views().is_empty());
+    assert!(fake.requests().is_empty(), "{:?}", fake.requests());
+}
+
+#[tokio::test]
+async fn a_refusal_carrying_an_approval_token_is_marked_sensitive() {
+    let fake = FakeGitea::start().await;
+    let approval = service();
+    let mcp = server(&fake, Some(Arc::clone(&approval)));
+    let arguments = json!({"owner": "acme", "repo": "demo"});
+    let lane = mcp
+        .invoke_tool(lane_call("repoDelete", &arguments, None))
+        .await
+        .unwrap();
+    let revoke = mcp.invoke_tool(revoke_call(7, None)).await.unwrap();
+    for result in [&lane, &revoke] {
+        approval_request(result);
+        let meta = result.meta.as_ref().expect("metadata");
+        assert_eq!(meta.0[crate::SENSITIVE_RESULT_META], true, "{meta:?}");
+    }
+    assert_eq!(
+        lane.meta.as_ref().unwrap().0[crate::OUTCOME_META]["outcome"],
+        "not_sent"
+    );
+    // A refusal without a token is not marked.
+    let (_, id) = approval_request(&lane);
+    approval
+        .store()
+        .decide(&id, "alice", Decision::Deny)
+        .unwrap();
+    let (token, _) = approval_request(&lane);
+    let denied = mcp
+        .invoke_tool(lane_call("repoDelete", &arguments, Some(&token)))
+        .await
+        .unwrap();
+    assert_eq!(refusal(&denied)["approval"]["reason"], "denied");
+    assert!(
+        denied
+            .meta
+            .as_ref()
+            .is_none_or(|meta| meta.0.get(crate::SENSITIVE_RESULT_META).is_none()),
+        "{denied:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_page_summary_hides_mirror_credentials() {
+    let fake = FakeGitea::start().await;
+    let approval = service();
+    let mcp = server(&fake, Some(Arc::clone(&approval)));
+    let password = "synthetic-mirror-password";
+    let token = "synthetic-mirror-token-value";
+    let arguments = json!({"owner": "acme", "repo": "demo", "body": {
+        "private": false, "mirror_password": password, "mirror_token": token,
+    }});
+    let result = mcp
+        .invoke_tool(lane_call("repoEdit", &arguments, None))
+        .await
+        .unwrap();
+    approval_request(&result);
+    let shown = serde_json::to_string(&approval.store().views()).unwrap();
+    assert!(!shown.contains(password), "{shown}");
+    assert!(!shown.contains(token), "{shown}");
+    assert!(shown.contains("body.mirror_password"), "{shown}");
+    assert!(shown.contains("body.mirror_token"), "{shown}");
+    assert!(fake.requests().is_empty());
+}

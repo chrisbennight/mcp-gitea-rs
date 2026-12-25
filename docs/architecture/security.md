@@ -58,7 +58,9 @@ is not set on the API tools, so a person is not asked twice.
 
 ### The flow
 
-A gated call first passes every normal check. Without `approval_token`, the
+A gated call first passes every normal check, including the checks made while
+building the request, such as refusing an empty path value. A call that fails
+them is refused as usual and never asks for approval. Without `approval_token`, the
 server sends nothing to Gitea, records a pending request, and returns
 `isError: true` with this JSON as text:
 
@@ -80,7 +82,8 @@ server sends nothing to Gitea, records a pending request, and returns
 ```
 
 The result metadata also reports `outcome: not_sent` and, for an API tool, the
-operation's identity. Show the link to an approver and keep the token; the link
+operation's identity. A refusal that carries `approvalToken` is marked
+`org.cacahuate/sensitiveResult: true`, because the token is a credential. Show the link to an approver and keep the token; the link
 carries only a public request ID, never the token. After approval, call again
 with the same arguments and `approval_token`. The API tools other than
 `api_read`, `access_token_revoke`, and `repository_bootstrap` accept
@@ -127,7 +130,7 @@ conditional call, the operation ID with its HTTP method and path, who asked,
 and every argument, with objects shown field by field. `deleteCurrentToken`
 carries a warning that the server stops working until it gets a new token.
 Arguments named like credentials (`password`, `secret`, `token`,
-`authorization_header` and similar) are shown only as present with their
+`authorization_header`, `mirror_password`, `mirror_token` and similar) are shown only as present with their
 length; the approval still binds their exact value. Anything other than
 printable ASCII is shown as `\u{code}`, as is a space at either end, and a
 backslash is shown twice, so hidden or look-alike characters stay visible. A

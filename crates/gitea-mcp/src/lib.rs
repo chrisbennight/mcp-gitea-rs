@@ -788,6 +788,10 @@ impl GiteaMcp {
             AccessTokenSelector::Id(id) => (Some(*id), None),
             AccessTokenSelector::Name(name) => (None, Some(name.as_str())),
         };
+        // A selector that would be refused locally never asks for approval.
+        if let Err(error) = gitea_api::validate_selector(&selector) {
+            return upstream_failure(self, &error);
+        }
         if let Some(refusal) = self.revoke_approval(id, name, approval_token.as_deref())? {
             return Ok(refusal);
         }
@@ -1236,6 +1240,12 @@ impl GiteaMcp {
         let arguments = parse_arguments::<lanes::LaneArguments>(&params.name, params.arguments)?;
         let operation = lanes::resolve(lane, &arguments)?;
         let operation_arguments = validate_arguments(operation, arguments.arguments)?;
+        // A call that would be refused locally never asks a person to approve it.
+        if operation.human_approval.is_some()
+            && let Err(error) = self.client.check_operation(operation, &operation_arguments)
+        {
+            return gitea_failure(self, &error, Some((operation, lane)));
+        }
         if let Some(refusal) = self.lane_approval(
             lane,
             operation,

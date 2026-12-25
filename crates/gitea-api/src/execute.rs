@@ -74,25 +74,51 @@ impl GiteaClient {
             .await
     }
 
+    /// Build the request for one generated operation without sending it, so a
+    /// caller can learn that the arguments would be refused locally before it
+    /// does anything else with them, such as asking a person for approval.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same construction error that [`Self::execute_operation`]
+    /// would return for these arguments. Nothing is sent either way.
+    pub fn check_operation(
+        &self,
+        operation: &OperationSpec,
+        arguments: &Map<String, Value>,
+    ) -> Result<(), ApiError> {
+        self.build_request(operation, arguments, None).map(drop)
+    }
+
+    fn build_request(
+        &self,
+        operation: &OperationSpec,
+        arguments: &Map<String, Value>,
+        secret: Option<&str>,
+    ) -> Result<RequestBuilder, ApiError> {
+        if !operation.exposed || operation.auth_lane != AuthLane::ServicePat {
+            return Err(ApiError::UnsupportedOperation);
+        }
+        let method = Method::from_bytes(operation.method.as_bytes())
+            .map_err(|_| ApiError::InvalidOperation)?;
+        let url = operation_url(&self.base_url, operation, arguments)?;
+        let mut request = self.http.request(method, url);
+        request = apply_query(request, operation, arguments)?;
+        request = apply_headers(request, operation, arguments)?;
+        match secret {
+            Some(value) => apply_repository_secret_payload(request, value),
+            None => apply_payload(request, operation, arguments),
+        }
+    }
+
     async fn execute_operation_inner(
         &self,
         operation: &OperationSpec,
         arguments: Map<String, Value>,
         secret: Option<Zeroizing<String>>,
     ) -> Result<OperationResponse, ApiError> {
-        if !operation.exposed || operation.auth_lane != AuthLane::ServicePat {
-            return Err(ApiError::UnsupportedOperation);
-        }
-        let method = Method::from_bytes(operation.method.as_bytes())
-            .map_err(|_| ApiError::InvalidOperation)?;
-        let url = operation_url(&self.base_url, operation, &arguments)?;
-        let mut request = self.http.request(method, url);
-        request = apply_query(request, operation, &arguments)?;
-        request = apply_headers(request, operation, &arguments)?;
-        request = match secret.as_deref() {
-            Some(value) => apply_repository_secret_payload(request, value)?,
-            None => apply_payload(request, operation, &arguments)?,
-        };
+        let request =
+            self.build_request(operation, &arguments, secret.as_deref().map(String::as_str))?;
 
         let mut response = request.send().await.map_err(ApiError::Transport)?;
         let status = response.status();

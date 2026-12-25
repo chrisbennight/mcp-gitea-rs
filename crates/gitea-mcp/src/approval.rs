@@ -28,9 +28,9 @@ use std::{
 };
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use rmcp::model::{CallToolResult, ContentBlock};
+use rmcp::model::{CallToolResult, ContentBlock, MetaObject};
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use url::Url;
 use zeroize::Zeroizing;
@@ -632,7 +632,7 @@ impl ApprovalService {
         } else {
             error.to_string()
         };
-        refusal_result(&json!({
+        let mut result = refusal_result(&json!({
             "error": {
                 "code": "approval_required",
                 "category": "approvalRequired",
@@ -640,7 +640,16 @@ impl ApprovalService {
                 "message": message,
             },
             "approval": approval,
-        }))
+        }));
+        // An approval token is a credential, so a refusal that carries one is
+        // marked sensitive like any other result that returns a credential.
+        if token.is_some() {
+            result.meta = Some(MetaObject(Map::from_iter([(
+                crate::SENSITIVE_RESULT_META.to_owned(),
+                Value::Bool(true),
+            )])));
+        }
+        result
     }
 }
 

@@ -29,6 +29,8 @@ const HIDDEN_ARGUMENTS: &[&str] = &[
     "authorization_header",
     "aws_secret_access_key",
     "client_secret",
+    "mirror_password",
+    "mirror_token",
     "password",
     "remote_password",
     "secret",
@@ -156,10 +158,11 @@ impl GiteaMcp {
         })?;
         // A refusal sent nothing, and says which operation it was for.
         Ok(refusal.map(|mut result| {
-            let fields = Map::from_iter([(
+            let mut fields = result.meta.take().map(|meta| meta.0).unwrap_or_default();
+            fields.insert(
                 OUTCOME_META.to_string(),
                 crate::outcome_data(gitea_api::CallOutcome::NotSent),
-            )]);
+            );
             result.meta = Some(lanes::identity_meta(
                 operation,
                 lane,
