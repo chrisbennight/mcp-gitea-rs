@@ -323,8 +323,8 @@ fn access_token_schema() -> Value {
 }
 
 /// Read checked arguments, moving their strings rather than copying them.
-pub fn parse(arguments: &Value) -> Result<Arguments, &'static str> {
-    Arguments::deserialize(arguments)
+pub fn parse(arguments: Value) -> Result<Arguments, &'static str> {
+    serde_json::from_value(arguments)
         .map_err(|_| "arguments do not match the repository bootstrap schema")
 }
 
@@ -760,13 +760,14 @@ async fn apply_deferred_settings(
 /// Such a call needs a person's approval before anything is sent. Whether the
 /// repository exists is not read first, so the call is gated even if it turns
 /// out to create a new one. Creating a new public repository alone is not
-/// gated.
-pub fn may_make_existing_repository_public(arguments: &Arguments) -> bool {
-    matches!(arguments.if_exists, IfExists::Adopt)
+/// gated. It reads the schema-checked arguments before they are parsed, so
+/// only a gated call keeps a copy of them for the approval.
+pub fn may_make_existing_repository_public(arguments: &Value) -> bool {
+    arguments.get("if_exists").and_then(Value::as_str) == Some("adopt")
         && arguments
-            .settings
-            .as_ref()
-            .is_some_and(|settings| settings.get("private") == Some(&Value::Bool(false)))
+            .get("settings")
+            .and_then(|settings| settings.get("private"))
+            == Some(&Value::Bool(false))
 }
 
 fn archives(arguments: &Arguments) -> bool {
@@ -1671,7 +1672,7 @@ mod tests {
         });
         let check = || {
             validate_input(&declaration).expect("input");
-            let arguments = parse(&declaration).expect("parse");
+            let arguments = parse(declaration.clone()).expect("parse");
             validate(&arguments).expect("declaration");
         };
         let compiled = || crate::tests::COMPILATIONS_ON_THIS_THREAD.with(std::cell::Cell::get);
@@ -1717,7 +1718,7 @@ mod tests {
 
     #[test]
     fn declaration_validation_rejects_every_invalid_step_before_execution() {
-        let arguments = parse(&json!({
+        let arguments = parse(json!({
             "owner": "acme",
             "owner_kind": "organization",
             "repository": {"name": "widget", "private": true},
@@ -2611,7 +2612,7 @@ mod tests {
     }
 
     fn parsed(value: &Value) -> Arguments {
-        parse(value).expect("parse")
+        parse(value.clone()).expect("parse")
     }
 
     fn leak_json(value: &impl Serialize) -> &'static str {

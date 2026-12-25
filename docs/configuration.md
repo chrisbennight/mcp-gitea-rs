@@ -36,7 +36,7 @@ provider. No particular secret manager or gateway is required.
 | `GITEA_MCP_PACKAGE_SEND_TIMEOUT_SECONDS` | Time to send one package file to Gitea; default 1800, allowed 1–86400 |
 | `GITEA_MCP_HUMAN_APPROVAL_ENABLED` | `true` turns on human approval for dangerous calls; default `false`, which refuses every gated call |
 | `GITEA_MCP_APPROVAL_PUBLIC_URL` | Required when enabled: public approval origin, HTTPS unless loopback, with no path, query, or credentials |
-| `GITEA_MCP_APPROVAL_PROXY_BEARER` | Required when enabled: bearer the sign-in proxy adds on approval routes, at least 32 bytes and different from the ingress bearers |
+| `GITEA_MCP_APPROVAL_PROXY_BEARER` | Required when enabled: bearer the sign-in proxy adds on approval routes, at least 32 visible ASCII characters (no spaces or line breaks) and different from the ingress bearers |
 | `GITEA_MCP_APPROVAL_TRUSTED_PROXY_IPS` | Comma-separated exact IP addresses of the sign-in proxy; default `127.0.0.1,::1` |
 | `GITEA_MCP_APPROVAL_APPROVER_USERS` | Required when enabled: comma-separated Authentik usernames (printable ASCII) allowed to decide |
 | `GITEA_MCP_APPROVAL_DENIED_USERS` | Comma-separated usernames refused even if listed as approvers; default empty |

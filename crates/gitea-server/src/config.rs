@@ -472,6 +472,15 @@ fn parse_approval(
             &format!("must contain at least {MIN_APPROVAL_PROXY_BEARER_BYTES} bytes"),
         ));
     }
+    // The proxy sends the bearer in an HTTP header, which the page compares
+    // as visible ASCII, so a value with spaces, line breaks, or other
+    // characters could never match and would refuse every approver.
+    if !proxy_bearer.bytes().all(|byte| byte.is_ascii_graphic()) {
+        return Err(invalid(
+            PROXY_BEARER,
+            "must contain only visible ASCII characters",
+        ));
+    }
     if gateway_bearers.contains(&proxy_bearer.as_str()) {
         return Err(invalid(
             PROXY_BEARER,
@@ -994,6 +1003,14 @@ mod tests {
             ),
             ("GITEA_MCP_APPROVAL_PROXY_BEARER", None),
             ("GITEA_MCP_APPROVAL_PROXY_BEARER", Some("short")),
+            (
+                "GITEA_MCP_APPROVAL_PROXY_BEARER",
+                Some("approval-proxy-bearer-0123456789abcdef\n"),
+            ),
+            (
+                "GITEA_MCP_APPROVAL_PROXY_BEARER",
+                Some("approval-proxy-bearer-0123456789abcd\u{e9}f"),
+            ),
             (
                 "GITEA_MCP_APPROVAL_PROXY_BEARER",
                 Some("0123456789abcdef0123456789abcdef"),

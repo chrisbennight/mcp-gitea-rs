@@ -618,7 +618,10 @@ impl ApprovalService {
     ) -> CallToolResult {
         let mut approval = json!({ "reason": reason });
         if let Some(view) = view {
-            if matches!(view.state, ApprovalState::Pending | ApprovalState::Approved) {
+            // A mismatched call gets no link: the link is for another request.
+            if matches!(view.state, ApprovalState::Pending | ApprovalState::Approved)
+                && error != ApprovalError::RequestMismatch
+            {
                 approval["approvalUrl"] = Value::String(self.approval_url(&view.request_id));
             }
             approval["session"] = json!({

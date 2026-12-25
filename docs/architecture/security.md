@@ -107,7 +107,7 @@ values, and send nothing:
 | `denied` | An approver denied the request |
 | `expired` | The request was not decided, or the approval was not used, in time |
 | `consumed` | The single attempt was already admitted |
-| `requestMismatch` | The token belongs to another tool, other arguments, or another caller; it is not used up |
+| `requestMismatch` | The token belongs to another tool, other arguments, or another caller; it is not used up, and no link is returned |
 | `unknownSession` | The token is malformed, unknown, or was dropped after expiry or a restart |
 | `capacity` | Too many requests, or too much text in them, are being held; try again later |
 

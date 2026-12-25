@@ -771,6 +771,7 @@ async fn a_pending_token_sent_with_another_call_is_a_mismatch() {
     );
     assert_eq!(other["approval"]["reason"], "requestMismatch", "{other}");
     assert!(other["approval"].get("approvalToken").is_none(), "{other}");
+    assert!(other["approval"].get("approvalUrl").is_none(), "{other}");
     // The matching call still reports that the request is pending.
     let same = refusal(
         &mcp.invoke_tool(lane_call("orgDelete", &arguments, Some(&token)))

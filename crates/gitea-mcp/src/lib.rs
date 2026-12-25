@@ -821,7 +821,9 @@ impl GiteaMcp {
             .as_object_mut()
             .and_then(|fields| fields.remove("approval_token"))
             .and_then(|token| token.as_str().map(str::to_owned));
-        let arguments = bootstrap::parse(&instance)
+        let needs_approval = bootstrap::may_make_existing_repository_public(&instance);
+        let binding = needs_approval.then(|| instance.clone());
+        let arguments = bootstrap::parse(instance)
             .map_err(|message| McpError::invalid_params(message, None))?;
         bootstrap::validate(&arguments)
             .map_err(|message| McpError::invalid_params(message, None))?;
@@ -831,8 +833,8 @@ impl GiteaMcp {
         // Checked after every other check and before the first request, so an
         // approval is never needed part way through.
         if let Some(refusal) = self.bootstrap_approval(
-            bootstrap::may_make_existing_repository_public(&arguments),
-            &instance,
+            needs_approval,
+            &binding.unwrap_or_default(),
             approval_token.as_deref(),
         )? {
             return Ok(refusal);

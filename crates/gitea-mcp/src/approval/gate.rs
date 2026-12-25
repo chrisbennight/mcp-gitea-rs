@@ -200,7 +200,8 @@ impl GiteaMcp {
     }
 
     /// Gate one `repository_bootstrap` call. `needed` is true when the call
-    /// could make an existing repository public.
+    /// could make an existing repository public; `arguments` are its
+    /// arguments without the token, and are only read when `needed` is true.
     pub(crate) fn bootstrap_approval(
         &self,
         needed: bool,
