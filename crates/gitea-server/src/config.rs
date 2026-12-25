@@ -1,4 +1,4 @@
-use std::{env, fmt, path::PathBuf, time::Duration};
+use std::{env, fmt, net::IpAddr, path::PathBuf, time::Duration};
 
 use thiserror::Error;
 
@@ -24,6 +24,14 @@ const DEFAULT_PACKAGE_MAX_PENDING: usize = 4;
 const MAX_PACKAGE_MAX_PENDING: usize = 64;
 const DEFAULT_PACKAGE_TIMEOUT_SECONDS: u64 = 1800;
 const MAX_PACKAGE_TIMEOUT_SECONDS: u64 = 24 * 60 * 60;
+const MIN_APPROVAL_PROXY_BEARER_BYTES: usize = 32;
+const DEFAULT_APPROVAL_TRUSTED_PROXY_IPS: &str = "127.0.0.1,::1";
+const DEFAULT_APPROVAL_PENDING_TTL_SECONDS: u64 = 900;
+const DEFAULT_APPROVAL_ONCE_TTL_SECONDS: u64 = 300;
+const MAX_APPROVAL_PENDING_TTL_SECONDS: u64 = 86_400;
+const MAX_APPROVAL_ONCE_TTL_SECONDS: u64 = 3_600;
+const MAX_APPROVAL_USER_BYTES: usize = 150;
+const MAX_APPROVAL_LIST_ENTRIES: usize = 64;
 
 #[derive(Clone)]
 pub struct TokenCredentials {
@@ -56,7 +64,41 @@ pub struct Settings {
     pub package_uploads: PackageUploadSettings,
     pub identity: Option<crate::identity::IdentityVerifier>,
     pub authentik: Option<crate::identity::AuthentikVerifier>,
+    /// Present only when human approval is enabled; gated calls are refused
+    /// without it.
+    pub approval: Option<ApprovalSettings>,
     pub log_level: String,
+}
+
+/// Operator settings for the human approval page behind the sign-in proxy.
+#[derive(Clone)]
+pub struct ApprovalSettings {
+    /// Public approval origin, without path, query, or credentials.
+    pub public_url: url::Url,
+    /// Credential the sign-in proxy adds on approval routes; never an MCP
+    /// credential.
+    pub proxy_bearer: String,
+    /// Exact socket peer addresses allowed to assert an approver's identity.
+    pub trusted_proxy_ips: Vec<IpAddr>,
+    pub approver_users: Vec<String>,
+    pub denied_users: Vec<String>,
+    pub pending_ttl: Duration,
+    pub once_ttl: Duration,
+}
+
+impl fmt::Debug for ApprovalSettings {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ApprovalSettings")
+            .field("public_url", &self.public_url.as_str())
+            .field("proxy_bearer", &"[REDACTED]")
+            .field("trusted_proxy_ips", &self.trusted_proxy_ips)
+            .field("approver_users", &self.approver_users)
+            .field("denied_users", &self.denied_users)
+            .field("pending_ttl", &self.pending_ttl)
+            .field("once_ttl", &self.once_ttl)
+            .finish()
+    }
 }
 
 impl fmt::Debug for Settings {
@@ -92,6 +134,7 @@ impl fmt::Debug for Settings {
                 &self.file_public_origin.is_some(),
             )
             .field("package_uploads", &self.package_uploads)
+            .field("approval", &self.approval)
             .field("log_level", &self.log_level)
             .finish()
     }
@@ -301,7 +344,15 @@ impl Settings {
                 message: "package uploads also need GITEA_MCP_FILE_PUBLIC_ORIGIN".to_string(),
             });
         }
+        let approval = parse_approval(
+            &[
+                gateway_bearer_current.as_str(),
+                gateway_bearer_previous.as_deref().unwrap_or_default(),
+            ],
+            |name| Ok(optional(name)),
+        )?;
         Ok(Self {
+            approval,
             identity: identity_from_env()?,
             authentik: authentik_from_env()?,
             upstream_url,
@@ -382,6 +433,208 @@ fn authentik_from_values(
                 .to_string(),
         }),
     }
+}
+
+/// Read the human approval settings. Approval is off unless
+/// `GITEA_MCP_HUMAN_APPROVAL_ENABLED` is `true`; an enabled configuration that
+/// is incomplete or invalid is a startup error.
+fn parse_approval(
+    gateway_bearers: &[&str],
+    lookup: impl Fn(&'static str) -> Result<Option<String>, SettingsError>,
+) -> Result<Option<ApprovalSettings>, SettingsError> {
+    const ENABLED: &str = "GITEA_MCP_HUMAN_APPROVAL_ENABLED";
+    const PUBLIC_URL: &str = "GITEA_MCP_APPROVAL_PUBLIC_URL";
+    const PROXY_BEARER: &str = "GITEA_MCP_APPROVAL_PROXY_BEARER";
+    const APPROVERS: &str = "GITEA_MCP_APPROVAL_APPROVER_USERS";
+    const DENIED: &str = "GITEA_MCP_APPROVAL_DENIED_USERS";
+    let invalid = |name: &'static str, message: &str| SettingsError::Invalid {
+        name,
+        message: message.to_string(),
+    };
+    let enabled = match lookup(ENABLED)? {
+        None => false,
+        Some(raw) => raw
+            .parse::<bool>()
+            .map_err(|_| invalid(ENABLED, "must be true or false"))?,
+    };
+    if !enabled {
+        return Ok(None);
+    }
+    let public_url = parse_approval_public_url(
+        &lookup(PUBLIC_URL)?
+            .ok_or_else(|| invalid(PUBLIC_URL, "is required when human approval is enabled"))?,
+    )?;
+    let proxy_bearer = lookup(PROXY_BEARER)?
+        .ok_or_else(|| invalid(PROXY_BEARER, "is required when human approval is enabled"))?;
+    if proxy_bearer.len() < MIN_APPROVAL_PROXY_BEARER_BYTES {
+        return Err(invalid(
+            PROXY_BEARER,
+            &format!("must contain at least {MIN_APPROVAL_PROXY_BEARER_BYTES} bytes"),
+        ));
+    }
+    // The proxy sends the bearer in an HTTP header, which the page compares
+    // as visible ASCII, so a value with spaces, line breaks, or other
+    // characters could never match and would refuse every approver.
+    if !proxy_bearer.bytes().all(|byte| byte.is_ascii_graphic()) {
+        return Err(invalid(
+            PROXY_BEARER,
+            "must contain only visible ASCII characters",
+        ));
+    }
+    if gateway_bearers.contains(&proxy_bearer.as_str()) {
+        return Err(invalid(
+            PROXY_BEARER,
+            "must differ from the ingress bearers",
+        ));
+    }
+    let trusted_proxy_ips = parse_trusted_proxy_ips(
+        &lookup("GITEA_MCP_APPROVAL_TRUSTED_PROXY_IPS")?
+            .unwrap_or_else(|| DEFAULT_APPROVAL_TRUSTED_PROXY_IPS.to_string()),
+    )?;
+    let approver_users = parse_user_list(APPROVERS, lookup(APPROVERS)?)?;
+    if approver_users.is_empty() {
+        return Err(invalid(
+            APPROVERS,
+            "must name at least one approver when human approval is enabled",
+        ));
+    }
+    let denied_users = parse_user_list(DENIED, lookup(DENIED)?)?;
+    if approver_users
+        .iter()
+        .all(|approver| denied_users.contains(approver))
+    {
+        return Err(invalid(
+            DENIED,
+            "denies every approver; at least one approver must be able to decide",
+        ));
+    }
+    let pending_ttl = parse_ttl(
+        "GITEA_MCP_APPROVAL_PENDING_TTL_SECONDS",
+        lookup("GITEA_MCP_APPROVAL_PENDING_TTL_SECONDS")?,
+        DEFAULT_APPROVAL_PENDING_TTL_SECONDS,
+        MAX_APPROVAL_PENDING_TTL_SECONDS,
+    )?;
+    let once_ttl = parse_ttl(
+        "GITEA_MCP_APPROVAL_ONCE_TTL_SECONDS",
+        lookup("GITEA_MCP_APPROVAL_ONCE_TTL_SECONDS")?,
+        DEFAULT_APPROVAL_ONCE_TTL_SECONDS,
+        MAX_APPROVAL_ONCE_TTL_SECONDS,
+    )?;
+    Ok(Some(ApprovalSettings {
+        public_url,
+        proxy_bearer,
+        trusted_proxy_ips,
+        approver_users,
+        denied_users,
+        pending_ttl,
+        once_ttl,
+    }))
+}
+
+fn parse_approval_public_url(raw: &str) -> Result<url::Url, SettingsError> {
+    const NAME: &str = "GITEA_MCP_APPROVAL_PUBLIC_URL";
+    let origin = gitea_mcp::files::validate_public_origin(raw).map_err(|message| {
+        SettingsError::Invalid {
+            name: NAME,
+            message,
+        }
+    })?;
+    let url = url::Url::parse(&origin).map_err(|_| SettingsError::Invalid {
+        name: NAME,
+        message: "must be a bare HTTP(S) origin".to_string(),
+    })?;
+    // Loopback HTTP is accepted for local testing; every other origin must
+    // use HTTPS.
+    let loopback = match url.host() {
+        Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(address)) => address.is_loopback(),
+        Some(url::Host::Ipv6(address)) => address.is_loopback(),
+        None => false,
+    };
+    if url.scheme() == "http" && !loopback {
+        return Err(SettingsError::Invalid {
+            name: NAME,
+            message: "must use HTTPS unless the host is loopback".to_string(),
+        });
+    }
+    Ok(url)
+}
+
+fn parse_trusted_proxy_ips(raw: &str) -> Result<Vec<IpAddr>, SettingsError> {
+    const NAME: &str = "GITEA_MCP_APPROVAL_TRUSTED_PROXY_IPS";
+    let addresses = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| {
+            entry
+                .parse::<IpAddr>()
+                .map(|address| address.to_canonical())
+                .map_err(|_| SettingsError::Invalid {
+                    name: NAME,
+                    message: "entries must be exact IP addresses".to_string(),
+                })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if addresses.is_empty() || addresses.len() > MAX_APPROVAL_LIST_ENTRIES {
+        return Err(SettingsError::Invalid {
+            name: NAME,
+            message: format!("must contain between 1 and {MAX_APPROVAL_LIST_ENTRIES} addresses"),
+        });
+    }
+    Ok(addresses)
+}
+
+fn parse_user_list(name: &'static str, raw: Option<String>) -> Result<Vec<String>, SettingsError> {
+    let users = raw
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(ToOwned::to_owned)
+        .collect::<Vec<_>>();
+    if users.len() > MAX_APPROVAL_LIST_ENTRIES
+        || users.iter().any(|user| {
+            // The proxy sends the username as an HTTP header, which is
+            // compared as visible ASCII; a name outside that range could never
+            // match.
+            user.len() > MAX_APPROVAL_USER_BYTES
+                || !user
+                    .bytes()
+                    .all(|byte| byte.is_ascii_graphic() || byte == b' ')
+        })
+    {
+        return Err(SettingsError::Invalid {
+            name,
+            message: format!(
+                "must list at most {MAX_APPROVAL_LIST_ENTRIES} printable ASCII usernames of at \
+                 most {MAX_APPROVAL_USER_BYTES} bytes"
+            ),
+        });
+    }
+    Ok(users)
+}
+
+fn parse_ttl(
+    name: &'static str,
+    raw: Option<String>,
+    default: u64,
+    max: u64,
+) -> Result<Duration, SettingsError> {
+    let seconds = match raw {
+        None => default,
+        Some(raw) => raw.parse::<u64>().map_err(|_| SettingsError::Invalid {
+            name,
+            message: format!("must be a whole number of seconds from 1 to {max}"),
+        })?,
+    };
+    if !(1..=max).contains(&seconds) {
+        return Err(SettingsError::Invalid {
+            name,
+            message: format!("must be between 1 and {max} seconds"),
+        });
+    }
+    Ok(Duration::from_secs(seconds))
 }
 
 fn optional(name: &str) -> Option<String> {
@@ -652,6 +905,13 @@ mod tests {
             package_uploads: PackageUploadSettings::default(),
             identity: None,
             authentik: None,
+            approval: parse_approval(&[], |name| {
+                Ok(approval_values()
+                    .iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| (*value).to_string()))
+            })
+            .unwrap(),
             log_level: "info".to_string(),
         };
 
@@ -660,5 +920,118 @@ mod tests {
         assert!(!diagnostic.contains("visible-token-user"));
         assert!(!diagnostic.contains("visible-token-password"));
         assert!(diagnostic.contains("gateway_bearer_previous_configured: true"));
+        assert!(diagnostic.contains("approver_users"));
+        assert!(!diagnostic.contains(APPROVAL_PROXY_BEARER));
+    }
+
+    const APPROVAL_PROXY_BEARER: &str = "approval-proxy-bearer-0123456789abcdef";
+
+    fn approval_values() -> Vec<(&'static str, &'static str)> {
+        vec![
+            ("GITEA_MCP_HUMAN_APPROVAL_ENABLED", "true"),
+            (
+                "GITEA_MCP_APPROVAL_PUBLIC_URL",
+                "https://approvals.example.test",
+            ),
+            ("GITEA_MCP_APPROVAL_PROXY_BEARER", APPROVAL_PROXY_BEARER),
+            ("GITEA_MCP_APPROVAL_APPROVER_USERS", "alice, carol"),
+        ]
+    }
+
+    fn approval_with(
+        changes: &[(&'static str, Option<&'static str>)],
+    ) -> Result<Option<ApprovalSettings>, SettingsError> {
+        let mut values = approval_values();
+        for (name, value) in changes {
+            values.retain(|(key, _)| key != name);
+            if let Some(value) = value {
+                values.push((name, value));
+            }
+        }
+        parse_approval(&["0123456789abcdef0123456789abcdef"], move |name| {
+            Ok(values
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| (*value).to_string()))
+        })
+    }
+
+    #[test]
+    fn approval_is_off_unless_enabled_and_complete_when_enabled() {
+        assert!(
+            approval_with(&[("GITEA_MCP_HUMAN_APPROVAL_ENABLED", None)])
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            approval_with(&[("GITEA_MCP_HUMAN_APPROVAL_ENABLED", Some("false"))])
+                .unwrap()
+                .is_none()
+        );
+        let settings = approval_with(&[]).unwrap().expect("enabled");
+        assert_eq!(
+            settings.public_url.as_str(),
+            "https://approvals.example.test/"
+        );
+        assert_eq!(settings.approver_users, ["alice", "carol"]);
+        assert_eq!(
+            settings.trusted_proxy_ips,
+            [
+                "127.0.0.1".parse::<IpAddr>().unwrap(),
+                "::1".parse::<IpAddr>().unwrap()
+            ]
+        );
+        assert_eq!(settings.pending_ttl, Duration::from_mins(15));
+        assert_eq!(settings.once_ttl, Duration::from_mins(5));
+        assert!(
+            approval_with(&[(
+                "GITEA_MCP_APPROVAL_PUBLIC_URL",
+                Some("http://127.0.0.1:8000")
+            )])
+            .is_ok()
+        );
+        for (name, value) in [
+            ("GITEA_MCP_HUMAN_APPROVAL_ENABLED", Some("yes")),
+            ("GITEA_MCP_APPROVAL_PUBLIC_URL", None),
+            (
+                "GITEA_MCP_APPROVAL_PUBLIC_URL",
+                Some("http://approvals.example.test"),
+            ),
+            (
+                "GITEA_MCP_APPROVAL_PUBLIC_URL",
+                Some("https://approvals.example.test/path"),
+            ),
+            ("GITEA_MCP_APPROVAL_PROXY_BEARER", None),
+            ("GITEA_MCP_APPROVAL_PROXY_BEARER", Some("short")),
+            (
+                "GITEA_MCP_APPROVAL_PROXY_BEARER",
+                Some("approval-proxy-bearer-0123456789abcdef\n"),
+            ),
+            (
+                "GITEA_MCP_APPROVAL_PROXY_BEARER",
+                Some("approval-proxy-bearer-0123456789abcd\u{e9}f"),
+            ),
+            (
+                "GITEA_MCP_APPROVAL_PROXY_BEARER",
+                Some("0123456789abcdef0123456789abcdef"),
+            ),
+            ("GITEA_MCP_APPROVAL_TRUSTED_PROXY_IPS", Some("10.0.0.0/8")),
+            ("GITEA_MCP_APPROVAL_TRUSTED_PROXY_IPS", Some(" , ")),
+            ("GITEA_MCP_APPROVAL_APPROVER_USERS", None),
+            ("GITEA_MCP_APPROVAL_APPROVER_USERS", Some("caf\u{e9}")),
+            ("GITEA_MCP_APPROVAL_DENIED_USERS", Some("alice,carol")),
+            ("GITEA_MCP_APPROVAL_PENDING_TTL_SECONDS", Some("0")),
+            ("GITEA_MCP_APPROVAL_PENDING_TTL_SECONDS", Some("86401")),
+            ("GITEA_MCP_APPROVAL_ONCE_TTL_SECONDS", Some("3601")),
+            ("GITEA_MCP_APPROVAL_ONCE_TTL_SECONDS", Some("soon")),
+        ] {
+            let error = approval_with(&[(name, value)]).unwrap_err();
+            // Errors name the setting but never quote a bearer.
+            assert!(!error.to_string().contains("0123456789abcdef"), "{error}");
+            assert!(
+                !error.to_string().contains(APPROVAL_PROXY_BEARER),
+                "{error}"
+            );
+        }
     }
 }

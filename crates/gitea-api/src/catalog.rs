@@ -51,6 +51,22 @@ pub struct OperationSpec {
     /// The specification's own deprecation flag. Deprecated operations stay
     /// dispatchable but are not published as tools or served by discovery.
     pub deprecated: Deprecation,
+    /// Whether a named person must approve calls of this operation before
+    /// they are sent. Absent for the operations that never need approval.
+    #[serde(default)]
+    pub human_approval: Option<HumanApproval>,
+}
+
+/// When an operation needs a person's approval, from the reviewed lists in
+/// the generator.
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HumanApproval {
+    /// Every call.
+    Always,
+    /// Only calls whose arguments ask for something dangerous; the server's
+    /// code decides which.
+    Conditional,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]

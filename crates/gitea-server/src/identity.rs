@@ -883,6 +883,7 @@ mod tests {
             package_uploads: crate::config::PackageUploadSettings::default(),
             identity: Some(identity),
             authentik: Some(authentik),
+            approval: None,
             log_level: "info".into(),
         };
         let client = Arc::new(
@@ -891,13 +892,9 @@ mod tests {
         let files =
             gitea_mcp::files::FilePlane::new("http://127.0.0.1", Duration::from_secs(30)).unwrap();
         let cancel = CancellationToken::new();
-        let (origin, server_task) = serve(crate::server::router(
-            &settings,
-            client,
-            None,
-            Some(files),
-            &cancel,
-        ))
+        let (origin, server_task) = serve(
+            crate::server::router(&settings, client, None, Some(files), &cancel).expect("router"),
+        )
         .await;
         let rpc = Rpc {
             client: reqwest::Client::builder()

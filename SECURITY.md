@@ -14,7 +14,9 @@ permissions or replace gateway authorization.
 Every `/mcp` request requires the configured ingress bearer. Possessing it
 permits use of the configured upstream accounts; operation annotations and lane
 routing are not per-user authorization. Use an external gateway for additional
-identity, policy, approval, and audit.
+identity, policy, and audit. The server itself requires a named person's
+approval, on a page behind a sign-in proxy, for a short list of dangerous Gitea
+calls; see [human approval](docs/architecture/security.md#human-approval).
 
 Ordinary calls use a service PAT; token lifecycle uses separate account
 credentials. Upload URLs use short-lived single-use credentials. Keep both

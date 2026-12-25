@@ -312,17 +312,10 @@ impl TokenLifecycleClient {
         username: &str,
         selector: &AccessTokenSelector,
     ) -> Result<(), ApiError> {
+        validate_selector(selector)?;
         let token = match selector {
-            AccessTokenSelector::Id(id) if *id > 0 => id.to_string(),
-            AccessTokenSelector::Id(_) => {
-                return Err(ApiError::InvalidAccessTokenInput(
-                    "token identifier must be positive",
-                ));
-            }
-            AccessTokenSelector::Name(name) => {
-                validate_token_name(name)?;
-                name.clone()
-            }
+            AccessTokenSelector::Id(id) => id.to_string(),
+            AccessTokenSelector::Name(name) => name.clone(),
         };
         let url = self.user_url(username, &["tokens", &token])?;
         let response = self
@@ -498,6 +491,23 @@ pub fn validate_target_username(username: &str) -> Result<(), ApiError> {
         return Err(ApiError::InvalidAccessTokenInput("username is invalid"));
     }
     Ok(())
+}
+
+/// Check a token selector the way a revoke request does, without sending
+/// anything: an identifier must be positive and a name must be a valid token
+/// name.
+///
+/// # Errors
+///
+/// Returns [`ApiError::InvalidAccessTokenInput`] for an invalid selector.
+pub fn validate_selector(selector: &AccessTokenSelector) -> Result<(), ApiError> {
+    match selector {
+        AccessTokenSelector::Id(id) if *id > 0 => Ok(()),
+        AccessTokenSelector::Id(_) => Err(ApiError::InvalidAccessTokenInput(
+            "token identifier must be positive",
+        )),
+        AccessTokenSelector::Name(name) => validate_token_name(name),
+    }
 }
 
 fn validate_token_name(name: &str) -> Result<(), ApiError> {

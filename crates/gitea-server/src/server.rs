@@ -14,6 +14,7 @@ use futures_util::StreamExt as _;
 use gitea_api::{GiteaClient, TokenLifecycleClient};
 use gitea_mcp::{
     GiteaMcp,
+    approval::{ApprovalLimits, ApprovalService},
     files::{FileError, FilePlane, MAX_SECRET_BYTES, TRANSFER_CREDENTIAL_HEADER, UploadKind},
 };
 use rmcp::transport::streamable_http_server::{
@@ -24,7 +25,7 @@ use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::{auth::BearerLayer, config::Settings};
+use crate::{approval_page::ApprovalSite, auth::BearerLayer, config::Settings};
 
 #[derive(Clone, Serialize)]
 struct Health {
@@ -81,15 +82,31 @@ impl Drop for ZeroizingUploadBody {
     }
 }
 
+/// Build the HTTP routes.
+///
+/// # Errors
+///
+/// Fails when human approval is enabled and the approval page cannot get
+/// random bytes for its anti-forgery tokens.
 pub fn router(
     settings: &Settings,
     client: Arc<GiteaClient>,
     token_client: impl Into<Option<Arc<TokenLifecycleClient>>>,
     files: Option<Arc<FilePlane>>,
     cancellation: &CancellationToken,
-) -> Router {
+) -> anyhow::Result<Router> {
+    let approval = settings.approval.as_ref().map(|approval| {
+        Arc::new(ApprovalService::new(
+            &approval.public_url,
+            ApprovalLimits {
+                pending_ttl: approval.pending_ttl,
+                once_ttl: approval.once_ttl,
+            },
+        ))
+    });
     let mcp = GiteaMcp::new(client, token_client)
         .with_files(files.clone())
+        .with_approval(approval.clone())
         .with_execution_limit(settings.max_concurrent_requests);
     let service = StreamableHttpService::new(
         move || Ok(mcp.new_session()),
@@ -128,7 +145,12 @@ pub fn router(
                 .with_state(upload_state),
         );
     }
-    router
+    if let (Some(service), Some(approval)) = (approval, settings.approval.as_ref()) {
+        let site = ApprovalSite::new(service, approval)
+            .map_err(|_| anyhow::anyhow!("the approval page could not get random bytes"))?;
+        router = router.merge(site.router());
+    }
+    Ok(router)
 }
 
 async fn receive_file(
@@ -459,6 +481,7 @@ mod tests {
             package_uploads: crate::config::PackageUploadSettings::default(),
             identity: None,
             authentik: None,
+            approval: None,
             log_level: "info".to_string(),
         }
     }
@@ -488,6 +511,7 @@ mod tests {
             None,
             &CancellationToken::new(),
         )
+        .expect("router")
     }
 
     fn test_app_with_files(settings: &Settings, files: Arc<FilePlane>) -> Router {
@@ -515,6 +539,7 @@ mod tests {
             Some(files),
             &CancellationToken::new(),
         )
+        .expect("router")
     }
 
     fn authenticated_request() -> Request<Body> {
