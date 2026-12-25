@@ -303,7 +303,13 @@ impl GiteaMcp {
 /// field by field, so each value is short enough to read; any other value is
 /// shown as compact JSON.
 fn argument_lines(label: &str, value: &Value, lines: &mut Vec<SummaryLine>) {
-    if hidden(label, value) && !value.is_null() {
+    field_lines(label, label, value, lines);
+}
+
+/// [`argument_lines`] for one field: `label` is its path as shown and `name`
+/// its own key, which may itself contain dots.
+fn field_lines(label: &str, name: &str, value: &Value, lines: &mut Vec<SummaryLine>) {
+    if hidden(label, name, value) && !value.is_null() {
         let shown = match value {
             Value::String(text) => {
                 format!("(hidden credential, {} characters)", text.chars().count())
@@ -316,26 +322,25 @@ fn argument_lines(label: &str, value: &Value, lines: &mut Vec<SummaryLine>) {
     match value {
         Value::Object(fields) if !fields.is_empty() => {
             for (field, value) in fields {
-                argument_lines(&format!("{label}.{field}"), value, lines);
+                field_lines(&format!("{label}.{field}"), field, value, lines);
             }
         }
         Value::Array(items) if items.iter().any(Value::is_object) => {
             for (index, item) in items.iter().enumerate() {
-                argument_lines(&format!("{label}[{index}]"), item, lines);
+                field_lines(&format!("{label}[{index}]"), name, item, lines);
             }
         }
         _ => lines.push(SummaryLine::new(label, value.to_string())),
     }
 }
 
-/// Whether the argument at `label` holds a credential: a field named like
-/// one, a text field whose name looks like a credential by the rule used to
-/// redact Gitea's error messages (such as a webhook's free-form `bot_token`
-/// setting), or the value of a secret that `repository_bootstrap` stores.
-/// A field named `data` is a credential only under `actions_secrets`, so
-/// Actions variables stay visible.
-fn hidden(label: &str, value: &Value) -> bool {
-    let name = label.rsplit('.').next().unwrap_or(label);
+/// Whether the field `name` at `label` holds a credential: a field named like
+/// one, a text field whose whole name looks like a credential by the rule used
+/// to redact Gitea's error messages (such as a webhook's free-form `bot_token`
+/// setting), or the value of a secret that `repository_bootstrap` stores. A
+/// field named `data` is a credential only under `actions_secrets`, so Actions
+/// variables stay visible.
+fn hidden(label: &str, name: &str, value: &Value) -> bool {
     HIDDEN_ARGUMENTS.contains(&name)
         || (value.is_string() && name != "data" && gitea_api::is_sensitive_name(name))
         || (label.starts_with("actions_secrets[") && name == "data")

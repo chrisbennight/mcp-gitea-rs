@@ -814,7 +814,12 @@ async fn the_page_summary_hides_credential_named_hook_settings() {
     let bot_token = "synthetic-telegram-bot-token";
     let arguments = json!({"body": {
         "type": "telegram",
-        "config": {"bot_token": bot_token, "chat_id": "42", "content_type": "json"},
+        "config": {
+            "bot_token": bot_token,
+            "token.for.relay": bot_token,
+            "chat_id": "42",
+            "content_type": "json",
+        },
         "active": true,
     }});
     let result = mcp
@@ -830,6 +835,13 @@ async fn the_page_summary_hides_credential_named_hook_settings() {
         summary
             .iter()
             .any(|line| line.label == "body.config.bot_token"
+                && line.value == "(hidden credential, 28 characters)")
+    );
+    // The whole key decides, even when it contains dots.
+    assert!(
+        summary
+            .iter()
+            .any(|line| line.label == "body.config.token.for.relay"
                 && line.value == "(hidden credential, 28 characters)")
     );
     // Settings that are not credentials, and plain flags, stay visible.

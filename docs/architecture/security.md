@@ -108,7 +108,7 @@ values, and send nothing:
 | `expired` | The request was not decided, or the approval was not used, in time |
 | `consumed` | The single attempt was already admitted |
 | `requestMismatch` | The token belongs to another tool, other arguments, or another caller; it is not used up, and no link is returned |
-| `unknownSession` | The token is malformed, unknown, or was dropped after expiry or a restart |
+| `unknownSession` | The token is malformed, unknown, or was dropped after expiry or a restart. A token that is not 43 characters long is refused earlier, as an invalid argument |
 | `capacity` | Too many requests, or too much text in them, are being held; try again later |
 
 For every reason except `pending`, call again without `approval_token` to start
