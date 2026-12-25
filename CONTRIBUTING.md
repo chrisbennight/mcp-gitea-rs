@@ -31,6 +31,7 @@ For upstream behavior changes, also run the disposable integration suites:
 ```sh
 bash scripts/test_token_scope.sh
 bash scripts/test_bootstrap.sh
+bash scripts/test_actions_cancel.sh
 ```
 
 Tests must never target a production Gitea instance. Behavior changes need a
