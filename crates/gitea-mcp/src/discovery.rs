@@ -465,6 +465,7 @@ fn build_description(spec: &OperationSpec, detail: DetailLevel) -> Value {
         .as_deref()
         .into_iter()
         .chain(crate::lanes::force_push_rule(spec))
+        .chain(crate::approval::gate::describe_rule(spec))
         .collect();
     if !guidance.is_empty() {
         result.insert("guidance".to_string(), json!(guidance.join(" ")));

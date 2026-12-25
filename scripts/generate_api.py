@@ -525,6 +525,64 @@ SCHEMA_KEYS = {
     "uniqueItems",
 }
 
+# ---------------------------------------------------------------------------
+# Human approval. A named person must approve each call of these operations on
+# the server's approval page before it is sent to Gitea. This list is reviewed:
+# add an operation only when one mistaken call can cause severe damage that is
+# hard to undo. Routine deletes of issues, branches, labels, secrets and hooks
+# stay ungated. Risk classes are separate and do not change here.
+HUMAN_APPROVAL_OPERATIONS = {
+    # Deletes the token this server itself uses, which disables the server.
+    "deleteCurrentToken",
+    # Deletes every repository in an organization.
+    "orgDeleteRepos",
+    # Lets a fork's pull request run its code on the runners.
+    "approveWorkflowRun",
+    # Deletes a repository, an organization, an account, or files on disk.
+    "repoDelete",
+    "orgDelete",
+    "adminDeleteUser",
+    "adminDeleteUnadoptedRepository",
+    # Hands a repository to another owner.
+    "repoTransfer",
+    "acceptRepoTransfer",
+    # Sends events from every repository on the site to an outside address.
+    "adminCreateHook",
+    "adminEditHook",
+    # Removes the rules that protect a branch.
+    "repoDeleteBranchProtection",
+}
+#: Operations that need approval only when their arguments ask for it. The
+#: server's code decides which calls: a repository or organization edit that
+#: makes it public, and a user edit that grants site administrator rights.
+CONDITIONAL_HUMAN_APPROVAL_OPERATIONS = {
+    "adminEditUser",
+    "orgEdit",
+    "repoEdit",
+}
+
+
+def human_approval(operation_id: str) -> str | None:
+    """The catalog's human_approval value for one operation, if any."""
+    if operation_id in HUMAN_APPROVAL_OPERATIONS:
+        return "always"
+    if operation_id in CONDITIONAL_HUMAN_APPROVAL_OPERATIONS:
+        return "conditional"
+    return None
+
+
+def check_human_approval_lists(operation_ids: set[str]) -> None:
+    both = HUMAN_APPROVAL_OPERATIONS & CONDITIONAL_HUMAN_APPROVAL_OPERATIONS
+    if both:
+        raise ValueError(f"operations listed as both always and conditional: {sorted(both)}")
+    unknown = (
+        HUMAN_APPROVAL_OPERATIONS | CONDITIONAL_HUMAN_APPROVAL_OPERATIONS
+    ) - operation_ids
+    if unknown:
+        raise ValueError(f"human approval names unknown operations: {sorted(unknown)}")
+# End of human approval.
+# ---------------------------------------------------------------------------
+
 
 def snake_case(value: str) -> str:
     first = re.sub(r"(.)([A-Z][a-z]+)", r"\1_\2", value)
@@ -955,6 +1013,8 @@ def generate(source_bytes: bytes, source_name: str | None = None) -> dict[str, A
             }
             if guidance := CURATED_AGENT_GUIDANCE.get(operation_id):
                 record["agent_guidance"] = guidance
+            if approval := human_approval(operation_id):
+                record["human_approval"] = approval
             operations.append(record)
             if not exposed:
                 entry = {
@@ -994,6 +1054,7 @@ def generate(source_bytes: bytes, source_name: str | None = None) -> dict[str, A
     if missing := classified_ids - operation_ids:
         raise ValueError(f"classified operations are absent from the spec: {missing}")
     check_risk_lists(operation_ids)
+    check_human_approval_lists(operation_ids)
     return {
         "schema_version": 2,
         "gitea_version": version,

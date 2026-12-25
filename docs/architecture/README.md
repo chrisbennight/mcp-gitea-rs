@@ -8,9 +8,10 @@ accounts.
 
 - `gitea-api`: HTTP calls to Gitea, credentials, response models, and the
   operation catalog generated from Gitea's OpenAPI document.
-- `gitea-mcp`: MCP tools, argument checks, and result handling.
+- `gitea-mcp`: MCP tools, argument checks, result handling, and the human
+  approval check for dangerous calls.
 - `gitea-server`: configuration, the bearer check, the HTTP transport, the
-  health endpoint, and file transfers.
+  health endpoint, file transfers, and the human approval page.
 
 ## Documents
 
@@ -18,8 +19,8 @@ accounts.
   called, and how bad arguments are reported.
 - [Limits](limits.md): concurrency, response size, stored results, package
   uploads, and caches.
-- [Security](security.md): access, credentials, secret and package uploads,
-  and logging.
+- [Security](security.md): access, human approval, credentials, secret and
+  package uploads, and logging.
 
 ## Scope
 

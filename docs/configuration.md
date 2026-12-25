@@ -34,6 +34,14 @@ provider. No particular secret manager or gateway is required.
 | `GITEA_MCP_PACKAGE_MAX_DISK_BYTES` | Total declared size of pending package uploads; default twice the largest file (at most 2^53 - 1), at least the largest file |
 | `GITEA_MCP_PACKAGE_RECEIVE_TIMEOUT_SECONDS` | Time to receive one package file; default 1800, allowed 1–86400 |
 | `GITEA_MCP_PACKAGE_SEND_TIMEOUT_SECONDS` | Time to send one package file to Gitea; default 1800, allowed 1–86400 |
+| `GITEA_MCP_HUMAN_APPROVAL_ENABLED` | `true` turns on human approval for dangerous calls; default `false`, which refuses every gated call |
+| `GITEA_MCP_APPROVAL_PUBLIC_URL` | Required when enabled: public approval origin, HTTPS unless loopback, with no path, query, or credentials |
+| `GITEA_MCP_APPROVAL_PROXY_BEARER` | Required when enabled: bearer the sign-in proxy adds on approval routes, at least 32 bytes and different from the ingress bearers |
+| `GITEA_MCP_APPROVAL_TRUSTED_PROXY_IPS` | Comma-separated exact IP addresses of the sign-in proxy; default `127.0.0.1,::1` |
+| `GITEA_MCP_APPROVAL_APPROVER_USERS` | Required when enabled: comma-separated Authentik usernames (printable ASCII) allowed to decide |
+| `GITEA_MCP_APPROVAL_DENIED_USERS` | Comma-separated usernames refused even if listed as approvers; default empty |
+| `GITEA_MCP_APPROVAL_PENDING_TTL_SECONDS` | Time to decide a request; default 900, allowed 1–86400 |
+| `GITEA_MCP_APPROVAL_ONCE_TTL_SECONDS` | Time to use an approval; default 300, allowed 1–3600 |
 | `GITEA_MCP_LOG_LEVEL` | Verbosity filter for reviewed service diagnostics, default `info`; dependency payload events remain disabled |
 
 The ingress bearer variable retains its historical `GATEWAY` name for
@@ -81,6 +89,17 @@ published set stops verifying within 60 seconds, or within 5 minutes while the
 key service is unreachable.
 The retained-store registry holds at most 256 identities and reclaims idle,
 empty stores. Payloads retain the shared 64 MiB limit and 15-minute expiry.
+
+## Human approval
+
+A few dangerous Gitea calls need a named person's approval on a page this server
+serves at `/approval`; see [human approval](architecture/security.md#human-approval)
+for the list, the flow, and what the sign-in proxy must do. Without
+`GITEA_MCP_HUMAN_APPROVAL_ENABLED=true` those calls are refused and nothing is
+sent. Startup refuses an enabled configuration that is incomplete or invalid,
+including one whose denied list covers every approver. The page shares the MCP
+listener and port; route only the approval host's `/approval` paths to it
+through the sign-in proxy. Approval state is in memory, so run one replica.
 
 Use HTTPS for remote credential transport. Plain HTTP is appropriate only on a
 trusted local/private transport boundary. The HTTP listener itself does not

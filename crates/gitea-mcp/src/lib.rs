@@ -22,6 +22,7 @@ use rmcp::{
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
+pub mod approval;
 mod bootstrap;
 mod discovery;
 pub mod files;
@@ -215,6 +216,9 @@ pub struct GiteaMcp {
     /// event of a delegated token. `None` when the transport established no
     /// identity.
     caller: Option<ResourceOwner>,
+    /// Present only when the operator enabled human approval. Gated calls
+    /// are refused without it.
+    approval: Option<Arc<approval::ApprovalService>>,
 }
 
 impl GiteaMcp {
@@ -288,7 +292,16 @@ impl GiteaMcp {
             files: None,
             execution_slots: Arc::new(tokio::sync::Semaphore::new(8)),
             caller: None,
+            approval: None,
         }
+    }
+
+    /// Enable human approval for gated calls. Without it every gated call is
+    /// refused with `approval_unavailable` and nothing is sent.
+    #[must_use]
+    pub fn with_approval(mut self, approval: Option<Arc<approval::ApprovalService>>) -> Self {
+        self.approval = approval;
+        self
     }
 
     #[must_use]
@@ -698,15 +711,7 @@ impl GiteaMcp {
             return self.bound_value(ACCESS_TOKEN_LIST_TOOL, &json!(tokens), false);
         }
         if params.name == ACCESS_TOKEN_REVOKE_TOOL {
-            let arguments = parse_arguments::<RevokeTokenArguments>(
-                ACCESS_TOKEN_REVOKE_TOOL,
-                params.arguments,
-            )?;
-            let selector = arguments.into_selector()?;
-            if let Err(error) = self.token_client()?.revoke(&selector).await {
-                return upstream_failure(self, &error);
-            }
-            return self.bound_value(ACCESS_TOKEN_REVOKE_TOOL, &json!({ "revoked": true }), false);
+            return self.revoke_token_result(params.arguments).await;
         }
         if params.name == discovery::SEARCH_TOOL || params.name == discovery::DESCRIBE_TOOL {
             return self.discovery_result(params);
@@ -766,6 +771,30 @@ impl GiteaMcp {
             ))];
         }
         result
+    }
+
+    /// Revoke one access token. Every call needs a person's approval, which is
+    /// checked after the arguments and before anything is sent.
+    async fn revoke_token_result(
+        &self,
+        raw_arguments: Option<Map<String, Value>>,
+    ) -> Result<CallToolResult, McpError> {
+        let arguments =
+            parse_arguments::<RevokeTokenArguments>(ACCESS_TOKEN_REVOKE_TOOL, raw_arguments)?;
+        let approval_token = arguments.approval_token.clone();
+        let selector = arguments.into_selector()?;
+        let token_client = self.token_client()?;
+        let (id, name) = match &selector {
+            AccessTokenSelector::Id(id) => (Some(*id), None),
+            AccessTokenSelector::Name(name) => (None, Some(name.as_str())),
+        };
+        if let Some(refusal) = self.revoke_approval(id, name, approval_token.as_deref())? {
+            return Ok(refusal);
+        }
+        if let Err(error) = token_client.revoke(&selector).await {
+            return upstream_failure(self, &error);
+        }
+        self.bound_value(ACCESS_TOKEN_REVOKE_TOOL, &json!({ "revoked": true }), false)
     }
 
     fn token_client(&self) -> Result<&TokenLifecycleClient, McpError> {
@@ -1192,6 +1221,14 @@ impl GiteaMcp {
         let arguments = parse_arguments::<lanes::LaneArguments>(&params.name, params.arguments)?;
         let operation = lanes::resolve(lane, &arguments)?;
         let operation_arguments = validate_arguments(operation, arguments.arguments)?;
+        if let Some(refusal) = self.lane_approval(
+            lane,
+            operation,
+            &operation_arguments,
+            arguments.approval_token.as_deref(),
+        )? {
+            return Ok(refusal);
+        }
         let response = self
             .client
             .execute_operation(operation, operation_arguments)
@@ -1275,6 +1312,7 @@ impl ListTokenArguments {
 struct RevokeTokenArguments {
     id: Option<i64>,
     name: Option<String>,
+    approval_token: Option<String>,
 }
 
 impl RevokeTokenArguments {
@@ -2513,13 +2551,21 @@ fn access_token_revoke_tool() -> Tool {
                 "minLength": 1,
                 "maxLength": 255,
                 "pattern": "^(?![+-]?[0-9]+$).+$"
-            }
+            },
+            "approval_token": approval_token_schema()
         }),
         &[],
     );
     let mut tool = Tool::new(
         Cow::Borrowed(ACCESS_TOKEN_REVOKE_TOOL),
-        Cow::Borrowed("Revoke an access token by exactly one explicit Gitea name or numeric ID."),
+        Cow::Borrowed(
+            "Revoke an access token by exactly one explicit Gitea name or numeric ID. Every call \
+             needs a named person's approval: the call returns approval_required with an \
+             approvalUrl to show a person and an approvalToken to keep; after approval, call \
+             again with the same arguments and approval_token. One approval admits one attempt, \
+             even if it fails. Without human approval configured every call returns \
+             approval_unavailable and nothing is sent.",
+        ),
         Arc::new(input_schema),
     )
     .with_annotations(
@@ -2535,6 +2581,16 @@ fn access_token_revoke_tool() -> Tool {
     )));
     tool.meta = Some(tool_meta("userDeleteAccessToken", "destructive", false));
     tool
+}
+
+/// The published form of an `approval_token` argument.
+pub(crate) fn approval_token_schema() -> Value {
+    json!({
+        "type": "string",
+        "minLength": approval::ENCODED_TOKEN_LEN,
+        "maxLength": approval::ENCODED_TOKEN_LEN,
+        "description": approval::gate::TOKEN_ARGUMENT_DESCRIPTION
+    })
 }
 
 pub(crate) fn json_object_schema(properties: Value, required: &[&str]) -> Map<String, Value> {
@@ -3244,6 +3300,7 @@ mod tests {
             let arguments = lanes::LaneArguments {
                 operation_id: operation.tool_name.clone(),
                 arguments: Map::new(),
+                approval_token: None,
             };
             lanes::resolve(lane, &arguments).unwrap_or_else(|error| {
                 panic!(
@@ -5526,6 +5583,33 @@ mod tests {
         }
     }
 
+    /// An approval service for tests that grant approval themselves.
+    fn approving_service() -> Arc<approval::ApprovalService> {
+        Arc::new(approval::ApprovalService::new(
+            &url::Url::parse("https://approvals.example.test").expect("approval origin"),
+            approval::ApprovalLimits {
+                pending_ttl: Duration::from_mins(15),
+                once_ttl: Duration::from_mins(5),
+            },
+        ))
+    }
+
+    /// Approve the request an `approval_required` result names; returns its
+    /// token.
+    fn approve_the_request(approval: &approval::ApprovalService, asked: &CallToolResult) -> String {
+        let asked: Value =
+            serde_json::from_str(&asked.content[0].as_text().expect("text").text).expect("JSON");
+        let request_id = approval.store().views()[0].request_id.clone();
+        approval
+            .store()
+            .decide(&request_id, "alice", approval::Decision::Approve)
+            .expect("approve");
+        asked["approval"]["approvalToken"]
+            .as_str()
+            .expect("token")
+            .to_owned()
+    }
+
     #[tokio::test]
     async fn access_token_list_and_revoke_dispatch_to_basic_lane() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -5584,7 +5668,9 @@ mod tests {
             )
             .expect("token client"),
         );
-        let mcp = GiteaMcp::new(client, token_client);
+        // Revoking needs a person's approval, which this test grants.
+        let approval = approving_service();
+        let mcp = GiteaMcp::new(client, token_client).with_approval(Some(Arc::clone(&approval)));
 
         let listed = mcp
             .invoke_tool(
@@ -5612,13 +5698,19 @@ mod tests {
             }))
         );
 
-        let revoked = mcp
-            .invoke_tool(
-                CallToolRequestParams::new(ACCESS_TOKEN_REVOKE_TOOL)
-                    .with_arguments(Map::from_iter([("name".to_string(), json!("repo-agent"))])),
-            )
+        let revoke = |token: Option<String>| {
+            let mut fields = Map::from_iter([("name".to_string(), json!("repo-agent"))]);
+            if let Some(token) = token {
+                fields.insert("approval_token".to_string(), json!(token));
+            }
+            CallToolRequestParams::new(ACCESS_TOKEN_REVOKE_TOOL).with_arguments(fields)
+        };
+        let asked = mcp
+            .invoke_tool(revoke(None))
             .await
-            .expect("revoke");
+            .expect("approval request");
+        let token = approve_the_request(&approval, &asked);
+        let revoked = mcp.invoke_tool(revoke(Some(token))).await.expect("revoke");
         assert_eq!(revoked.structured_content, Some(json!({"revoked": true})));
 
         upstream.await.expect("upstream task");
@@ -5999,7 +6091,7 @@ mod tests {
 
     /// Collects formatted log output for assertions.
     #[derive(Clone, Default)]
-    struct LogBuffer(Arc<std::sync::Mutex<Vec<u8>>>);
+    pub(super) struct LogBuffer(Arc<std::sync::Mutex<Vec<u8>>>);
 
     impl std::io::Write for LogBuffer {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -6013,7 +6105,7 @@ mod tests {
     }
 
     impl LogBuffer {
-        fn text(&self) -> String {
+        pub(super) fn text(&self) -> String {
             String::from_utf8_lossy(&self.0.lock().expect("log buffer")).into_owned()
         }
     }
@@ -6022,7 +6114,7 @@ mod tests {
     /// here: tests on other threads reach the same call sites without one,
     /// and tracing's shared call-site cache can then disable the event for
     /// every thread. Readers filter for their own lines.
-    fn process_logs() -> &'static LogBuffer {
+    pub(super) fn process_logs() -> &'static LogBuffer {
         static LOGS: LazyLock<LogBuffer> = LazyLock::new(|| {
             let logs = LogBuffer::default();
             let writer = logs.clone();

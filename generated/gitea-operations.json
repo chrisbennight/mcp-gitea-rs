@@ -167,6 +167,7 @@
       ],
       "deprecated": false,
       "exposed": true,
+      "human_approval": "always",
       "input_schema": {
         "additionalProperties": false,
         "definitions": {
@@ -920,6 +921,7 @@
       ],
       "deprecated": false,
       "exposed": true,
+      "human_approval": "always",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -977,6 +979,7 @@
       ],
       "deprecated": false,
       "exposed": true,
+      "human_approval": "always",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -1165,6 +1168,7 @@
       ],
       "deprecated": false,
       "exposed": true,
+      "human_approval": "always",
       "input_schema": {
         "additionalProperties": false,
         "definitions": {
@@ -1260,6 +1264,7 @@
       ],
       "deprecated": false,
       "exposed": true,
+      "human_approval": "conditional",
       "input_schema": {
         "additionalProperties": false,
         "definitions": {
@@ -9035,6 +9040,7 @@
       ],
       "deprecated": false,
       "exposed": true,
+      "human_approval": "always",
       "input_schema": {
         "additionalProperties": false,
         "properties": {},
@@ -11579,6 +11585,7 @@
       ],
       "deprecated": false,
       "exposed": true,
+      "human_approval": "always",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -12148,6 +12155,7 @@
       ],
       "deprecated": false,
       "exposed": true,
+      "human_approval": "always",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -12242,6 +12250,7 @@
       ],
       "deprecated": false,
       "exposed": true,
+      "human_approval": "conditional",
       "input_schema": {
         "additionalProperties": false,
         "definitions": {
@@ -16979,6 +16988,7 @@
       ],
       "deprecated": false,
       "exposed": true,
+      "human_approval": "always",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -18144,6 +18154,7 @@
       ],
       "deprecated": false,
       "exposed": true,
+      "human_approval": "always",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -21110,6 +21121,7 @@
       ],
       "deprecated": false,
       "exposed": true,
+      "human_approval": "always",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -21428,6 +21440,7 @@
       ],
       "deprecated": false,
       "exposed": true,
+      "human_approval": "always",
       "input_schema": {
         "additionalProperties": false,
         "properties": {
@@ -23518,6 +23531,7 @@
       ],
       "deprecated": false,
       "exposed": true,
+      "human_approval": "conditional",
       "input_schema": {
         "additionalProperties": false,
         "definitions": {
@@ -34742,6 +34756,7 @@
       ],
       "deprecated": false,
       "exposed": true,
+      "human_approval": "always",
       "input_schema": {
         "additionalProperties": false,
         "definitions": {

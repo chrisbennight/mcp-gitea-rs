@@ -68,6 +68,10 @@ API tools these describe the most dangerous operation each can run. The exact
 risk and operation id of a single operation are given by `catalog_describe` and
 in the `_meta` of each call's result.
 
+Risk classes are separate from [human approval](security.md#human-approval): a
+few operations, and some calls of `repoEdit`, `orgEdit` and `adminEditUser`,
+also need a named person's approval before they are sent, whatever their lane.
+
 Routing controls which tool runs an operation, not who may call a tool.
 Per-user authorization belongs in a gateway, which can decide using the tool
 name and the operation id in each call. For hand-written tools the hints are

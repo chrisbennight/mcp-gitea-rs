@@ -169,9 +169,12 @@ moving `latest` tag; use a version, a commit tag or a digest.
 
 This is a **single-operator service**. Everyone holding the ingress bearer can
 use the configured Gitea accounts' capabilities. Run it locally or on a private
-network. An external gateway can add user identity, policy, approval, and audit;
-the service itself does not provide separate user identities. A gateway is not
-required for the local setup.
+network. An external gateway can add user identity, policy, and audit; the
+service itself does not provide separate user identities. A gateway is not
+required for the local setup. A few dangerous calls, such as deleting a
+repository or the server's own token, need a named person's approval on a page
+this server serves behind a sign-in proxy; until that is configured they are
+refused. See [human approval](docs/architecture/security.md#human-approval).
 
 Streamable HTTP is supported; stdio and the older separate SSE transport are
 not. Other container platforms and Gitea or Forgejo versions are not yet

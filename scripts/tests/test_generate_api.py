@@ -510,6 +510,46 @@ class GenerateApiTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "is in both"):
                 generate_api.generate(generate_api.SOURCE.read_bytes())
 
+    def test_the_reviewed_operations_carry_their_human_approval_flag(self):
+        always = {
+            "acceptRepoTransfer",
+            "adminCreateHook",
+            "adminDeleteUnadoptedRepository",
+            "adminDeleteUser",
+            "adminEditHook",
+            "approveWorkflowRun",
+            "deleteCurrentToken",
+            "orgDelete",
+            "orgDeleteRepos",
+            "repoDelete",
+            "repoDeleteBranchProtection",
+            "repoTransfer",
+        }
+        conditional = {"adminEditUser", "orgEdit", "repoEdit"}
+        flagged = {
+            operation["operation_id"]: operation["human_approval"]
+            for operation in self.catalog["operations"]
+            if "human_approval" in operation
+        }
+        self.assertEqual(
+            flagged,
+            {operation_id: "always" for operation_id in always}
+            | {operation_id: "conditional" for operation_id in conditional},
+        )
+        # Routine deletes stay ungated.
+        for operation_id in ("issueDelete", "repoDeleteBranch", "repoDeleteHook"):
+            self.assertNotIn("human_approval", self.operation(operation_id))
+
+    def test_human_approval_must_name_real_operations_once(self):
+        with mock.patch.object(
+            generate_api, "HUMAN_APPROVAL_OPERATIONS", {"noSuchOperation"}
+        ):
+            with self.assertRaisesRegex(ValueError, "human approval names unknown"):
+                generate_api.generate(generate_api.SOURCE.read_bytes())
+        with mock.patch.object(generate_api, "HUMAN_APPROVAL_OPERATIONS", {"repoEdit"}):
+            with self.assertRaisesRegex(ValueError, "both always and conditional"):
+                generate_api.generate(generate_api.SOURCE.read_bytes())
+
 
 if __name__ == "__main__":
     unittest.main()

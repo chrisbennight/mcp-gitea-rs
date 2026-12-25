@@ -697,6 +697,7 @@ dependencies = [
  "bytes",
  "clap",
  "futures-util",
+ "getrandom 0.4.3",
  "gitea-api",
  "gitea-mcp",
  "jsonwebtoken",

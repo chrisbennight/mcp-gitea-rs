@@ -134,6 +134,9 @@ pub struct LaneArguments {
     pub operation_id: String,
     #[serde(default)]
     pub arguments: Map<String, Value>,
+    /// Sent back after a person approves a gated call. Published on every
+    /// lane except the read lane, which routes no gated operation.
+    pub approval_token: Option<String>,
 }
 
 /// Field names callers commonly send in place of a lane's published fields,
@@ -369,11 +372,17 @@ pub fn tools() -> [Tool; 5] {
 /// One lane tool, its hints derived from the operations it actually routes so
 /// a specification regeneration cannot leave them stale.
 fn lane_tool(lane: Lane, operations: &str, effect: &str) -> Tool {
+    let approval = if lane == Lane::Read {
+        ""
+    } else {
+        " A few operations need a named person's approval first; their catalog_describe \
+         guidance says when and how."
+    };
     let description = format!(
         "Execute one {operations} by operation name or upstream operation id. Find \
          operations with {SEARCH_TOOL} and their exact argument schema with \
          {DESCRIBE_TOOL}; arguments are validated against that schema before anything \
-         is sent. {effect}"
+         is sent. {effect}{approval}"
     );
     let members = || {
         operation_catalog()
@@ -393,26 +402,27 @@ fn lane_tool(lane: Lane, operations: &str, effect: &str) -> Tool {
         // destructive administrative operations.
         Lane::Destroy | Lane::Admin => (false, true, false, "destructive"),
     };
+    let mut properties = json!({
+        "operation_id": {
+            "type": "string",
+            "maxLength": MAX_NAME_CHARS,
+            "description": "operation name such as repository.get, or upstream \
+                            operation id such as repoGet"
+        },
+        "arguments": {
+            "type": "object",
+            "description": format!(
+                "the operation's arguments, exactly as {DESCRIBE_TOOL} publishes their schema"
+            )
+        }
+    });
+    if lane != Lane::Read {
+        properties["approval_token"] = crate::approval_token_schema();
+    }
     let mut tool = Tool::new(
         Cow::Borrowed(lane.tool_name()),
         Cow::Owned(description),
-        Arc::new(json_object_schema(
-            json!({
-                "operation_id": {
-                    "type": "string",
-                    "maxLength": MAX_NAME_CHARS,
-                    "description": "operation name such as repository.get, or upstream \
-                                    operation id such as repoGet"
-                },
-                "arguments": {
-                    "type": "object",
-                    "description": format!(
-                        "the operation's arguments, exactly as {DESCRIBE_TOOL} publishes their schema"
-                    )
-                }
-            }),
-            &["operation_id"],
-        )),
+        Arc::new(json_object_schema(properties, &["operation_id"])),
     )
     .with_annotations(
         ToolAnnotations::new()

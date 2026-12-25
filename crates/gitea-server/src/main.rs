@@ -88,19 +88,24 @@ async fn run(cli: Cli, settings: Settings) -> anyhow::Result<()> {
         })
         .transpose()?;
     let cancellation = CancellationToken::new();
-    let app = server::router(&settings, client, token_client, files, &cancellation);
+    let app = server::router(&settings, client, token_client, files, &cancellation)?;
     let address: SocketAddr = format!("{}:{}", settings.host, settings.port)
         .parse()
         .context("invalid bind address")?;
     let listener = tokio::net::TcpListener::bind(address).await?;
     let address = listener.local_addr()?;
     tracing::info!(target: "gitea_server::diagnostics", %address, "listening");
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            shutdown_signal().await;
-            cancellation.cancel();
-        })
-        .await?;
+    // The approval page trusts only exact proxy socket addresses, so the
+    // router needs each connection's peer address.
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        cancellation.cancel();
+    })
+    .await?;
     Ok(())
 }
 

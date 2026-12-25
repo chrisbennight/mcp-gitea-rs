@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Gitea MCP approvals</title>
+  <link rel="stylesheet" href="/approval/app.css">
+  <script src="/approval/app.js" defer></script>
+</head>
+<body>
+  <main>
+    <header><p class="eyebrow">Gitea MCP</p><h1>Human approval</h1>
+      <p>Approve or deny one exact Gitea call. Approving does not start the call; the client must retry, and the approval works for one attempt only, even if that attempt fails.</p>
+      <p class="muted">Values are shown in full. Anything other than plain printable ASCII appears as a \u{…} code, and a backslash appears twice.</p>
+      <p id="identity">Loading your approval context…</p>
+    </header>
+    <p id="notice" role="status" aria-live="polite"></p>
+    <div class="section-heading"><h2>Requests</h2><button id="refresh" type="button">Refresh</button></div>
+    <section id="requests" aria-label="Approval requests"></section>
+    <footer>Approval never replaces the client's normal authentication or Gitea permissions. Requests are kept in memory and are lost when the server restarts.</footer>
+  </main>
+</body>
+</html>
