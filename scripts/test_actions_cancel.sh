@@ -37,7 +37,7 @@ else
   base_url="http://127.0.0.1:${port}"
 fi
 for _ in $(seq 1 180); do
-  if curl --fail --silent "${base_url}/api/healthz" >/dev/null 2>&1; then
+  if curl --fail --silent --max-time 5 "${base_url}/api/healthz" >/dev/null 2>&1; then
     break
   fi
   if [[ "$(docker inspect --format '{{.State.Running}}' "$container_name")" != "true" ]]; then
@@ -47,7 +47,7 @@ for _ in $(seq 1 180); do
   fi
   sleep 1
 done
-curl --fail --silent --show-error "${base_url}/api/healthz" >/dev/null
+curl --fail --silent --show-error --max-time 5 "${base_url}/api/healthz" >/dev/null
 
 printf '%s\n' "$password" | docker exec --interactive "$container_name" sh -c \
   'IFS= read -r password; exec gitea admin user create --username scope-admin --password "$password" --email scope-admin@example.invalid --admin --must-change-password=false' \
