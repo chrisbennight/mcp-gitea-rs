@@ -201,6 +201,35 @@ impl GiteaMcp {
         })
     }
 
+    /// Gate one `repository_bootstrap` call. `needed` is true when the call
+    /// could make an existing repository public.
+    pub(crate) fn bootstrap_approval(
+        &self,
+        needed: bool,
+        arguments: &Map<String, Value>,
+        token: Option<&str>,
+    ) -> Result<Option<CallToolResult>, McpError> {
+        let binding = Value::Object(arguments.clone());
+        self.gate(crate::bootstrap::TOOL_NAME, needed, &binding, token, || {
+            let mut lines = vec![
+                SummaryLine::new(
+                    "Action",
+                    "Set up a repository, adopting it if it already exists",
+                ),
+                SummaryLine::new(
+                    "Why approval is needed",
+                    "This can make an existing repository public (if_exists adopt with \
+                     settings.private false).",
+                ),
+                self.requester_line(),
+            ];
+            for (name, value) in arguments {
+                argument_lines(name, value, &mut lines);
+            }
+            lines
+        })
+    }
+
     /// The shared decision. The approval is bound to `tool`, `binding`, and
     /// the verified caller, so another caller cannot use it.
     fn gate(
@@ -249,11 +278,11 @@ impl GiteaMcp {
     }
 }
 
-/// Lines showing one argument. An object is shown field by field, so each
-/// value is short enough to read; any other value is shown as compact JSON.
+/// Lines showing one argument. An object, and a list of objects, is shown
+/// field by field, so each value is short enough to read; any other value is
+/// shown as compact JSON.
 fn argument_lines(label: &str, value: &Value, lines: &mut Vec<SummaryLine>) {
-    let name = label.rsplit('.').next().unwrap_or(label);
-    if HIDDEN_ARGUMENTS.contains(&name) && !value.is_null() {
+    if hidden(label) && !value.is_null() {
         let shown = match value {
             Value::String(text) => {
                 format!("(hidden credential, {} characters)", text.chars().count())
@@ -269,8 +298,20 @@ fn argument_lines(label: &str, value: &Value, lines: &mut Vec<SummaryLine>) {
                 argument_lines(&format!("{label}.{field}"), value, lines);
             }
         }
+        Value::Array(items) if items.iter().any(Value::is_object) => {
+            for (index, item) in items.iter().enumerate() {
+                argument_lines(&format!("{label}[{index}]"), item, lines);
+            }
+        }
         _ => lines.push(SummaryLine::new(label, value.to_string())),
     }
+}
+
+/// Whether the argument at `label` holds a credential: a field named like
+/// one, or the value of a secret that `repository_bootstrap` stores.
+fn hidden(label: &str) -> bool {
+    let name = label.rsplit('.').next().unwrap_or(label);
+    HIDDEN_ARGUMENTS.contains(&name) || (label.starts_with("actions_secrets[") && name == "data")
 }
 
 #[cfg(test)]

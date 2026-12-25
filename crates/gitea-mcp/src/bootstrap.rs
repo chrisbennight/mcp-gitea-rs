@@ -151,7 +151,12 @@ pub fn tool() -> Tool {
         Cow::Borrowed(TOOL_NAME),
         Cow::Borrowed(
             "Validate, create or adopt, and converge a repository; return outcomes and \
-             compensation.",
+             compensation. A call that adopts an existing repository (if_exists adopt) and sets \
+             settings.private false could make it public, so it needs a named person's \
+             approval before anything is sent: the call returns approval_required with an \
+             approvalUrl to show a person and an approvalToken to keep; after approval, call \
+             again with the same arguments and approval_token. One approval admits one attempt, \
+             even if it fails. Creating a new public repository needs no approval.",
         ),
         Arc::new(input_schema()),
     )
@@ -210,7 +215,8 @@ fn input_schema() -> Map<String, Value> {
             "maxItems": MAX_ITEMS,
             "items": branch_protection_schema()
         },
-        "access_token": access_token_schema()
+        "access_token": access_token_schema(),
+        "approval_token": crate::approval_token_schema()
     })
     .as_object()
     .expect("bootstrap properties")
@@ -747,6 +753,20 @@ async fn apply_deferred_settings(
         ),
     )
     .await
+}
+
+/// Whether this call could make an existing repository public: it may adopt
+/// a repository that already exists and its settings set `private` to false.
+/// Such a call needs a person's approval before anything is sent. Whether the
+/// repository exists is not read first, so the call is gated even if it turns
+/// out to create a new one. Creating a new public repository alone is not
+/// gated.
+pub fn may_make_existing_repository_public(arguments: &Arguments) -> bool {
+    matches!(arguments.if_exists, IfExists::Adopt)
+        && arguments
+            .settings
+            .as_ref()
+            .is_some_and(|settings| settings.get("private") == Some(&Value::Bool(false)))
 }
 
 fn archives(arguments: &Arguments) -> bool {

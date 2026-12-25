@@ -808,15 +808,30 @@ impl GiteaMcp {
         &self,
         raw_arguments: Option<Map<String, Value>>,
     ) -> Result<CallToolResult, McpError> {
-        let instance = Value::Object(raw_arguments.unwrap_or_default());
-        bootstrap::validate_input(&instance)
+        let mut raw_arguments = raw_arguments.unwrap_or_default();
+        bootstrap::validate_input(&Value::Object(raw_arguments.clone()))
             .map_err(|message| McpError::invalid_params(message, None))?;
-        let arguments = bootstrap::parse(instance)
+        // The published schema types the token as a string.
+        let approval_token = raw_arguments
+            .remove("approval_token")
+            .and_then(|token| token.as_str().map(str::to_owned));
+        // The approval binds the arguments without the token.
+        let binding = raw_arguments.clone();
+        let arguments = bootstrap::parse(Value::Object(raw_arguments))
             .map_err(|message| McpError::invalid_params(message, None))?;
         bootstrap::validate(&arguments)
             .map_err(|message| McpError::invalid_params(message, None))?;
         if arguments.requires_token_administration() {
             self.token_client()?;
+        }
+        // Checked after every other check and before the first request, so an
+        // approval is never needed part way through.
+        if let Some(refusal) = self.bootstrap_approval(
+            bootstrap::may_make_existing_repository_public(&arguments),
+            &binding,
+            approval_token.as_deref(),
+        )? {
+            return Ok(refusal);
         }
         let result =
             bootstrap::execute(&self.client, self.token_client.as_deref(), arguments).await;

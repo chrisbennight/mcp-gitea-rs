@@ -38,6 +38,18 @@ operation in the generated catalog with `human_approval`:
   even if the repository or organization is already public or the user is
   already an administrator.
 - The hand-written `access_token_revoke` tool, on every call.
+- The hand-written `repository_bootstrap` tool when it may adopt an existing
+  repository (`if_exists` `adopt`) and its settings set `private` to false,
+  because that can make the repository public. The check runs after the tool's
+  own checks and before its first request, so approval is never needed part way
+  through. Whether the repository exists is not read first. Creating a new
+  public repository needs no approval.
+
+No other hand-written tool calls a gated operation. `access_token_to_secrets`
+revokes, by its ID, only a token it created in the same call that no secret
+holds; that cleanup is not the `access_token_revoke` tool and is not gated.
+Undo steps that `repository_bootstrap` returns, such as `repoDelete`, are only
+reported; running them goes through the gated tools.
 
 Everything else, including routine deletes of issues, branches, labels, secrets
 and hooks, is not gated. Risk classes do not change. `catalog_describe` states
@@ -71,8 +83,8 @@ The result metadata also reports `outcome: not_sent` and, for an API tool, the
 operation's identity. Show the link to an approver and keep the token; the link
 carries only a public request ID, never the token. After approval, call again
 with the same arguments and `approval_token`. The API tools other than
-`api_read` and `access_token_revoke` accept `approval_token`; a call that does
-not need approval refuses it.
+`api_read`, `access_token_revoke`, and `repository_bootstrap` accept
+`approval_token`; a call that does not need approval refuses it.
 
 An approval is bound to the tool, the operation and its arguments (object key
 order does not matter, and an operation's name and upstream ID are the same

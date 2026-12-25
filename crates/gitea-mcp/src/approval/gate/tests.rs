@@ -526,3 +526,128 @@ fn describe_states_when_approval_is_needed() {
     }
     assert!(super::describe_rule(exposed_operation_by_id("issueDelete").unwrap()).is_none());
 }
+
+fn bootstrap_call(if_exists: &str, private: bool, token: Option<&str>) -> CallToolRequestParams {
+    let mut fields = Map::from_iter([
+        ("owner".to_string(), json!("acme")),
+        ("owner_kind".to_string(), json!("organization")),
+        ("repository".to_string(), json!({"name": "demo"})),
+        ("if_exists".to_string(), json!(if_exists)),
+        ("settings".to_string(), json!({"private": private})),
+    ]);
+    if let Some(token) = token {
+        fields.insert("approval_token".to_string(), json!(token));
+    }
+    CallToolRequestParams::new(crate::bootstrap::TOOL_NAME).with_arguments(fields)
+}
+
+#[tokio::test]
+async fn bootstrap_that_may_make_an_existing_repository_public_needs_approval_first() {
+    let fake = FakeGitea::start().await;
+    let approval = service();
+    let mcp = server(&fake, Some(Arc::clone(&approval)));
+    let (token, id) = approval_request(
+        &mcp.invoke_tool(bootstrap_call("adopt", false, None))
+            .await
+            .unwrap(),
+    );
+    // Nothing at all is sent before approval, not even the lookup.
+    assert!(fake.requests().is_empty(), "{:?}", fake.requests());
+    approval
+        .store()
+        .decide(&id, "alice", Decision::Approve)
+        .unwrap();
+    mcp.invoke_tool(bootstrap_call("adopt", false, Some(&token)))
+        .await
+        .unwrap();
+    assert_eq!(
+        fake.requests(),
+        [
+            "GET /api/v1/repos/acme/demo HTTP/1.1",
+            "PATCH /api/v1/repos/acme/demo HTTP/1.1"
+        ]
+    );
+    let replay = refusal(
+        &mcp.invoke_tool(bootstrap_call("adopt", false, Some(&token)))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(replay["approval"]["reason"], "consumed");
+    assert_eq!(fake.requests().len(), 2);
+
+    let unavailable = server(&fake, None)
+        .invoke_tool(bootstrap_call("adopt", false, None))
+        .await
+        .unwrap();
+    assert_eq!(
+        refusal(&unavailable)["error"]["code"],
+        "approval_unavailable"
+    );
+    assert_eq!(fake.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn bootstrap_that_cannot_make_an_existing_repository_public_is_not_gated() {
+    let fake = FakeGitea::start().await;
+    let mcp = server(&fake, None);
+    // Adopting with the repository kept private.
+    let result = mcp
+        .invoke_tool(bootstrap_call("adopt", true, None))
+        .await
+        .unwrap();
+    assert_ne!(result.is_error, Some(true), "{result:?}");
+    // Without adoption only a repository this call creates can be changed;
+    // here the fake reports that the repository exists, so the call stops.
+    mcp.invoke_tool(bootstrap_call("fail", false, None))
+        .await
+        .unwrap();
+    assert_eq!(
+        fake.requests(),
+        [
+            "GET /api/v1/repos/acme/demo HTTP/1.1",
+            "PATCH /api/v1/repos/acme/demo HTTP/1.1",
+            "GET /api/v1/repos/acme/demo HTTP/1.1"
+        ]
+    );
+    let token = "A".repeat(43);
+    let refused = mcp
+        .invoke_tool(bootstrap_call("adopt", true, Some(&token)))
+        .await
+        .unwrap();
+    assert!(
+        refusal(&refused)["text"]
+            .as_str()
+            .unwrap()
+            .contains("does not need human approval")
+    );
+}
+
+#[tokio::test]
+async fn the_bootstrap_page_summary_hides_secret_values() {
+    let fake = FakeGitea::start().await;
+    let approval = service();
+    let mcp = server(&fake, Some(Arc::clone(&approval)));
+    let value = "synthetic-actions-secret-value";
+    let mut call = bootstrap_call("adopt", false, None);
+    call.arguments.as_mut().unwrap().insert(
+        "actions_secrets".to_string(),
+        json!([{"name": "DEPLOY", "data": value}]),
+    );
+    approval_request(&mcp.invoke_tool(call).await.unwrap());
+    let summary = &approval.store().views()[0].summary;
+    assert!(
+        summary
+            .iter()
+            .any(|line| line.label == "actions_secrets[0].name" && line.value == "\"DEPLOY\""),
+        "{summary:?}"
+    );
+    assert!(
+        summary
+            .iter()
+            .any(|line| line.label == "actions_secrets[0].data"
+                && line.value == "(hidden credential, 30 characters)"),
+        "{summary:?}"
+    );
+    assert!(!serde_json::to_string(&summary).unwrap().contains(value));
+    assert!(fake.requests().is_empty());
+}
