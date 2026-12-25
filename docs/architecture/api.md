@@ -3,7 +3,11 @@
 ## The catalog
 
 `scripts/generate_api.py` builds the catalog in `generated/` from
-`openapi/gitea-1.26.4.json`. Every operation in that document can be called.
+`openapi/gitea-28.5.0.json`. Every operation in that document can be called.
+The generator reads the Gitea version and the number of operations from the
+document itself, and refuses to run unless `openapi/` holds exactly one
+`gitea-<version>.json` whose name matches its version. Upgrading Gitea means
+replacing that file and regenerating.
 
 Operations are not published as individual MCP tools. A caller finds one with
 `catalog_search`, `catalog_describe`, or the `gitea-catalog:/index` resource,
@@ -47,7 +51,7 @@ or `repoApplyDiffPatch`) whose body sets `force_push` to true is destructive,
 because overwriting an existing `new_branch` can lose commits. Such a call runs
 only on `api_destroy`: `api_update` refuses it before anything is sent, and its
 result metadata and error data report `destructive`. Without `force_push`, or
-with it false, the call runs only on `api_update`. (Gitea 1.26.4 ignores the flag
+with it false, the call runs only on `api_update`. (Gitea 28.5.0 ignores the flag
 when applying a patch; that operation follows the same rule.)
 
 Updating a pull request branch with `style` set to `rebase` stays an update. It
@@ -114,10 +118,10 @@ limits, refusals, and unknown outcomes are reported as for any other write.
 
 `force_merge`, `merge_when_checks_succeed`, and the `manually-merged` style are
 not offered. Forced and "manually merged" merges can skip branch protection,
-and Gitea 1.26.4 does not keep the expected commit when it schedules a merge,
+and Gitea 28.5.0 does not keep the expected commit when it schedules a merge,
 so a later commit could be merged
-([API handler](https://github.com/go-gitea/gitea/blob/v1.26.4/routers/api/v1/repo/pull.go),
-[auto-merge](https://github.com/go-gitea/gitea/blob/v1.26.4/services/automerge/automerge.go)).
+([API handler](https://github.com/go-gitea/gitea/blob/v28.5.0/routers/api/v1/repo/pull.go),
+[auto-merge](https://github.com/go-gitea/gitea/blob/v28.5.0/services/automerge/automerge.go)).
 They stay available through `repository.merge_pull_request` on `api_destroy`.
 
 ## Tool and operation names

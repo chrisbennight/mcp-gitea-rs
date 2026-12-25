@@ -14,9 +14,34 @@ from typing import Any
 
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCE = ROOT / "openapi" / "gitea-1.26.4.json"
-OUTPUT = ROOT / "generated" / "gitea-1.26.4-operations.json"
+SPECIFICATION_DIRECTORY = ROOT / "openapi"
+# The output name carries no version, so the server's build does not change
+# when a new specification is pinned; the catalog records the version itself.
+OUTPUT = ROOT / "generated" / "gitea-operations.json"
 HTTP_METHODS = ("get", "post", "put", "patch", "delete")
+# Every method Swagger 2.0 allows in a path item. Operations are counted over
+# all of them, so a method the generator does not handle is reported instead
+# of silently left out of the catalog.
+SWAGGER_METHODS = ("get", "put", "post", "delete", "options", "head", "patch")
+RELEASE_VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
+
+
+def pinned_source(directory: Path = SPECIFICATION_DIRECTORY) -> Path:
+    """Return the single pinned Gitea specification, `gitea-<version>.json`.
+
+    Exactly one must exist, so an upgrade replaces the old file rather than
+    leaving two definitions that could disagree about what is callable.
+    """
+    candidates = sorted(directory.glob("gitea-*.json"))
+    if len(candidates) != 1:
+        names = [candidate.name for candidate in candidates]
+        raise ValueError(
+            f"expected exactly one pinned specification in {directory}, found {names}"
+        )
+    return candidates[0]
+
+
+SOURCE = pinned_source()
 PREFIX_BY_TAG = {
     "admin": ("admin_",),
     "issue": ("issue_",),
@@ -118,6 +143,37 @@ CURATED_SUMMARIES = {
     "repoGetFileContents": "Get metadata and contents of several files, listed in the query",
     "repoGetFileContentsPost": "Get metadata and contents of several files, listed in the body",
 }
+# Project boards: upstream uses one sentence for the organization, repository
+# and signed-in user versions of each operation, so each summary names whose
+# project it acts on.
+PROJECT_SCOPES = {
+    "org": "an organization project",
+    "repo": "a repository project",
+    "userCurrent": "a project owned by the signed-in user",
+}
+PROJECT_SUMMARIES = {
+    "AddIssueToProjectColumn": "Add an issue to a column of {project}",
+    "CreateProjectColumn": "Create a column in {project}",
+    "DeleteProject": "Delete {project}",
+    "DeleteProjectColumn": "Delete a column of {project}",
+    "EditProject": "Edit {project}",
+    "EditProjectColumn": "Edit a column of {project}",
+    "GetProject": "Get {project}",
+    "GetProjectColumn": "Get a column of {project}",
+    "ListProjectColumnIssues": "List the issues in a column of {project}",
+    "ListProjectColumns": "List the columns of {project}",
+    "MoveProjectColumns": "Reorder the columns of {project}",
+    "MoveProjectIssue": "Move an issue between the columns of {project}",
+    "RemoveIssueFromProjectColumn": "Remove an issue from a column of {project}",
+    "SetDefaultProjectColumn": "Set the default column of {project}",
+}
+CURATED_SUMMARIES.update(
+    {
+        prefix + operation: template.format(project=project)
+        for prefix, project in PROJECT_SCOPES.items()
+        for operation, template in PROJECT_SUMMARIES.items()
+    }
+)
 CURATED_AGENT_GUIDANCE = {
     "ActionsDispatchWorkflow": (
         'Use to run a Gitea Actions workflow by file name or workflow ID on a ref. '
@@ -803,13 +859,38 @@ def parameter_metadata(parameter: dict[str, Any]) -> dict[str, Any]:
     return metadata
 
 
-def generate(source_bytes: bytes) -> dict[str, Any]:
+def specification_version(specification: dict[str, Any]) -> str:
+    """Read the Gitea release the specification describes.
+
+    Upstream commits the document with a placeholder version that the Gitea
+    server fills in when it serves it. A pinned copy must carry the real
+    release number.
+    """
+    version = specification.get("info", {}).get("version")
+    if not isinstance(version, str) or not RELEASE_VERSION.fullmatch(version):
+        raise ValueError(f"specification version is not a Gitea release: {version!r}")
+    return version
+
+
+def specification_operation_count(specification: dict[str, Any]) -> int:
+    return sum(
+        1
+        for path_item in specification["paths"].values()
+        for method in SWAGGER_METHODS
+        if method in path_item
+    )
+
+
+def generate(source_bytes: bytes, source_name: str | None = None) -> dict[str, Any]:
     specification = json.loads(source_bytes)
     if specification.get("swagger") != "2.0":
         raise ValueError("only Swagger 2.0 is supported")
-    version = specification.get("info", {}).get("version")
-    if version != "1.26.4":
-        raise ValueError(f"unexpected Gitea specification version: {version}")
+    version = specification_version(specification)
+    if source_name is not None and source_name != f"gitea-{version}.json":
+        raise ValueError(
+            f"{source_name} describes Gitea {version}; name it gitea-{version}.json"
+        )
+    expected_count = specification_operation_count(specification)
 
     operations: list[dict[str, Any]] = []
     ledger: list[dict[str, Any]] = []
@@ -891,8 +972,11 @@ def generate(source_bytes: bytes) -> dict[str, Any]:
         )
     )
     ledger.sort(key=lambda entry: entry["operation_id"])
-    if len(operations) != 471:
-        raise ValueError(f"expected 471 operations, generated {len(operations)}")
+    if len(operations) != expected_count:
+        raise ValueError(
+            f"the specification has {expected_count} operations, "
+            f"generated {len(operations)}"
+        )
     operation_ids = {operation["operation_id"] for operation in operations}
     unknown_curated = (
         CURATED_TOOL_NAMES.keys() | CURATED_AGENT_GUIDANCE.keys()
@@ -937,7 +1021,7 @@ def main() -> int:
         help="fail unless the checked-in catalog exactly matches regeneration",
     )
     arguments = parser.parse_args()
-    generated = encoded_catalog(generate(SOURCE.read_bytes()))
+    generated = encoded_catalog(generate(SOURCE.read_bytes(), SOURCE.name))
     if arguments.check:
         if not OUTPUT.exists() or OUTPUT.read_bytes() != generated:
             print(f"{OUTPUT.relative_to(ROOT)} is stale", file=sys.stderr)

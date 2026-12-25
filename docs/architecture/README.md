@@ -23,7 +23,7 @@ accounts.
 
 ## Scope
 
-- Gitea 1.26.4's OpenAPI document in `openapi/` is the source of truth. Every
+- Gitea 28.5.0's OpenAPI document in `openapi/` is the source of truth. Every
   operation in it can be called. The official Go Gitea MCP server is a reference
   for behavior where the two overlap, not a limit on coverage.
 - No tool sends arbitrary HTTP requests, shell commands, or `tea` commands.

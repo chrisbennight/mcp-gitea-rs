@@ -27,7 +27,7 @@ class Upstream(http.server.BaseHTTPRequestHandler):
             self.send_error(401)
             return
         if self.path == "/api/v1/version":
-            body = json.dumps({"version": "1.26.4"}).encode()
+            body = json.dumps({"version": "28.5.0"}).encode()
             media_type = "application/json"
         elif self.path == "/api/v1/repos/fixture/fixture/actions/jobs/1/logs":
             body = b"fixture log line\n" * 8192

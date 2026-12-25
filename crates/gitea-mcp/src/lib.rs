@@ -3652,7 +3652,7 @@ mod tests {
     async fn version_tool_returns_structured_upstream_version() {
         let (upstream_url, upstream) = loopback_json(
             "GET /api/v1/version HTTP/1.1\r\n",
-            r#"{"version":"1.26.4"}"#,
+            r#"{"version":"28.5.0"}"#,
         )
         .await;
         let client = Arc::new(
@@ -3665,7 +3665,7 @@ mod tests {
             .expect("valid version tool call");
         assert_eq!(
             result.structured_content,
-            Some(json!({ "version": "1.26.4" }))
+            Some(json!({ "version": "28.5.0" }))
         );
         upstream.await.expect("upstream task");
     }
@@ -8166,7 +8166,7 @@ mod tests {
         // They are part of every prompt prefix. A number that changes when the
         // pinned specification is regenerated would invalidate that cache for
         // no benefit to the reader.
-        for moving in ["467", "471", "239", "165", "63", "25", "32"] {
+        for moving in ["533", "537", "263", "165", "63", "25", "32"] {
             assert!(
                 !server_instructions().contains(moving),
                 "instructions cite {moving}, which moves with the catalog"

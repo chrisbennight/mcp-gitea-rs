@@ -34,7 +34,7 @@ async def main():
                 initialized = await session.initialize()
                 check_schemas(await session.list_tools())
                 version = await session.call_tool("server_version", {})
-                assert version.structured_content["version"] == "1.26.4"
+                assert version.structured_content["version"] == "28.5.0"
                 found = await session.call_tool("catalog_search", {"query": "repository"})
                 assert not found.is_error
                 resources = await session.list_resources()
@@ -89,7 +89,7 @@ async def sessionless():
             assert client.protocol_version == "2026-07-28"
             check_schemas(await client.list_tools())
             version = await client.call_tool("server_version", {})
-            assert version.structured_content["version"] == "1.26.4"
+            assert version.structured_content["version"] == "28.5.0"
             found = await client.call_tool("catalog_search", {"query": "repository"})
             assert not found.is_error
             catalog = await client.read_resource("gitea-catalog:/index")

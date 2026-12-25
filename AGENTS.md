@@ -11,8 +11,8 @@ keep it accurate.
 
 ## Rules
 
-- Every operation in `openapi/gitea-1.26.4.json` stays callable. Change
-  `scripts/generate_api.py`, never `generated/` by hand.
+- Every operation in the pinned Gitea API definition in `openapi/` stays
+  callable. Change `scripts/generate_api.py`, never `generated/` by hand.
 - No tool for raw HTTP, shell, or `tea` commands.
 - Credentials and new token values never appear in logs or errors.
 - Check everything possible before calling Gitea. Send each change once and
