@@ -155,9 +155,11 @@ pub enum DetailLevel {
 ///
 /// A result with no matches at all names the available domains instead of
 /// returning a bare empty list, because the caller's next move is a different
-/// query and the domain list is the cheapest way to reorient. An empty page
-/// past the end of a nonzero match set instead names the page math, since the
-/// query itself succeeded.
+/// query and the domain list is the cheapest way to reorient. It also says the
+/// operation may not exist in Gitea's REST API, so that a caller does not
+/// improvise one through web-page routes, database edits or other tools. An
+/// empty page past the end of a nonzero match set instead names the page math,
+/// since the query itself succeeded.
 ///
 /// # Errors
 ///
@@ -236,7 +238,9 @@ pub fn search(arguments: &SearchArguments, entries: &[IndexEntry]) -> Result<Val
             "hint".to_string(),
             json!(
                 "no operation matched; use fewer or broader terms, drop filters, \
-                 or read the catalog index resource"
+                 or read the catalog index resource. The operation may not exist in \
+                 Gitea's REST API; if so, do not work around it with web-page routes, \
+                 database edits or other tools, and tell the user it is unavailable"
             ),
         );
     } else if offset >= total {
@@ -834,6 +838,13 @@ mod tests {
         });
         assert!(!matches(&prs).is_empty());
         for row in matches(&prs) {
+            // The alias also matches the curated guidance, which the row does
+            // not carry, so look it up for operations.
+            let guidance = row["operation_id"]
+                .as_str()
+                .and_then(gitea_api::catalog::exposed_operation_by_id)
+                .and_then(|spec| spec.agent_guidance.as_deref())
+                .unwrap_or_default();
             assert!(
                 row["summary"]
                     .as_str()
@@ -841,8 +852,20 @@ mod tests {
                     .to_lowercase()
                     .contains("pull request")
                     || row["name"].as_str().unwrap().contains("pull_request")
+                    || guidance.to_lowercase().contains("pull request")
             );
         }
+        // Runs are matched to a pull request by a field on each run, so a PR
+        // search must lead to the run list.
+        let pr_runs = search_value(&SearchArguments {
+            query: Some("PR runs".into()),
+            ..SearchArguments::default()
+        });
+        assert!(
+            matches(&pr_runs)
+                .iter()
+                .any(|row| row["operation_id"] == "getWorkflowRuns")
+        );
     }
 
     #[test]
@@ -1017,7 +1040,13 @@ mod tests {
                 .expect("domains")
                 .contains(&json!("repository"))
         );
-        assert!(value["hint"].as_str().expect("hint").contains("broader"));
+        let hint = value["hint"].as_str().expect("hint");
+        assert!(hint.contains("broader"));
+        // An empty result must not read as an invitation to improvise.
+        assert!(hint.contains("may not exist in Gitea's REST API"));
+        for workaround in ["web-page routes", "database edits", "other tools"] {
+            assert!(hint.contains(workaround), "hint omits {workaround}");
+        }
     }
 
     #[test]

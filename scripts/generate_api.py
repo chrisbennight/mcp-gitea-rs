@@ -180,6 +180,10 @@ CURATED_AGENT_GUIDANCE = {
         'Example input: {"owner":"acme","repo":"widget","workflow_id":"deploy.yml",'
         '"body":{"ref":"refs/heads/main","inputs":{"environment":"staging"}}}.'
     ),
+    "ActionsDisableWorkflow": (
+        "Use to stop a workflow from starting new runs. Runs that are already "
+        "queued or running keep going; cancel them with cancelWorkflowRun."
+    ),
     "adminCreateOrg": (
         "Use when an instance administrator must create an organization on behalf "
         "of a user; ordinary organization creation uses organization.create."
@@ -193,6 +197,11 @@ CURATED_AGENT_GUIDANCE = {
         "Use for instance-level user provisioning. This is distinct from "
         "organization membership and repository collaboration."
     ),
+    "cancelWorkflowRun": (
+        "Use to cancel a queued or running Gitea Actions run and its jobs. Try "
+        "this before forceCancelWorkflowRun. Returns 409 if the run has already "
+        "finished."
+    ),
     "createCurrentUserRepo": (
         'Use to create a repository owned by the configured service identity. '
         'Example input: {"body":{"name":"widget","private":true,"auto_init":true}}.'
@@ -200,6 +209,17 @@ CURATED_AGENT_GUIDANCE = {
     "createOrgRepo": (
         'Use to create a repository in an existing organization. Example input: '
         '{"org":"acme","body":{"name":"widget","private":true,"auto_init":true}}.'
+    ),
+    "deleteActionRun": (
+        "Use to delete a finished workflow run with its jobs, logs and artifacts. "
+        "Only finished runs can be deleted; Gitea refuses a queued or running run "
+        "with 400, so cancel it first."
+    ),
+    "forceCancelWorkflowRun": (
+        "Use only when a run stays stuck in cancelling after cancelWorkflowRun. "
+        "Jobs are marked cancelled at once without waiting for their runners, and "
+        "anything a runner reports afterwards is discarded. Returns 409 if the "
+        "run has already finished."
     ),
     "getAdminRunners": (
         "Use to inventory instance-wide Gitea Actions runners, including online, "
@@ -213,7 +233,9 @@ CURATED_AGENT_GUIDANCE = {
     ),
     "getWorkflowRuns": (
         "Use to list Gitea Actions workflow runs for a repository; filter by "
-        "branch, event, status, actor, or commit when needed."
+        "branch, event, status, actor, or commit when needed. To match runs to "
+        "a pull request, read each run's pull_requests field; there is no pull "
+        "request filter."
     ),
     "getUserRunners": (
         "Use to inventory Gitea Actions runners available to the configured "
@@ -413,6 +435,12 @@ NON_DELETE_DESTRUCTIVE_OPERATIONS = {
     # Installs code that runs on the server; editing the hook back does not undo
     # what already ran.
     "repoEditGitHook",
+    # Lets a workflow run that was held for approval, such as one from a fork
+    # pull request, run its code on the runners. What ran cannot be recalled.
+    "approveWorkflowRun",
+    # Marks jobs cancelled without waiting for their runners, which may skip
+    # the runners' cleanup steps and discards whatever they report afterwards.
+    "forceCancelWorkflowRun",
 }
 UPDATE_POST_OPERATIONS = {
     # Starts or repeats work.
@@ -480,6 +508,7 @@ ADDITIVE_PUT_OPERATIONS = {
 }
 OPEN_WORLD_OPERATIONS = {
     "ActionsDispatchWorkflow",
+    "approveWorkflowRun",
     "repoAddPushMirror",
     "repoMigrate",
     "repoMirrorSync",

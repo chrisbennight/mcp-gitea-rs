@@ -321,6 +321,33 @@ class GenerateApiTests(unittest.TestCase):
         self.assertTrue(self.operation("repoTestHook")["open_world"])
         self.assertFalse(self.operation("repoGet")["open_world"])
 
+    def test_actions_run_operations_carry_their_risk_and_guidance(self):
+        # Approving a held run lets its code run on runners outside Gitea, and
+        # force-cancelling skips the runners' acknowledgement. A plain cancel
+        # stays an ordinary mutation.
+        approve = self.operation("approveWorkflowRun")
+        self.assertEqual(approve["risk"], "destructive")
+        self.assertTrue(approve["open_world"])
+        force_cancel = self.operation("forceCancelWorkflowRun")
+        self.assertEqual(force_cancel["risk"], "destructive")
+        self.assertFalse(force_cancel["open_world"])
+        cancel = self.operation("cancelWorkflowRun")
+        self.assertEqual(cancel["risk"], "mutation")
+        self.assertFalse(cancel["open_world"])
+
+        expected_phrases = {
+            "cancelWorkflowRun": ("before forceCancelWorkflowRun", "409"),
+            "forceCancelWorkflowRun": ("stuck in cancelling", "409"),
+            "deleteActionRun": ("only finished runs",),
+            "ActionsDisableWorkflow": ("already queued or running keep going",),
+            "getWorkflowRuns": ("pull_requests field",),
+        }
+        for operation_id, phrases in expected_phrases.items():
+            with self.subTest(operation_id=operation_id):
+                guidance = self.operation(operation_id)["agent_guidance"]
+                for phrase in phrases:
+                    self.assertIn(phrase.casefold(), guidance.casefold())
+
     def test_operations_that_cannot_be_put_back_stay_destructive(self):
         # Named one by one so that a later change to the general rule cannot
         # quietly lower one of them.

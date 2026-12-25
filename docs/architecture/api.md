@@ -16,6 +16,10 @@ operation and its three access-token operations: these are served only by the
 hand-written tools below, and the API tools refuse them with the tool to use. Operations that Gitea marks deprecated
 still run by exact name but are hidden from listings and search.
 
+A `catalog_search` that matches nothing says, besides how to broaden the
+query, that the operation may not exist in Gitea's REST API and must not be
+worked around with web-page routes, database edits or other tools.
+
 ## Risk classes
 
 Each operation has a risk class (read, mutation, update, or destructive) and
@@ -53,6 +57,15 @@ only on `api_destroy`: `api_update` refuses it before anything is sent, and its
 result metadata and error data report `destructive`. Without `force_push`, or
 with it false, the call runs only on `api_update`. (Gitea 28.5.0 ignores the flag
 when applying a patch; that operation follows the same rule.)
+
+Two Gitea Actions operations are destructive although they are POST requests.
+Approving a run that waits for approval (`approveWorkflowRun`) lets its code,
+for example from a fork pull request, run on runners outside Gitea, so it is
+also open-world. Force-cancelling a run (`forceCancelWorkflowRun`) marks its
+jobs cancelled without waiting for the runners and discards what they report
+afterwards. A plain cancel (`cancelWorkflowRun`) is a mutation. The catalog's
+guidance on these and the related run, delete and disable operations tells
+callers to cancel first and force-cancel only a run stuck in cancelling.
 
 Updating a pull request branch with `style` set to `rebase` stays an update. It
 rewrites the branch's commits, but replays the work rather than discarding it.

@@ -36,6 +36,8 @@ jobs:
         run: bash scripts/test_token_scope.sh
       - if: steps.scope.outputs.integration == 'true'
         run: bash scripts/test_bootstrap.sh
+      - if: steps.scope.outputs.integration == 'true'
+        run: bash scripts/test_actions_cancel.sh
       - if: steps.scope.outputs.rust == 'true'
         env:
           RUSTDOCFLAGS: -D warnings
