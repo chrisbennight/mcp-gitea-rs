@@ -56,6 +56,18 @@ class CIScopeTests(unittest.TestCase):
                 commit()
                 self.assertEqual(select(base)[1]["publish"], "true")
                 git("reset", "-q", "--hard", "HEAD~1")
+            self.assertEqual(flags["integration"], "false")
+            # Changing a container test or the program it runs reruns the
+            # container tests.
+            for name in (
+                "scripts/test_actions_cancel.sh",
+                "crates/gitea-mcp/examples/actions_cancel_smoke.rs",
+            ):
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_text("changed\n")
+                commit()
+                self.assertEqual(select(base)[1]["integration"], "true", name)
+                git("reset", "-q", "--hard", "HEAD~1")
             (root / "Dockerfile").write_text("FROM scratch\nLABEL candidate=changed\n")
             commit()
             result, flags = select(base)

@@ -17040,6 +17040,7 @@
     },
     {
       "administrative": false,
+      "agent_guidance": "Use to stop a workflow from starting new runs. Runs that are already queued or running keep going; cancel them with cancelWorkflowRun.",
       "auth_lane": "service_pat",
       "consumes": [
         "application/json"
@@ -18179,7 +18180,7 @@
         "type": "object"
       },
       "method": "POST",
-      "open_world": false,
+      "open_world": true,
       "operation_id": "approveWorkflowRun",
       "parameters": [
         {
@@ -18206,7 +18207,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "mutation",
+      "risk": "destructive",
       "secret_result": false,
       "summary": "Approve a workflow run that requires approval",
       "tag": "repository",
@@ -18287,6 +18288,7 @@
     },
     {
       "administrative": false,
+      "agent_guidance": "Use to cancel a queued or running Gitea Actions run and its jobs. Try this before forceCancelWorkflowRun. Returns 409 if the run has already finished.",
       "auth_lane": "service_pat",
       "consumes": [
         "application/json"
@@ -21173,6 +21175,7 @@
     },
     {
       "administrative": false,
+      "agent_guidance": "Use to delete a finished workflow run with its jobs, logs and artifacts. Only finished runs can be deleted; Gitea refuses a queued or running run with 400, so cancel it first.",
       "auth_lane": "service_pat",
       "consumes": [
         "application/json"
@@ -25006,6 +25009,7 @@
     },
     {
       "administrative": false,
+      "agent_guidance": "Use only when a run stays stuck in cancelling after cancelWorkflowRun. Jobs are marked cancelled at once without waiting for their runners, and anything a runner reports afterwards is discarded. Returns 409 if the run has already finished.",
       "auth_lane": "service_pat",
       "consumes": [
         "application/json"
@@ -25063,7 +25067,7 @@
         "application/json"
       ],
       "response_headers": [],
-      "risk": "mutation",
+      "risk": "destructive",
       "secret_result": false,
       "summary": "Force-cancel a workflow run",
       "tag": "repository",
@@ -29710,7 +29714,7 @@
     },
     {
       "administrative": false,
-      "agent_guidance": "Use to list Gitea Actions workflow runs for a repository; filter by branch, event, status, actor, or commit when needed.",
+      "agent_guidance": "Use to list Gitea Actions workflow runs for a repository; filter by branch, event, status, actor, or commit when needed. To match runs to a pull request, read each run's pull_requests field; there is no pull request filter.",
       "auth_lane": "service_pat",
       "consumes": [
         "application/json"
