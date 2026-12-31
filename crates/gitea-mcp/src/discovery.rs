@@ -234,10 +234,15 @@ pub fn search(arguments: &SearchArguments, entries: &[IndexEntry]) -> Result<Val
             {
                 return None;
             }
-            let rank = rank(&query, &terms, actions, entry)?;
+            let rank = rank(&query, &terms, entry)?;
             Some((rank, entry))
         })
         .collect();
+    // Actions guidance can name other operations. Prefer direct matches for
+    // cancellation and logs, but keep filters described only in guidance.
+    if actions && matches.iter().any(|(rank, _)| *rank < GUIDANCE_ONLY) {
+        matches.retain(|(rank, _)| *rank < GUIDANCE_ONLY);
+    }
     matches.sort_by(|left, right| (left.0, &left.1.name).cmp(&(right.0, &right.1.name)));
 
     let total = matches.len();
@@ -562,11 +567,10 @@ fn describe_hand_written(tool: &Tool, detail: DetailLevel) -> Value {
     Value::Object(result)
 }
 
+const GUIDANCE_ONLY: u8 = 4;
+
 /// Rank a filtered row against the query, or reject it.
-///
-/// `None` means a term matched nowhere. An empty query matches everything at
-/// the weakest rank, so bare filters still list their whole selection.
-fn rank(query: &str, terms: &[&str], actions: bool, entry: &IndexEntry) -> Option<u8> {
+fn rank(query: &str, terms: &[&str], entry: &IndexEntry) -> Option<u8> {
     if terms.is_empty() {
         return Some(3);
     }
@@ -574,7 +578,7 @@ fn rank(query: &str, terms: &[&str], actions: bool, entry: &IndexEntry) -> Optio
     if text.name == query || text.operation_id == query {
         return Some(0);
     }
-    let mut all_terms_in_name = true;
+    let mut rank = 2;
     for term in terms {
         if let Some(matched) = text.alias_matches(term) {
             if !matched {
@@ -585,15 +589,13 @@ fn rank(query: &str, terms: &[&str], actions: bool, entry: &IndexEntry) -> Optio
             || entry.domain.contains(term)
             || (terms.len() > 1 && text.verb_matches(term)))
         {
-            // Actions guidance often refers to a different operation. For
-            // example, disabling a workflow points to cancellation, and
-            // deleting a run mentions its logs.
-            if !text.summary.contains(term)
-                && ((actions && text.actions) || !text.guidance.contains(term))
-            {
+            if text.summary.contains(term) {
+                rank = rank.max(3);
+            } else if text.guidance.contains(term) {
+                rank = GUIDANCE_ONLY;
+            } else {
                 return None;
             }
-            all_terms_in_name = false;
         }
     }
     // Prefer an operation on the requested object. For example, "read
@@ -607,7 +609,7 @@ fn rank(query: &str, terms: &[&str], actions: bool, entry: &IndexEntry) -> Optio
     if text.name.contains(query) && text.alias_matches(query).is_none() {
         return Some(1);
     }
-    Some(if all_terms_in_name { 2 } else { 3 })
+    Some(rank)
 }
 
 fn domain_names(entries: &[IndexEntry]) -> Vec<String> {
@@ -954,6 +956,8 @@ mod tests {
             ("Actions run logs", "getWorkflowRunLogs"),
             ("actions settings", "repoEdit"),
             ("actions team", "orgCreateTeam"),
+            ("actions runs branch", "getWorkflowRuns"),
+            ("actions runners online", "getUserRunners"),
             ("show PR", "repoGetPullRequest"),
             ("read file", "repoGetRawFile"),
             ("remove branch", "repoDeleteBranch"),

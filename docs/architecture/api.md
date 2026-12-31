@@ -18,8 +18,8 @@ still run by exact name but are hidden from listings and search.
 
 In `catalog_search`, `CI` selects operations with an `actions` path segment
 and hand-written tools that mention Actions. `Actions` also finds related
-settings in other operations' guidance. For Actions endpoints, the remaining
-keywords in either search must match the name, operation id, domain or summary.
+settings in other operations' guidance. Both searches use guidance for
+additional keywords when no direct result matches, such as `CI runs branch`.
 Guidance can mention related operations, such as cancelling a run when
 explaining how to disable a workflow. The `PR` and `PRs` aliases still find
 pull requests mentioned in guidance. In multiword queries, `read` and `show`
