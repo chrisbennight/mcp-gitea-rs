@@ -36,7 +36,9 @@ use crate::{IndexEntry, SENSITIVE_RESULT_META, json_object_schema, required_argu
 pub(crate) struct SearchText {
     name: String,
     operation_id: String,
-    description: String,
+    summary: String,
+    guidance: String,
+    actions: bool,
 }
 
 impl SearchText {
@@ -45,30 +47,49 @@ impl SearchText {
         operation_id: Option<&str>,
         summary: &str,
         guidance: Option<&str>,
+        path: Option<&str>,
     ) -> Self {
         Self {
             name: name.to_lowercase(),
             operation_id: operation_id.unwrap_or_default().to_lowercase(),
-            description: format!("{summary} {}", guidance.unwrap_or_default()).to_lowercase(),
+            summary: summary.to_lowercase(),
+            guidance: guidance.unwrap_or_default().to_lowercase(),
+            // Hand-written tools have descriptions but no API path.
+            actions: path.map_or_else(
+                || summary.split_whitespace().any(|word| word == "Actions"),
+                |path| path.split('/').any(|segment| segment == "actions"),
+            ),
         }
     }
 
     fn alias_matches(&self, term: &str) -> Option<bool> {
         match term {
             "pr" | "prs" => Some(
-                self.description.contains("pull request") || self.name.contains("pull_request"),
+                self.summary.contains("pull request")
+                    || self.guidance.contains("pull request")
+                    || self.name.contains("pull_request"),
             ),
-            "ci" => {
-                Some(self.name.starts_with("actions.") || self.operation_id.contains("actions"))
-            }
+            "ci" => Some(self.actions),
+            "actions" => Some(
+                self.actions
+                    || self
+                        .guidance
+                        .split(|c: char| !c.is_alphanumeric())
+                        .any(|word| word == "actions"),
+            ),
             _ => None,
         }
     }
 
-    fn name_matches(&self, term: &str, domain: &str) -> bool {
-        self.alias_matches(term).unwrap_or_else(|| {
-            self.name.contains(term) || self.operation_id.contains(term) || domain.contains(term)
-        })
+    fn verb_matches(&self, term: &str) -> bool {
+        let prefix = match term {
+            "read" | "show" => "get_",
+            "remove" => "delete_",
+            _ => return false,
+        };
+        self.name
+            .split_once('.')
+            .is_some_and(|(_, name)| name.starts_with(prefix))
     }
 }
 
@@ -193,6 +214,7 @@ pub fn search(arguments: &SearchArguments, entries: &[IndexEntry]) -> Result<Val
         .trim()
         .to_lowercase();
     let terms: Vec<&str> = query.split_whitespace().collect();
+    let actions = terms.iter().any(|term| matches!(*term, "ci" | "actions"));
 
     let mut matches: Vec<(u8, &IndexEntry)> = entries
         .iter()
@@ -212,7 +234,7 @@ pub fn search(arguments: &SearchArguments, entries: &[IndexEntry]) -> Result<Val
             {
                 return None;
             }
-            let rank = rank(&query, &terms, entry)?;
+            let rank = rank(&query, &terms, actions, entry)?;
             Some((rank, entry))
         })
         .collect();
@@ -544,27 +566,47 @@ fn describe_hand_written(tool: &Tool, detail: DetailLevel) -> Value {
 ///
 /// `None` means a term matched nowhere. An empty query matches everything at
 /// the weakest rank, so bare filters still list their whole selection.
-fn rank(query: &str, terms: &[&str], entry: &IndexEntry) -> Option<u8> {
+fn rank(query: &str, terms: &[&str], actions: bool, entry: &IndexEntry) -> Option<u8> {
     if terms.is_empty() {
         return Some(3);
     }
     let text = &entry.search;
-    for term in terms {
-        let in_name = text.name_matches(term, &entry.domain);
-        // Short aliases are semantic matches, never substrings such as "property".
-        if !in_name && (text.alias_matches(term).is_some() || !text.description.contains(term)) {
-            return None;
-        }
-    }
     if text.name == query || text.operation_id == query {
         return Some(0);
+    }
+    let mut all_terms_in_name = true;
+    for term in terms {
+        if let Some(matched) = text.alias_matches(term) {
+            if !matched {
+                return None;
+            }
+        } else if !(text.name.contains(term)
+            || text.operation_id.contains(term)
+            || entry.domain.contains(term)
+            || (terms.len() > 1 && text.verb_matches(term)))
+        {
+            // Actions guidance often refers to a different operation. For
+            // example, disabling a workflow points to cancellation, and
+            // deleting a run mentions its logs.
+            if !text.summary.contains(term)
+                && ((actions && text.actions) || !text.guidance.contains(term))
+            {
+                return None;
+            }
+            all_terms_in_name = false;
+        }
+    }
+    // Prefer an operation on the requested object. For example, "read
+    // file" should find get_raw_file ahead of get_pull_request_files.
+    if let [verb, object] = terms
+        && text.verb_matches(verb)
+        && text.name.ends_with(object)
+    {
+        return Some(1);
     }
     if text.name.contains(query) && text.alias_matches(query).is_none() {
         return Some(1);
     }
-    let all_terms_in_name = terms
-        .iter()
-        .all(|term| text.name_matches(term, &entry.domain));
     Some(if all_terms_in_name { 2 } else { 3 })
 }
 
@@ -663,7 +705,7 @@ fn search_tool() -> Tool {
                     "type": "string",
                     "maxLength": MAX_QUERY_CHARS,
                     "description": "whitespace-separated terms matched against name, \
-                                    operation id, domain, summary, and guidance; CI means Actions and PR means pull request"
+                                    operation id, domain, summary, and guidance. CI means Actions. Actions also finds related settings. PR means pull request."
                 },
                 "domain": {
                     "type": "string",
@@ -900,6 +942,60 @@ mod tests {
 
     fn matches(value: &Value) -> &Vec<Value> {
         value["matches"].as_array().expect("matches array")
+    }
+
+    #[test]
+    fn common_queries_find_the_intended_operation_on_the_first_three_rows() {
+        for (query, expected) in [
+            ("cancel CI", "cancelWorkflowRun"),
+            ("force cancel CI", "forceCancelWorkflowRun"),
+            ("rerun CI", "rerunWorkflowRun"),
+            ("CI logs", "downloadActionsRunJobLogs"),
+            ("Actions run logs", "getWorkflowRunLogs"),
+            ("actions settings", "repoEdit"),
+            ("actions team", "orgCreateTeam"),
+            ("show PR", "repoGetPullRequest"),
+            ("read file", "repoGetRawFile"),
+            ("remove branch", "repoDeleteBranch"),
+        ] {
+            let value = search_value(&SearchArguments {
+                query: Some(query.into()),
+                limit: Some(3),
+                ..SearchArguments::default()
+            });
+            assert!(
+                matches(&value)
+                    .iter()
+                    .any(|row| row["operation_id"] == expected),
+                "{query} should find {expected}: {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn actions_search_distinguishes_cancellation_from_disabling_and_reactions() {
+        for alias in ["CI", "Actions"] {
+            let all = search_value(&SearchArguments {
+                query: Some(alias.into()),
+                limit: Some(1000),
+                ..SearchArguments::default()
+            });
+            assert!(
+                matches(&all)
+                    .iter()
+                    .all(|row| !row["name"].as_str().unwrap().contains("reactions"))
+            );
+            let cancel = search_value(&SearchArguments {
+                query: Some(format!("cancel {alias}")),
+                ..SearchArguments::default()
+            });
+            assert_eq!(matches(&cancel)[0]["operation_id"], "cancelWorkflowRun");
+            assert!(
+                matches(&cancel)
+                    .iter()
+                    .all(|row| row["operation_id"] != "ActionsDisableWorkflow")
+            );
+        }
     }
 
     #[test]
