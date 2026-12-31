@@ -62,25 +62,6 @@ impl SearchText {
         }
     }
 
-    fn alias_matches(&self, term: &str) -> Option<bool> {
-        match term {
-            "pr" | "prs" => Some(
-                self.summary.contains("pull request")
-                    || self.guidance.contains("pull request")
-                    || self.name.contains("pull_request"),
-            ),
-            "ci" => Some(self.actions),
-            "actions" => Some(
-                self.actions
-                    || self
-                        .guidance
-                        .split(|c: char| !c.is_alphanumeric())
-                        .any(|word| word == "actions"),
-            ),
-            _ => None,
-        }
-    }
-
     fn verb_matches(&self, term: &str) -> bool {
         let prefix = match term {
             "read" | "show" => "get_",
@@ -579,11 +560,30 @@ fn rank(query: &str, terms: &[&str], entry: &IndexEntry) -> Option<u8> {
     }
     let mut rank = 2;
     for term in terms {
-        if let Some(matched) = text.alias_matches(term) {
-            if !matched {
-                return None;
+        match *term {
+            "ci" | "actions" if text.actions => continue,
+            "pr" | "prs"
+                if text.name.contains("pull_request") || text.summary.contains("pull request") =>
+            {
+                continue;
             }
-        } else if !(text.name.contains(term)
+            "actions"
+                if text
+                    .guidance
+                    .split(|c: char| !c.is_alphanumeric())
+                    .any(|word| word == "actions") =>
+            {
+                rank = GUIDANCE_ONLY;
+                continue;
+            }
+            "pr" | "prs" if text.guidance.contains("pull request") => {
+                rank = GUIDANCE_ONLY;
+                continue;
+            }
+            "ci" | "actions" | "pr" | "prs" => return None,
+            _ => {}
+        }
+        if !(text.name.contains(term)
             || text.operation_id.contains(term)
             || entry.domain.contains(term)
             || (terms.len() > 1 && text.verb_matches(term)))
@@ -593,10 +593,12 @@ fn rank(query: &str, terms: &[&str], entry: &IndexEntry) -> Option<u8> {
             } else if text.guidance.contains(term) {
                 // A log or cancellation lookup should not suggest deleting a
                 // run or disabling a workflow because the guidance mentions it.
-                if terms.len() == 2
-                    && terms.contains(&"ci")
+                if terms.contains(&"ci")
                     && matches!(*term, "cancel" | "logs")
                     && entry.risk != "read"
+                    && !terms
+                        .iter()
+                        .any(|word| matches!(*word, "delete" | "remove" | "disable"))
                 {
                     return None;
                 }
@@ -606,6 +608,9 @@ fn rank(query: &str, terms: &[&str], entry: &IndexEntry) -> Option<u8> {
             }
         }
     }
+    if rank == GUIDANCE_ONLY {
+        return Some(rank);
+    }
     // Prefer an operation on the requested object. For example, "read
     // file" should find get_raw_file ahead of get_pull_request_files.
     if let [verb, object] = terms
@@ -614,7 +619,7 @@ fn rank(query: &str, terms: &[&str], entry: &IndexEntry) -> Option<u8> {
     {
         return Some(1);
     }
-    if text.name.contains(query) && text.alias_matches(query).is_none() {
+    if text.name.contains(query) && !matches!(query, "ci" | "actions" | "pr" | "prs") {
         return Some(1);
     }
     Some(rank)
@@ -969,6 +974,7 @@ mod tests {
             ("actions workflow event", "getWorkflowRuns"),
             ("CI workflow event", "getWorkflowRuns"),
             ("CI run workflow", "ActionsDispatchWorkflow"),
+            ("CI delete logs", "deleteActionRun"),
             ("show PR", "repoGetPullRequest"),
             ("read file", "repoGetRawFile"),
             ("remove branch", "repoDeleteBranch"),
@@ -989,6 +995,17 @@ mod tests {
 
     #[test]
     fn actions_search_distinguishes_cancellation_from_disabling_and_reactions() {
+        let page = search_value(&SearchArguments {
+            query: Some("Actions".into()),
+            domain: Some("organization".into()),
+            limit: Some(3),
+            ..SearchArguments::default()
+        });
+        assert!(
+            matches(&page)
+                .iter()
+                .all(|row| row["operation_id"] != "orgCreateTeam")
+        );
         for alias in ["CI", "Actions"] {
             let all = search_value(&SearchArguments {
                 query: Some(alias.into()),
@@ -1009,13 +1026,18 @@ mod tests {
                 matches(&cancel)[1]["operation_id"],
                 "forceCancelWorkflowRun"
             );
-            if alias == "CI" {
-                assert!(
-                    matches(&cancel)
-                        .iter()
-                        .all(|row| row["operation_id"] != "ActionsDisableWorkflow")
-                );
-            }
+        }
+        for query in ["cancel CI", "cancel CI workflow"] {
+            let cancel = search_value(&SearchArguments {
+                query: Some(query.into()),
+                ..SearchArguments::default()
+            });
+            assert_eq!(matches(&cancel)[0]["operation_id"], "cancelWorkflowRun");
+            assert!(
+                matches(&cancel)
+                    .iter()
+                    .all(|row| row["operation_id"] != "ActionsDisableWorkflow")
+            );
         }
     }
 

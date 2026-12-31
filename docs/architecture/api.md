@@ -19,8 +19,8 @@ still run by exact name but are hidden from listings and search.
 In `catalog_search`, `CI` selects operations with an `actions` path segment
 and hand-written tools that mention Actions. `Actions` also finds related
 settings in other operations' guidance. Direct matches rank above guidance.
-The short queries `CI logs` and `cancel CI` omit writes matching the keyword
-only in guidance, so a log search does not suggest deleting a run.
+For `CI` queries, a mention of `logs` or `cancel` only in guidance does not
+suggest a write unless the query also says `delete`, `remove` or `disable`.
 `Run workflow` prioritizes dispatch. The `PR` and `PRs` aliases still find
 pull requests mentioned in guidance. In multiword queries, `read` and `show`
 also match get operations, and `remove` matches delete operations.
