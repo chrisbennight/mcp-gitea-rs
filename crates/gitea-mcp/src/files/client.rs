@@ -7,7 +7,7 @@ use super::*;
 use crate::{owners::ResourceOwner, resources::ResourceStore};
 
 const CLIENT_PREFIX: &str = "gitea-upload://prepared/";
-/// References outlive their use, so this bounds the memory they hold.
+/// Unused references outlive their upload, so this bounds the memory they hold.
 const MAX_CLIENT_UPLOADS: usize = 1024;
 
 pub(super) struct ClientUpload {
@@ -72,6 +72,11 @@ impl FilePlane {
             .filter(|upload| upload.owner.as_ref() == owner)
             .map(|upload| upload.staged_uri.clone())
             .ok_or(FileError::Unavailable)
+    }
+
+    /// Drop the reference to a staged file that was taken.
+    pub(super) fn forget_client_upload(&self, staged_uri: &str) {
+        lock(&self.client_uploads).retain(|_, upload| upload.staged_uri != staged_uri);
     }
 
     /// Authorize one download of a stored result owned by this identity.

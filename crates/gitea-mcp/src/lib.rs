@@ -1377,7 +1377,7 @@ impl GiteaMcp {
             discovery::DESCRIBE_TOOL,
             params.arguments,
         )?;
-        let value = discovery::describe(&arguments, &Self::list_tools_payload().tools)?;
+        let value = discovery::describe(&arguments, &self.published_tools().tools)?;
         self.bound_value(discovery::DESCRIBE_TOOL, &value, false)
     }
 }
@@ -1624,6 +1624,7 @@ pub(crate) fn published_validator(tool: &str) -> Option<&'static jsonschema::Val
             GiteaMcp::list_tools_payload()
                 .tools
                 .iter()
+                .chain(&client_files::tools())
                 .map(|published| {
                     let schema = Value::Object(published.input_schema.as_ref().clone());
                     let validator =
@@ -2335,6 +2336,7 @@ pub(crate) fn hand_written_domain(tool: &str) -> &'static str {
             "repository"
         }
         package_upload::TOOL_NAME => "package",
+        client_files::UPLOAD_TOOL | client_files::DOWNLOAD_TOOL => "file",
         selection::TOOL => "result",
         discovery::SEARCH_TOOL | discovery::DESCRIBE_TOOL => "catalog",
         lanes::READ_TOOL

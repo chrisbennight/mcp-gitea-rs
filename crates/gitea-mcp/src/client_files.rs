@@ -17,8 +17,8 @@ use crate::{
     files::{AuthorizeDownloadParams, AuthorizeUploadParams, FileDigest},
 };
 
-const UPLOAD_TOOL: &str = "prepare_upload";
-const DOWNLOAD_TOOL: &str = "prepare_download";
+pub(crate) const UPLOAD_TOOL: &str = "prepare_upload";
+pub(crate) const DOWNLOAD_TOOL: &str = "prepare_download";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -387,11 +387,14 @@ impl FilePlane {
             .strip_prefix(PACKAGE_STAGED_PREFIX)
             .filter(|id| packages::is_token(id))
             .ok_or(FileError::Unavailable)?;
-        self.packages
+        let package = self
+            .packages
             .as_ref()
             .ok_or(FileError::Unavailable)?
             .take(id)
-            .await
+            .await?;
+        self.forget_client_upload(uri);
+        Ok(package)
     }
 
     /// Consume one upload ticket and stage its verified bytes in memory.
@@ -503,6 +506,7 @@ impl FilePlane {
         if Instant::now() > staged.expires_at {
             return Err(FileError::Unavailable);
         }
+        self.forget_client_upload(uri);
         Ok(Zeroizing::new(std::mem::take(&mut staged.bytes)))
     }
 
@@ -626,6 +630,20 @@ mod tests {
             plane.take_secret(&authorized.file.uri),
             Err(FileError::Unavailable)
         ));
+    }
+
+    #[test]
+    fn a_used_client_upload_is_forgotten() {
+        let plane = FilePlane::new("https://files.test", Duration::from_mins(1)).unwrap();
+        let (uri, link) = plane
+            .prepare_upload("https://files.test", None, AuthorizeUploadParams::default())
+            .unwrap();
+        let id = link.url.rsplit('/').next().unwrap();
+        let credential = &link.headers[TRANSFER_CREDENTIAL_HEADER];
+        plane.receive(id, credential, b"made-up value").unwrap();
+        let staged = plane.resolve_upload(None, uri).unwrap();
+        plane.take_secret(&staged).unwrap();
+        assert!(lock(&plane.client_uploads).is_empty());
     }
 
     #[test]

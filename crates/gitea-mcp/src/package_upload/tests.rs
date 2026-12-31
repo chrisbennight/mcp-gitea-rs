@@ -310,6 +310,17 @@ async fn a_prepared_file_is_published_only_for_its_caller() {
         server.for_owner(owner).unwrap()
     };
 
+    for tool in ["prepare_upload", "prepare_download"] {
+        let describe = CallToolRequestParams::new("catalog_describe")
+            .with_arguments(Map::from_iter([("operation_id".to_owned(), json!(tool))]));
+        let described = server.invoke_tool(describe).await.unwrap();
+        assert_ne!(described.is_error, Some(true), "{described:?}");
+    }
+    let null_size = CallToolRequestParams::new("prepare_upload")
+        .with_arguments(Map::from_iter([("size".to_owned(), Value::Null)]));
+    let refused = server.invoke_tool(null_size).await.unwrap();
+    assert_eq!(refused.is_error, Some(true), "{refused:?}");
+
     let prepared = caller("alice").invoke_tool(prepare).await.unwrap();
     let prepared = prepared.structured_content.unwrap();
     let upload = &prepared["upload"];
