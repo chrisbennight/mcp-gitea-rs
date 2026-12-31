@@ -168,11 +168,8 @@ pub enum DetailLevel {
 
 /// Filter and rank the index rows.
 ///
-/// Every whitespace-separated query term must match somewhere — the row's name,
-/// operation id, domain, or summary, case-insensitively — so adding a term
-/// narrows rather than widens. Ranking puts an exact name first, then name
-/// matches, then everything that matched only through its summary; ties break
-/// on the name so a repeated call pages through a stable order.
+/// Every term must match. Exact names and operation IDs rank first, followed
+/// by name matches, summaries and guidance. Ties break on name for stable pages.
 ///
 /// A result with no matches at all names the available domains instead of
 /// returning a bare empty list, because the caller's next move is a different
@@ -214,7 +211,6 @@ pub fn search(arguments: &SearchArguments, entries: &[IndexEntry]) -> Result<Val
         .trim()
         .to_lowercase();
     let terms: Vec<&str> = query.split_whitespace().collect();
-    let actions = terms.iter().any(|term| matches!(*term, "ci" | "actions"));
 
     let mut matches: Vec<(u8, &IndexEntry)> = entries
         .iter()
@@ -238,10 +234,10 @@ pub fn search(arguments: &SearchArguments, entries: &[IndexEntry]) -> Result<Val
             Some((rank, entry))
         })
         .collect();
-    // Actions guidance can name other operations. Prefer direct matches for
-    // cancellation and logs, but keep filters described only in guidance.
-    if actions && matches.iter().any(|(rank, _)| *rank < GUIDANCE_ONLY) {
-        matches.retain(|(rank, _)| *rank < GUIDANCE_ONLY);
+    // A CI log lookup should not suggest deleting a run just because that
+    // also deletes logs. Keep reads whose filters appear only in guidance.
+    if terms.contains(&"ci") && matches.iter().any(|(rank, _)| *rank < GUIDANCE_ONLY) {
+        matches.retain(|(rank, entry)| *rank < GUIDANCE_ONLY || entry.risk == "read");
     }
     matches.sort_by(|left, right| (left.0, &left.1.name).cmp(&(right.0, &right.1.name)));
 
@@ -958,6 +954,8 @@ mod tests {
             ("actions team", "orgCreateTeam"),
             ("actions runs branch", "getWorkflowRuns"),
             ("actions runners online", "getUserRunners"),
+            ("actions workflow event", "getWorkflowRuns"),
+            ("CI workflow event", "getWorkflowRuns"),
             ("show PR", "repoGetPullRequest"),
             ("read file", "repoGetRawFile"),
             ("remove branch", "repoDeleteBranch"),
@@ -994,11 +992,17 @@ mod tests {
                 ..SearchArguments::default()
             });
             assert_eq!(matches(&cancel)[0]["operation_id"], "cancelWorkflowRun");
-            assert!(
-                matches(&cancel)
-                    .iter()
-                    .all(|row| row["operation_id"] != "ActionsDisableWorkflow")
+            assert_eq!(
+                matches(&cancel)[1]["operation_id"],
+                "forceCancelWorkflowRun"
             );
+            if alias == "CI" {
+                assert!(
+                    matches(&cancel)
+                        .iter()
+                        .all(|row| row["operation_id"] != "ActionsDisableWorkflow")
+                );
+            }
         }
     }
 
