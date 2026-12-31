@@ -234,11 +234,6 @@ pub fn search(arguments: &SearchArguments, entries: &[IndexEntry]) -> Result<Val
             Some((rank, entry))
         })
         .collect();
-    // A CI log lookup should not suggest deleting a run just because that
-    // also deletes logs. Keep reads whose filters appear only in guidance.
-    if terms.contains(&"ci") && matches.iter().any(|(rank, _)| *rank < GUIDANCE_ONLY) {
-        matches.retain(|(rank, entry)| *rank < GUIDANCE_ONLY || entry.risk == "read");
-    }
     matches.sort_by(|left, right| (left.0, &left.1.name).cmp(&(right.0, &right.1.name)));
 
     let total = matches.len();
@@ -574,6 +569,14 @@ fn rank(query: &str, terms: &[&str], entry: &IndexEntry) -> Option<u8> {
     if text.name == query || text.operation_id == query {
         return Some(0);
     }
+    // “Run workflow” asks to dispatch one. “Workflow run” names a resource.
+    if matches!(
+        terms,
+        ["run", "workflow"] | ["ci" | "actions", "run", "workflow"]
+    ) && text.operation_id == "actionsdispatchworkflow"
+    {
+        return Some(1);
+    }
     let mut rank = 2;
     for term in terms {
         if let Some(matched) = text.alias_matches(term) {
@@ -588,6 +591,15 @@ fn rank(query: &str, terms: &[&str], entry: &IndexEntry) -> Option<u8> {
             if text.summary.contains(term) {
                 rank = rank.max(3);
             } else if text.guidance.contains(term) {
+                // A log or cancellation lookup should not suggest deleting a
+                // run or disabling a workflow because the guidance mentions it.
+                if terms.len() == 2
+                    && terms.contains(&"ci")
+                    && matches!(*term, "cancel" | "logs")
+                    && entry.risk != "read"
+                {
+                    return None;
+                }
                 rank = GUIDANCE_ONLY;
             } else {
                 return None;
@@ -956,6 +968,7 @@ mod tests {
             ("actions runners online", "getUserRunners"),
             ("actions workflow event", "getWorkflowRuns"),
             ("CI workflow event", "getWorkflowRuns"),
+            ("CI run workflow", "ActionsDispatchWorkflow"),
             ("show PR", "repoGetPullRequest"),
             ("read file", "repoGetRawFile"),
             ("remove branch", "repoDeleteBranch"),
