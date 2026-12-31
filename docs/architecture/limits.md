@@ -2,6 +2,10 @@
 
 ## Concurrency
 
+At debug level, the server records the published tool name, elapsed milliseconds
+and free execution slots at admission. It also records capacity refusals.
+These events omit arguments and results.
+
 - HTTP requests and MCP tool calls have separate process-wide limits, because a
   streamed HTTP response can start before its tool call finishes. Listing,
   reading and calling all use the tool-call limit, with or without an MCP
@@ -50,7 +54,8 @@ the sensitivity flag of the original result.
   access token sent as the bearer, without `X-MCP-Identity`, identifies the
   caller by the Authentik issuer and subject.
 - The store limits each item and the total. Per-caller bookkeeping is limited
-  separately. Stored data is freed only after its last reader finishes. File
+  separately. Refusing a new result for lack of space preserves earlier
+  unexpired results. Stored data is freed only after its last reader finishes. File
   transfers limit concurrency and streaming time.
 
 ## Package uploads

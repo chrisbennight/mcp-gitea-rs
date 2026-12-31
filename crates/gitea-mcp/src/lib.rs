@@ -319,6 +319,7 @@ impl GiteaMcp {
 
     fn execution_permit(&self) -> Result<tokio::sync::SemaphorePermit<'_>, McpError> {
         self.execution_slots.try_acquire().map_err(|_| {
+            tracing::debug!(target: "gitea_server::diagnostics", "execution capacity full");
             McpError::internal_error(
                 "Server execution capacity is busy; no upstream request was sent",
                 Some(json!({"code": "gitea_execution_busy", "outcome": "not_sent"})),
@@ -334,7 +335,8 @@ impl GiteaMcp {
     /// failed. Only successful payloads are subject to the context ceiling.
     fn operation_result(
         &self,
-        response: gitea_api::OperationResponse,
+        mut response: gitea_api::OperationResponse,
+        binary: Option<Vec<u8>>,
         sensitive: bool,
         declared: Option<&str>,
         identity: Option<(&OperationSpec, lanes::Lane)>,
@@ -348,6 +350,24 @@ impl GiteaMcp {
             result.is_error = Some(true);
             result.meta = meta;
             return Ok(result);
+        }
+        if let Some(mut bytes) = binary {
+            let effective = response.content_type.as_deref().or(declared).unwrap_or("");
+            // Ill-formed text keeps its JSON envelope. Binary files whose
+            // base64 alone exceeds the ceiling go straight to storage.
+            let encoded = base64::encoded_len(bytes.len(), true).unwrap_or(usize::MAX);
+            if encoded > self.policy.context_ceiling_bytes && !is_textual_media_type(effective) {
+                let media_type = bounded_media_type(
+                    response
+                        .content_type
+                        .as_deref()
+                        .unwrap_or("application/octet-stream"),
+                );
+                // The store charges by length. Release spare transport capacity.
+                bytes.shrink_to_fit();
+                return Ok(self.store_response(&response, meta.as_ref(), bytes, &media_type));
+            }
+            response = response.with_binary(bytes);
         }
         // The success path sets `is_error` and the metadata while fitting, so
         // that both are inside the measurement rather than added to a reply
@@ -364,30 +384,38 @@ impl GiteaMcp {
         declared: Option<&str>,
     ) -> Result<CallToolResult, McpError> {
         let encode_failed = || McpError::internal_error("failed to encode Gitea result", None);
-        let sensitive = meta_is_sensitive(meta);
-
-        // The ceiling is compared against the assembled tool result, because
-        // that is what the transport serialises. Nothing smaller is a safe
-        // proxy: base64 inflates binary by a third, JSON escaping expands
-        // awkward text, the envelope carries declared headers, and
-        // `CallToolResult::structured` additionally repeats the whole document
-        // as an escaped text block — so the reply is well over twice the size of
-        // the value handed to it.
-        let (payload, media_type) = payload_bytes(response, declared).ok_or_else(encode_failed)?;
-        let mut inline = CallToolResult::structured(
-            serde_json::to_value(response).map_err(|_| encode_failed())?,
-        );
-        inline.is_error = Some(false);
-        inline.meta = meta.cloned();
-        if measured_len(&inline) <= self.policy.context_ceiling_bytes {
-            return Ok(inline);
+        let ceiling = self.policy.context_ceiling_bytes;
+        // A payload already larger than the ceiling cannot fit inside the
+        // envelope. Smaller ones still need the exact check including headers,
+        // escaping, metadata and the second copy in the MCP text block.
+        if encoded_len_within(&response.data, ceiling).is_some() {
+            let mut inline = CallToolResult::structured(
+                serde_json::to_value(response).map_err(|_| encode_failed())?,
+            );
+            inline.is_error = Some(false);
+            inline.meta = meta.cloned();
+            if encoded_len_within(&inline, ceiling).is_some() {
+                return Ok(inline);
+            }
         }
 
+        let (payload, media_type) = payload_bytes(response, declared).ok_or_else(encode_failed)?;
+        Ok(self.store_response(response, meta, payload, &media_type))
+    }
+
+    fn store_response(
+        &self,
+        response: &gitea_api::OperationResponse,
+        meta: Option<&MetaObject>,
+        payload: Vec<u8>,
+        media_type: &str,
+    ) -> CallToolResult {
+        let sensitive = meta_is_sensitive(meta);
         let payload_bytes_len = payload.len();
         let preview = text_preview(&response.data, &payload);
         let stored = self
             .store
-            .insert(&response.operation_id, &media_type, sensitive, payload);
+            .insert(&response.operation_id, media_type, sensitive, payload);
 
         let retention = self.retention(stored.as_ref(), payload_bytes_len);
 
@@ -400,17 +428,16 @@ impl GiteaMcp {
             "payload": retention,
         });
         if let Some(pagination) = &response.pagination {
-            summary["pagination"] =
-                serde_json::to_value(pagination).map_err(|_| encode_failed())?;
+            summary["pagination"] = json!(pagination);
         }
         let link = resource_link(stored.as_ref().ok(), payload_bytes_len);
-        Ok(fit_reply_to_ceiling(
+        fit_reply_to_ceiling(
             summary,
             link.as_ref(),
             preview,
             meta,
             self.policy.context_ceiling_bytes,
-        ))
+        )
     }
 
     /// How a displaced payload is accounted for, whether or not it was kept.
@@ -480,16 +507,14 @@ impl GiteaMcp {
         value: &Value,
         sensitive: bool,
     ) -> Result<CallToolResult, McpError> {
-        let mut inline = CallToolResult::structured(value.clone());
-        inline.is_error = Some(false);
-        if sensitive {
-            inline.meta = Some(MetaObject(Map::from_iter([(
-                SENSITIVE_RESULT_META.to_string(),
-                Value::Bool(true),
-            )])));
-        }
-        if measured_len(&inline) <= self.policy.context_ceiling_bytes {
-            return Ok(inline);
+        let ceiling = self.policy.context_ceiling_bytes;
+        if encoded_len_within(value, ceiling).is_some() {
+            let mut inline = CallToolResult::structured(value.clone());
+            inline.is_error = Some(false);
+            inline.meta = result_meta(sensitive, None);
+            if encoded_len_within(&inline, ceiling).is_some() {
+                return Ok(inline);
+            }
         }
 
         let payload = serde_json::to_vec(value)
@@ -629,13 +654,23 @@ impl GiteaMcp {
         mut params: CallToolRequestParams,
     ) -> Result<CallToolResult, McpError> {
         let _permit = self.execution_permit()?;
-        if !is_published_tool(&params.name) {
+        let Some(tool) = published_tool_name(&params.name) else {
             return Err(unknown_tool(&params.name, params.arguments.as_ref()));
-        }
+        };
+        let started = std::time::Instant::now();
+        let free_slots = self.execution_slots.available_permits();
         if let Some(arguments) = params.arguments.as_mut() {
             rewrite_whole_numbers(arguments);
         }
-        match self.run_tool(params).await {
+        let result = self.run_tool(params).await;
+        tracing::debug!(
+            target: "gitea_server::diagnostics",
+            tool = %tool,
+            free_slots,
+            elapsed_ms = started.elapsed().as_millis(),
+            "tool finished"
+        );
+        match result {
             Ok(result) => Ok(result),
             Err(error) if is_caller_rejection(&error) => Ok(self.failure_result(
                 &error.message,
@@ -910,7 +945,7 @@ impl GiteaMcp {
         // upstream echo must not turn a credential input into output.
         response.data = Value::Null;
         let identity = (operation, lanes::lane_of(operation));
-        self.operation_result(response, false, None, Some(identity))
+        self.operation_result(response, None, false, None, Some(identity))
     }
 
     /// Create a token for another account and write it into repository
@@ -1227,7 +1262,7 @@ impl GiteaMcp {
         if response.success {
             response.data = merged;
         }
-        self.operation_result(response, false, None, Some(identity))
+        self.operation_result(response, None, false, None, Some(identity))
     }
 
     /// Execute one catalog operation through a lane: same schema validation,
@@ -1258,16 +1293,17 @@ impl GiteaMcp {
         }
         let response = self
             .client
-            .execute_operation(operation, operation_arguments)
+            .execute_operation_with_binary(operation, operation_arguments)
             .await;
-        let response = match response {
+        let (response, binary) = match response {
             Ok(response) => response,
             Err(error) => return gitea_failure(self, &error, Some((operation, lane))),
         };
         self.operation_result(
             response,
+            binary,
             operation.secret_result,
-            operation.produces.as_slice().first().map(String::as_str),
+            operation.produces.first().map(String::as_str),
             Some((operation, lane)),
         )
     }
@@ -1731,8 +1767,8 @@ fn json_type_name(value: &Value) -> &'static str {
     }
 }
 
-/// Whether `name` is one of the tools this server publishes.
-fn is_published_tool(name: &str) -> bool {
+/// Only a name from the published registry can enter diagnostics.
+fn published_tool_name(name: &str) -> Option<&'static str> {
     static NAMES: LazyLock<std::collections::HashSet<String>> = LazyLock::new(|| {
         GiteaMcp::list_tools_payload()
             .tools
@@ -1740,7 +1776,7 @@ fn is_published_tool(name: &str) -> bool {
             .map(|tool| tool.name.into_owned())
             .collect()
     });
-    NAMES.contains(name)
+    NAMES.get(name).map(String::as_str)
 }
 
 /// Refuse a tool name this server does not publish.
@@ -2001,11 +2037,35 @@ fn meta_is_sensitive(meta: Option<&MetaObject>) -> bool {
         .unwrap_or(false)
 }
 
+/// Count serialized bytes without allocating a second copy. Stop as soon as
+/// the value cannot fit. An encoding failure also makes it ineligible.
+fn encoded_len_within<T: serde::Serialize + ?Sized>(value: &T, ceiling: usize) -> Option<usize> {
+    struct Remaining(usize);
+
+    impl std::io::Write for Remaining {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 = self
+                .0
+                .checked_sub(bytes.len())
+                .ok_or(std::io::ErrorKind::WriteZero)?;
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut remaining = Remaining(ceiling);
+    serde_json::to_writer(&mut remaining, value).ok()?;
+    Some(ceiling - remaining.0)
+}
+
 /// Serialized size of a value, as the transport will send it.
 fn measured_len<T: serde::Serialize>(value: &T) -> usize {
     // An unserializable reply is treated as unboundedly large so that shedding
     // still runs; it cannot be returned to a caller either way.
-    serde_json::to_vec(value).map_or(usize::MAX, |bytes| bytes.len())
+    encoded_len_within(value, usize::MAX).unwrap_or(usize::MAX)
 }
 
 /// Assemble the replacement reply and hold it to `ceiling`.
@@ -2286,6 +2346,7 @@ fn build_index_entries() -> Vec<IndexEntry> {
                         .and_then(Value::as_str),
                     tool.description.as_deref().unwrap_or_default(),
                     None,
+                    None,
                 ),
                 operation_id: meta
                     .and_then(|meta| meta.0.get("org.cacahuate/operationId"))
@@ -2313,6 +2374,7 @@ fn build_index_entries() -> Vec<IndexEntry> {
                     Some(&operation.operation_id),
                     &operation.summary,
                     operation.agent_guidance.as_deref(),
+                    Some(&operation.path),
                 ),
                 operation_id: Some(operation.operation_id.clone()),
                 administrative: operation.administrative,
@@ -6147,6 +6209,7 @@ mod tests {
             let writer = logs.clone();
             tracing::subscriber::set_global_default(
                 tracing_subscriber::fmt()
+                    .with_env_filter("gitea_server::diagnostics=debug")
                     .with_ansi(false)
                     .with_writer(move || writer.clone())
                     .finish(),
@@ -6155,6 +6218,29 @@ mod tests {
             logs
         });
         &LOGS
+    }
+
+    #[tokio::test]
+    async fn execution_diagnostics_use_only_known_tools_and_capacity() {
+        let logs = process_logs();
+        let mcp = offline_mcp().with_execution_limit(1);
+        let request = CallToolRequestParams::new(discovery::SEARCH_TOOL).with_arguments(
+            Map::from_iter([("query".into(), json!("private-query-marker"))]),
+        );
+        let slot = mcp.execution_permit().unwrap();
+        assert!(mcp.invoke_tool(request.clone()).await.is_err());
+        drop(slot);
+        mcp.invoke_tool(request).await.unwrap();
+        let output = logs.text();
+        assert!(output.contains("execution capacity full"));
+        assert!(
+            output
+                .lines()
+                .any(|line| line.contains("tool=catalog_search")
+                    && line.contains("free_slots=0")
+                    && line.contains("elapsed_ms="))
+        );
+        assert!(!output.contains("private-query-marker"));
     }
 
     #[tokio::test]
@@ -6796,7 +6882,7 @@ mod tests {
             total_count: Some(125),
             complete: Some(false),
         });
-        let result = mcp.operation_result(page, false, None, None).unwrap();
+        let result = mcp.operation_result(page, None, false, None, None).unwrap();
         let value = result.structured_content.as_ref().unwrap();
         assert_eq!(value["payload"]["retained"], true);
         assert_eq!(
@@ -6818,7 +6904,7 @@ mod tests {
         failure.success = false;
         failure.status = 500;
         let result = mcp
-            .operation_result(failure, false, None, None)
+            .operation_result(failure, None, false, None, None)
             .expect("result");
         assert!(result.structured_content.expect("structured")["data"].is_string());
         assert!(mcp.store.list().is_empty());
@@ -7114,25 +7200,26 @@ mod tests {
 
     #[test]
     fn a_binary_payload_is_stored_as_bytes_not_as_its_base64_envelope() {
-        // gitea-api hands binary back base64-encoded inside JSON, a third larger
-        // than the original. Storing that expansion would push an artifact the
-        // transport accepted past the object cap purely because of encoding.
         let mcp = bounded_mcp(small_policy(64));
         let raw = vec![0_u8; 65536];
-        let envelope = json!({"encoding": "base64", "content": BASE64_STANDARD.encode(&raw)});
+        let address = raw.as_ptr();
         let result = mcp
-            .bound_response(&response(envelope, "application/zip"), None, None)
+            .operation_result(
+                response(Value::Null, "application/zip"),
+                Some(raw),
+                true,
+                None,
+                None,
+            )
             .expect("bounded");
         let structured = result.structured_content.expect("structured");
 
         assert_eq!(structured["payload"]["bytes"], json!(65536));
         let uri = structured["payload"]["resource_uri"].as_str().expect("uri");
         let stored = mcp.store.read(uri).expect("stored");
-        assert_eq!(
-            stored.body.as_ref(),
-            raw.as_slice(),
-            "the original bytes, not the envelope"
-        );
+        assert_eq!(stored.body.as_ptr(), address, "the body was copied");
+        assert!(stored.body.iter().all(|byte| *byte == 0));
+        assert!(stored.sensitive);
         assert_eq!(stored.content_type, "application/zip");
     }
 

@@ -51,6 +51,12 @@ fn invalid(message: &'static str) -> McpError {
     McpError::invalid_params(message, None)
 }
 
+fn oversized() -> McpError {
+    invalid(
+        "selected item exceeds the reply bound; narrow its JSON pointer or fields, or download the complete payload",
+    )
+}
+
 pub fn tool() -> rmcp::model::Tool {
     use rmcp::model::{MetaObject, Tool, ToolAnnotations};
     use std::{borrow::Cow, sync::Arc};
@@ -151,57 +157,68 @@ pub fn select(
         Mode::Json => 20,
         _ => MAX_WINDOW_BYTES,
     });
-    let mut limit = requested_limit.min(resource.body.len().max(1));
-    let parsed = if matches!(arguments.mode, Mode::Json) {
+    let ceiling = MAX_REPLY_BYTES.min(ceiling);
+    let mut limit = requested_limit.min(ceiling).min(resource.body.len().max(1));
+    let mut source = if matches!(arguments.mode, Mode::Json) {
         if !crate::declares_json(&resource.content_type) || resource.body.len() > MAX_JSON_BYTES {
             return Err(invalid(
                 "JSON selection requires a JSON payload within 2 MiB; use the complete download for larger objects",
             ));
         }
-        Some(
+        Source::Json(
             serde_json::from_slice::<Value>(&resource.body)
                 .map_err(|_| invalid("retained payload is not valid JSON"))?,
         )
     } else {
-        None
+        let text = std::str::from_utf8(&resource.body)
+            .map_err(|_| invalid("text selection requires UTF-8; download binary payloads"))?;
+        if !text.is_char_boundary(arguments.offset) {
+            return Err(invalid(
+                "offset must be a UTF-8 byte boundary within the payload",
+            ));
+        }
+        let found = arguments
+            .text
+            .as_ref()
+            .and_then(|needle| text[arguments.offset..].find(needle));
+        Source::Text(text, found)
     };
     loop {
-        let selected = match arguments.mode {
-            Mode::Text | Mode::Search => text_selection(&resource.body, arguments, limit)?,
-            Mode::Json => json_selection(parsed.as_ref().expect("parsed JSON"), arguments, limit)?,
+        let selected = match &mut source {
+            Source::Json(value) => json_selection(value, arguments, &mut limit, ceiling)?,
+            Source::Text(text, found) => text_selection(text, *found, arguments, limit)?,
         };
         let value = json!({"uri":resource.uri,"source_bytes":resource.body.len(),"requested_limit":requested_limit,"selection":selected});
         let mut result = CallToolResult::structured(value);
         result.meta = crate::result_meta(resource.sensitive, None);
         result.is_error = Some(false);
-        let bytes = serde_json::to_vec(&result)
-            .map_err(|_| McpError::internal_error("failed to encode selection", None))?;
-        if bytes.len() <= MAX_REPLY_BYTES.min(ceiling) {
+        if crate::encoded_len_within(&result, ceiling).is_some() {
             return Ok(result);
         }
         if limit <= 1 {
-            return Err(invalid(
-                "selected item exceeds the reply bound; narrow its JSON pointer or fields, or download the complete payload",
-            ));
+            return Err(oversized());
         }
         limit /= 2;
     }
 }
 
-fn text_selection(bytes: &[u8], args: &Arguments, limit: usize) -> Result<Value, McpError> {
-    let text = std::str::from_utf8(bytes)
-        .map_err(|_| invalid("text selection requires UTF-8; download binary payloads"))?;
-    if !text.is_char_boundary(args.offset) {
-        return Err(invalid(
-            "offset must be a UTF-8 byte boundary within the payload",
-        ));
-    }
+enum Source<'a> {
+    Text(&'a str, Option<usize>),
+    Json(Value),
+}
+
+fn text_selection(
+    text: &str,
+    found: Option<usize>,
+    args: &Arguments,
+    limit: usize,
+) -> Result<Value, McpError> {
     let mut start = args.offset;
     let mut end = text.len().min(start.saturating_add(limit));
     let mut next = None;
     let mut truncated = end < text.len();
     if let Some(needle) = &args.text {
-        let Some(relative) = text[start..].find(needle) else {
+        let Some(relative) = found else {
             return Ok(
                 json!({"data":"","start":start,"end":start,"unit":"bytes","next_offset":null,"complete":true,"truncated":false,"matched":false}),
             );
@@ -213,23 +230,21 @@ fn text_selection(bytes: &[u8], args: &Arguments, limit: usize) -> Result<Value,
                 "search match exceeds the reply bound; use a shorter literal",
             ));
         }
-        start = text[..found].rfind('\n').map_or(0, |index| index + 1);
-        end = text[after..]
-            .find('\n')
-            .map_or(text.len(), |index| after + index + 1);
-        for _ in 0..args.context_lines.unwrap_or(2) {
-            if start > 0 {
-                start = text[..start - 1].rfind('\n').map_or(0, |index| index + 1);
-            }
-            end = text[end..]
-                .find('\n')
-                .map_or(text.len(), |index| end + index + 1);
-            if start == 0 && end == text.len() {
-                break;
-            }
-        }
+        // Inspect only lines that can affect this window, plus one byte
+        // to distinguish exact boundaries from truncated context.
         let left = found.saturating_sub((limit - needle.len()) / 2);
+        let from = text.floor_char_boundary(left.saturating_sub(1));
+        let context = args.context_lines.unwrap_or(2);
+        start = text[from..found]
+            .rmatch_indices('\n')
+            .nth(context)
+            .map_or(0, |(index, _)| from + index + 1);
         let bounded_start = start.max(left);
+        let until = text.floor_char_boundary(bounded_start.saturating_add(limit));
+        end = text[after..until]
+            .match_indices('\n')
+            .nth(context)
+            .map_or(text.len(), |(index, _)| after + index + 1);
         truncated = bounded_start > start || end > bounded_start.saturating_add(limit);
         start = bounded_start;
         end = end.min(start.saturating_add(limit));
@@ -252,39 +267,53 @@ fn text_selection(bytes: &[u8], args: &Arguments, limit: usize) -> Result<Value,
     )
 }
 
-fn json_selection(value: &Value, args: &Arguments, limit: usize) -> Result<Value, McpError> {
+fn json_selection(
+    value: &mut Value,
+    args: &Arguments,
+    limit: &mut usize,
+    ceiling: usize,
+) -> Result<Value, McpError> {
     let selected = value
-        .pointer(args.pointer.as_deref().unwrap_or(""))
+        .pointer_mut(args.pointer.as_deref().unwrap_or(""))
         .ok_or_else(|| invalid("JSON pointer does not identify a value"))?;
-    let project = |value: &Value| -> Result<Value, McpError> {
-        let Some(fields) = &args.fields else {
-            return Ok(value.clone());
+    let mut remaining = ceiling;
+    // Project in this request's private parse tree. Only clone what could
+    // fit in the reply, even if the first row contains a very large field.
+    let mut project = |value: &mut Value| -> Result<Option<Value>, McpError> {
+        if let Some(fields) = &args.fields {
+            value
+                .as_object_mut()
+                .ok_or_else(|| invalid("field selection requires JSON objects"))?
+                .retain(|key, _| fields.contains(key));
+        }
+        let Some(size) = crate::encoded_len_within(value, remaining) else {
+            return Ok(None);
         };
-        let object = value
-            .as_object()
-            .ok_or_else(|| invalid("field selection requires JSON objects"))?;
-        Ok(Value::Object(
-            fields
-                .iter()
-                .filter_map(|key| object.get(key).map(|value| (key.clone(), value.clone())))
-                .collect::<Map<_, _>>(),
-        ))
+        remaining -= size;
+        Ok(Some(value.clone()))
     };
-    let (data, end, total) = if let Some(rows) = selected.as_array() {
+    let (data, end, total) = if let Some(rows) = selected.as_array_mut() {
         if args.offset > rows.len() {
             return Err(invalid("row offset exceeds the selected array"));
         }
-        let end = rows.len().min(args.offset.saturating_add(limit));
-        let data = rows[args.offset..end]
-            .iter()
-            .map(project)
-            .collect::<Result<Vec<_>, _>>()?;
-        (json!(data), end, rows.len())
+        let mut data = Vec::new();
+        for row in rows[args.offset..].iter_mut().take(*limit) {
+            let Some(item) = project(row)? else {
+                if data.is_empty() {
+                    return Err(oversized());
+                }
+                break;
+            };
+            data.push(item);
+        }
+        *limit = data.len();
+        (Value::Array(data), args.offset + *limit, rows.len())
     } else {
         if args.offset != 0 {
             return Err(invalid("row offset only applies to arrays"));
         }
-        (project(selected)?, 1, 1)
+        *limit = 1;
+        (project(selected)?.ok_or_else(oversized)?, 1, 1)
     };
     let next = (end < total).then_some(end);
     Ok(
@@ -452,6 +481,26 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[test]
+    fn projection_stops_before_rows_beyond_the_reply_budget() {
+        let body = json!([{"id":1},{"id":"x".repeat(MAX_REPLY_BYTES)},false]);
+        let resource = resource(serde_json::to_vec(&body).unwrap(), "application/json");
+        let mut args = arguments(json!({"uri":resource.uri,"mode":"json","fields":["id"]}));
+        let page = select(&resource, &args)
+            .unwrap()
+            .structured_content
+            .unwrap();
+        assert_eq!(page["selection"]["data"], json!([{"id":1}]));
+        assert_eq!(page["selection"]["next_offset"], 1);
+        args.offset = 1;
+        assert!(
+            select(&resource, &args)
+                .unwrap_err()
+                .message
+                .contains("reply bound")
+        );
     }
 
     #[test]

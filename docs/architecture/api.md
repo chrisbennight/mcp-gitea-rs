@@ -16,6 +16,15 @@ operation and its three access-token operations: these are served only by the
 hand-written tools below, and the API tools refuse them with the tool to use. Operations that Gitea marks deprecated
 still run by exact name but are hidden from listings and search.
 
+In `catalog_search`, `CI` selects operations with an `actions` path segment
+and hand-written tools that mention Actions. `Actions` also finds related
+settings in other operations' guidance. Direct matches rank above guidance.
+For either alias, a mention of `log`, `logs` or `cancel` only in guidance does not
+suggest a write unless the query also says `delete`, `remove` or `disable`.
+`Run workflow` prioritizes dispatch. The `PR` and `PRs` aliases still find
+pull requests mentioned in guidance. In multiword queries, `read` and `show`
+also match get operations, and `remove` matches delete operations.
+
 A `catalog_search` that matches nothing says, besides how to broaden the
 query, that the operation may not exist in Gitea's REST API and must not be
 worked around with web-page routes, database edits or other tools.

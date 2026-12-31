@@ -393,37 +393,7 @@ impl ResourceStore {
         let mut state = self.lock();
         Self::expire(&mut state, now, self.limits.time_to_live);
 
-        // Make room within this identity first, so an identity that keeps reading
-        // large objects recycles its own space instead of consuming the shared
-        // budget indefinitely.
-        while state.total_bytes.saturating_add(charge) > self.limits.max_total_bytes {
-            if !Self::evict_oldest(&mut state) {
-                break;
-            }
-        }
-
-        // Then charge the shared account. If other identities are holding too
-        // much, this insert is refused rather than evicting payloads belonging
-        // to an identity this one cannot see and does not own.
-        let mut available = self.budget.reserve(charge).err();
-        if available.is_some() {
-            // Another identity may be holding capacity for payloads that have
-            // already expired but whose owner has not been touched since.
-            self.budget.reclaim_expired(now);
-            available = self.budget.reserve(charge).err();
-        }
-        while available.is_some() {
-            if !Self::evict_oldest(&mut state) {
-                break;
-            }
-            available = self.budget.reserve(charge).err();
-        }
-        if let Some(available) = available {
-            return Err(StoreError::BudgetExhausted {
-                required: charge,
-                available,
-            });
-        }
+        self.reserve(&mut state, now, charge)?;
 
         // Expiry walks the index from the front and stops at the first live
         // entry, which is only sound while sequence order and age order agree.
@@ -464,6 +434,56 @@ impl ResourceStore {
             },
         );
         Ok(resource)
+    }
+
+    /// Transfer charges from the oldest entries only after the shared account
+    /// accepts the difference. A failed insertion leaves every live URI intact.
+    fn reserve(&self, state: &mut State, now: Instant, charge: usize) -> Result<(), StoreError> {
+        let mut reservation = self.budget.reserve(charge).or_else(|_| {
+            self.budget.reclaim_expired(now);
+            self.budget.reserve(charge)
+        });
+        let mut credit = 0;
+        let mut candidates = state.order.values();
+        while let Err(available) = reservation {
+            let Some(uri) = candidates.next() else {
+                return Err(StoreError::BudgetExhausted {
+                    required: charge,
+                    available,
+                });
+            };
+            let Some(entry) = state.entries.get(uri) else {
+                continue;
+            };
+            let body = &entry.resource.body;
+            // The store lock prevents new readers when we hold the only reference.
+            if Arc::strong_count(&body.0) == 1 {
+                credit = charge.min(credit + body.len() + ENTRY_OVERHEAD_BYTES);
+                reservation = self.budget.reserve(charge - credit);
+            }
+        }
+        // A reader may have finished since the check, freeing more space.
+        let mut transferred = 0;
+        while transferred < credit
+            || state.total_bytes.saturating_add(charge) > self.limits.max_total_bytes
+        {
+            let Some((_, uri)) = state.order.pop_first() else {
+                break;
+            };
+            let Some(mut entry) = state.entries.remove(&uri) else {
+                continue;
+            };
+            let cost = entry.resource.body.len() + ENTRY_OVERHEAD_BYTES;
+            state.total_bytes -= cost;
+            if let Some(payload) = Arc::get_mut(&mut entry.resource.body.0) {
+                payload.budget = None;
+                transferred += cost;
+            }
+        }
+        if transferred > credit {
+            self.budget.release(transferred - credit);
+        }
+        Ok(())
     }
 
     /// [`Self::read`] against a caller-supplied clock reading.
@@ -610,29 +630,6 @@ impl ResourceStore {
             }
             Self::remove(state, &uri);
         }
-    }
-
-    /// Drop the oldest entry, reporting whether anything was dropped.
-    ///
-    /// Every call makes progress: a sequence present in the index but missing
-    /// from the map is pruned rather than retried. Without that, any divergence
-    /// between the two would spin the eviction loops forever instead of
-    /// surfacing as a wrong answer.
-    fn evict_oldest(state: &mut State) -> bool {
-        let Some((sequence, uri)) = state
-            .order
-            .iter()
-            .next()
-            .map(|(sequence, uri)| (*sequence, uri.clone()))
-        else {
-            return false;
-        };
-        if state.entries.contains_key(&uri) {
-            Self::remove(state, &uri);
-        } else {
-            state.order.remove(&sequence);
-        }
-        true
     }
 
     fn remove(state: &mut State, uri: &str) {
@@ -983,10 +980,6 @@ mod tests {
         // the eviction retry reserved a body while release returned body plus
         // overhead, the account drifted on each replacement and could wrap,
         // after which nothing could be stored again.
-        //
-        // Two identities are required to reach that retry: a single store evicts
-        // its own entries down to its per-identity cap before the shared
-        // reservation can fail, so the retry never runs.
         let body = 200;
         let budget = Arc::new(ResourceBudget::new(charge(body) * 2));
         let limits = ResourceLimits {
@@ -1017,6 +1010,44 @@ mod tests {
             budget.used_bytes() <= budget.capacity_bytes(),
             "and must never exceed the capacity it is meant to bound"
         );
+    }
+
+    #[test]
+    fn rejected_replacements_preserve_live_uris_and_reader_charges() {
+        let capacity = charge(100) * 2;
+        let budget = Arc::new(ResourceBudget::new(capacity));
+        let limits = ResourceLimits {
+            max_object_bytes: 1000,
+            max_total_bytes: capacity,
+            time_to_live: Duration::from_mins(1),
+        };
+        let other = ResourceStore::with_budget(limits, Arc::clone(&budget));
+        let store = ResourceStore::with_budget(limits, Arc::clone(&budget));
+        other
+            .insert("other", "text/plain", false, vec![0; 100])
+            .unwrap();
+        let uri = store
+            .insert("first", "text/plain", true, vec![1; 100])
+            .unwrap()
+            .uri;
+        let replace = |size| store.insert("second", "text/plain", false, vec![2; size]);
+        assert!(matches!(
+            replace(101),
+            Err(StoreError::BudgetExhausted { .. })
+        ));
+        let reader = store
+            .read(&uri)
+            .expect("failed replacement kept the original");
+        assert!(matches!(
+            replace(90),
+            Err(StoreError::BudgetExhausted { .. })
+        ));
+        assert!(store.read(&uri).is_some());
+        assert_eq!(budget.used_bytes(), capacity);
+        drop(reader);
+        replace(90).unwrap();
+        assert!(store.read(&uri).is_none());
+        assert_eq!(budget.used_bytes(), capacity - 10);
     }
 
     #[test]

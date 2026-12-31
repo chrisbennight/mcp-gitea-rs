@@ -37,6 +37,15 @@ pub struct OperationResponse {
     pub data: Value,
 }
 
+impl OperationResponse {
+    /// Include a binary body in the JSON response when the caller needs it inline.
+    #[must_use]
+    pub fn with_binary(mut self, body: Vec<u8>) -> Self {
+        self.data = json!({"encoding": "base64", "content": STANDARD.encode(body)});
+        self
+    }
+}
+
 impl GiteaClient {
     /// Execute one generated operation with already schema-validated arguments.
     ///
@@ -50,6 +59,26 @@ impl GiteaClient {
         operation: &OperationSpec,
         arguments: Map<String, Value>,
     ) -> Result<OperationResponse, ApiError> {
+        let (response, binary) = self
+            .execute_operation_with_binary(operation, arguments)
+            .await?;
+        Ok(match binary {
+            Some(body) => response.with_binary(body),
+            None => response,
+        })
+    }
+
+    /// Like [`Self::execute_operation`], but a binary body is returned separately
+    /// with null data so it can be stored directly without a base64 round trip.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::execute_operation`].
+    pub async fn execute_operation_with_binary(
+        &self,
+        operation: &OperationSpec,
+        arguments: Map<String, Value>,
+    ) -> Result<(OperationResponse, Option<Vec<u8>>), ApiError> {
         self.execute_operation_inner(operation, arguments, None)
             .await
     }
@@ -72,6 +101,7 @@ impl GiteaClient {
         }
         self.execute_operation_inner(operation, arguments, Some(secret))
             .await
+            .map(|(response, _)| response)
     }
 
     /// Build the request for one generated operation without sending it, so a
@@ -116,7 +146,7 @@ impl GiteaClient {
         operation: &OperationSpec,
         arguments: Map<String, Value>,
         secret: Option<Zeroizing<String>>,
-    ) -> Result<OperationResponse, ApiError> {
+    ) -> Result<(OperationResponse, Option<Vec<u8>>), ApiError> {
         let request =
             self.build_request(operation, &arguments, secret.as_deref().map(String::as_str))?;
 
@@ -151,7 +181,7 @@ impl GiteaClient {
             .is_some_and(|length| length > response_bound as u64)
         {
             if !status.is_success() {
-                return Ok(refused());
+                return Ok((refused(), None));
             }
             return Err(delivered(ApiError::ResponseTooLarge));
         }
@@ -177,7 +207,7 @@ impl GiteaClient {
                 Ok(Some(chunk)) => {
                     if body.len().saturating_add(chunk.len()) > response_bound {
                         if !status.is_success() {
-                            return Ok(refused());
+                            return Ok((refused(), None));
                         }
                         return Err(delivered(ApiError::ResponseTooLarge));
                     }
@@ -185,7 +215,7 @@ impl GiteaClient {
                 }
                 Err(error) => {
                     if !status.is_success() {
-                        return Ok(refused());
+                        return Ok((refused(), None));
                     }
                     return Err(delivered(ApiError::InvalidResponse(error)));
                 }
@@ -194,6 +224,7 @@ impl GiteaClient {
         let decoding_content_type = content_type
             .as_deref()
             .or_else(|| operation.produces.as_slice().first().map(String::as_str));
+        let mut binary = None;
         let data = if secret.is_some() {
             if status.is_success() {
                 Value::Null
@@ -201,14 +232,19 @@ impl GiteaClient {
                 json!({"message": crate::GENERIC_REFUSAL})
             }
         } else if status.is_success() {
-            decode_response_body(decoding_content_type, &body).map_err(delivered)?
+            decode_response_body(decoding_content_type, &body)
+                .map_err(delivered)?
+                .unwrap_or_else(|| {
+                    binary = Some(body);
+                    Value::Null
+                })
         } else {
             normalize_error_data(decoding_content_type, &body, &arguments, &self.secrets())
         };
         if let Some(pagination) = &mut pagination {
             pagination.observe_empty_page(data.as_array().is_some_and(Vec::is_empty));
         }
-        Ok(OperationResponse {
+        let response = OperationResponse {
             operation_id: operation.operation_id.clone(),
             status: status.as_u16(),
             success: status.is_success(),
@@ -216,7 +252,8 @@ impl GiteaClient {
             headers,
             pagination,
             data,
-        })
+        };
+        Ok((response, binary))
     }
 }
 
@@ -492,27 +529,30 @@ fn scalar_string(value: &Value) -> Result<String, ApiError> {
     }
 }
 
-fn decode_response_body(content_type: Option<&str>, body: &[u8]) -> Result<Value, ApiError> {
+/// None means the body should remain binary.
+fn decode_response_body(
+    content_type: Option<&str>,
+    body: &[u8],
+) -> Result<Option<Value>, ApiError> {
     if body.is_empty() {
-        return Ok(Value::Null);
+        return Ok(Some(Value::Null));
     }
     let normalized_content_type = content_type.map(str::to_ascii_lowercase);
     if normalized_content_type
         .as_deref()
         .is_some_and(|value| value.contains("application/json") || value.contains("+json"))
     {
-        return serde_json::from_slice(body).map_err(ApiError::InvalidJson);
+        return serde_json::from_slice(body)
+            .map(Some)
+            .map_err(ApiError::InvalidJson);
     }
     if normalized_content_type.as_deref().is_none_or(|value| {
         value.starts_with("text/") || value.contains("application/xml") || value.contains("+xml")
     }) && let Ok(text) = std::str::from_utf8(body)
     {
-        return Ok(Value::String(text.to_string()));
+        return Ok(Some(Value::String(text.to_string())));
     }
-    Ok(json!({
-        "encoding": "base64",
-        "content": STANDARD.encode(body),
-    }))
+    Ok(None)
 }
 
 fn declared_response_headers(
@@ -604,17 +644,29 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    #[test]
-    fn binary_responses_are_explicitly_encoded() {
-        assert_eq!(
-            decode_response_body(Some("application/octet-stream"), &[0xff, 0x00])
-                .expect("response"),
-            json!({"encoding": "base64", "content": "/wA="})
-        );
-        assert_eq!(
-            decode_response_body(Some("application/octet-stream"), b"hello").expect("response"),
-            json!({"encoding": "base64", "content": "aGVsbG8="})
-        );
+    #[tokio::test]
+    async fn binary_responses_are_only_encoded_when_requested() {
+        for (body, encoded) in [(&[0xff, 0x00][..], "/wA="), (&b"hello"[..], "aGVsbG8=")] {
+            let (url, request) =
+                loopback_response("200 OK", "application/octet-stream", body, None).await;
+            let operation = crate::catalog::exposed_operation("repository.get_archive").unwrap();
+            let arguments = Map::from_iter([
+                ("owner".to_string(), json!("alice")),
+                ("repo".to_string(), json!("demo")),
+                ("archive".to_string(), json!("main.zip")),
+            ]);
+            let (response, bytes) = client(&url)
+                .execute_operation_with_binary(operation, arguments)
+                .await
+                .unwrap();
+            request.await.unwrap();
+            assert_eq!(response.data, Value::Null);
+            assert_eq!(bytes.as_deref(), Some(body));
+            assert_eq!(
+                response.with_binary(bytes.unwrap()).data,
+                json!({"encoding": "base64", "content": encoded})
+            );
+        }
     }
 
     #[test]
