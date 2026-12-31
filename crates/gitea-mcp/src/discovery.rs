@@ -551,10 +551,13 @@ fn rank(query: &str, terms: &[&str], entry: &IndexEntry) -> Option<u8> {
         return Some(0);
     }
     // “Run workflow” asks to dispatch one. “Workflow run” names a resource.
-    if matches!(
-        terms,
-        ["run", "workflow"] | ["ci" | "actions", "run", "workflow"]
-    ) && text.operation_id == "actionsdispatchworkflow"
+    let actions_alias = |word: &str| matches!(word, "ci" | "actions");
+    if text.operation_id == "actionsdispatchworkflow"
+        && terms
+            .iter()
+            .copied()
+            .filter(|word| !actions_alias(word))
+            .eq(["run", "workflow"])
     {
         return Some(1);
     }
@@ -593,9 +596,9 @@ fn rank(query: &str, terms: &[&str], entry: &IndexEntry) -> Option<u8> {
             } else if text.guidance.contains(term) {
                 // A log or cancellation lookup should not suggest deleting a
                 // run or disabling a workflow because the guidance mentions it.
-                if terms.contains(&"ci")
-                    && matches!(*term, "cancel" | "logs")
+                if matches!(*term, "cancel" | "log" | "logs")
                     && entry.risk != "read"
+                    && terms.iter().any(|word| actions_alias(word))
                     && !terms
                         .iter()
                         .any(|word| matches!(*word, "delete" | "remove" | "disable"))
@@ -974,6 +977,7 @@ mod tests {
             ("actions workflow event", "getWorkflowRuns"),
             ("CI workflow event", "getWorkflowRuns"),
             ("CI run workflow", "ActionsDispatchWorkflow"),
+            ("run CI workflow", "ActionsDispatchWorkflow"),
             ("CI delete logs", "deleteActionRun"),
             ("show PR", "repoGetPullRequest"),
             ("read file", "repoGetRawFile"),
@@ -1027,16 +1031,26 @@ mod tests {
                 "forceCancelWorkflowRun"
             );
         }
-        for query in ["cancel CI", "cancel CI workflow"] {
+        for query in [
+            "cancel CI",
+            "cancel CI workflow",
+            "cancel Actions",
+            "CI log",
+        ] {
             let cancel = search_value(&SearchArguments {
                 query: Some(query.into()),
                 ..SearchArguments::default()
             });
-            assert_eq!(matches(&cancel)[0]["operation_id"], "cancelWorkflowRun");
+            if query == "CI log" {
+                assert_eq!(matches(&cancel)[0]["execution_tool"], "api_read");
+            } else {
+                assert_eq!(matches(&cancel)[0]["operation_id"], "cancelWorkflowRun");
+            }
             assert!(
                 matches(&cancel)
                     .iter()
-                    .all(|row| row["operation_id"] != "ActionsDisableWorkflow")
+                    .all(|row| row["operation_id"] != "ActionsDisableWorkflow"
+                        && row["operation_id"] != "deleteActionRun")
             );
         }
     }
