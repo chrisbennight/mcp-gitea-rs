@@ -106,8 +106,10 @@ pub fn router(
     });
     let mcp = GiteaMcp::new(client, token_client)
         .with_files(files.clone())
+        .with_client_file_origin(settings.file_client_origin.clone())
         .with_approval(approval.clone())
         .with_execution_limit(settings.max_concurrent_requests);
+    let tool_count = mcp.published_tools().tools.len();
     let service = StreamableHttpService::new(
         move || Ok(mcp.new_session()),
         Arc::new(LocalSessionManager::default()),
@@ -120,7 +122,7 @@ pub fn router(
     );
     let health = Health {
         status: "ok",
-        tool_count: GiteaMcp::list_tools_payload().tools.len(),
+        tool_count,
     };
     let protected = apply_ingress_controls(Router::new().nest_service("/mcp", service), settings);
     let mut router = Router::new()
@@ -478,6 +480,7 @@ mod tests {
             max_request_bytes: 1024,
             max_concurrent_requests: 1,
             file_public_origin: None,
+            file_client_origin: None,
             package_uploads: crate::config::PackageUploadSettings::default(),
             identity: None,
             authentik: None,

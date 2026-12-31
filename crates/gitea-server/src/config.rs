@@ -61,6 +61,8 @@ pub struct Settings {
     pub max_request_bytes: usize,
     pub max_concurrent_requests: usize,
     pub file_public_origin: Option<String>,
+    /// HTTPS origin for the links of `prepare_upload` and `prepare_download`.
+    pub file_client_origin: Option<String>,
     pub package_uploads: PackageUploadSettings,
     pub identity: Option<crate::identity::IdentityVerifier>,
     pub authentik: Option<crate::identity::AuthentikVerifier>,
@@ -133,6 +135,7 @@ impl fmt::Debug for Settings {
                 "file_public_origin_configured",
                 &self.file_public_origin.is_some(),
             )
+            .field("file_client_origin", &self.file_client_origin)
             .field("package_uploads", &self.package_uploads)
             .field("approval", &self.approval)
             .field("log_level", &self.log_level)
@@ -325,18 +328,17 @@ impl Settings {
                 message: format!("must be between {MIN_TIMEOUT_SECONDS} and {MAX_TIMEOUT_SECONDS}"),
             });
         }
-        let file_public_origin = env::var("GITEA_MCP_FILE_PUBLIC_ORIGIN")
-            .ok()
-            .filter(|value| !value.is_empty())
-            .map(|origin| {
-                gitea_mcp::files::validate_public_origin(&origin).map_err(|message| {
-                    SettingsError::Invalid {
-                        name: "GITEA_MCP_FILE_PUBLIC_ORIGIN",
-                        message,
-                    }
-                })
-            })
-            .transpose()?;
+        let file_public_origin = file_origin("GITEA_MCP_FILE_PUBLIC_ORIGIN")?;
+        let file_client_origin = file_origin("GITEA_MCP_FILE_CLIENT_ORIGIN")?;
+        if file_client_origin
+            .as_ref()
+            .is_some_and(|origin| file_public_origin.is_none() || !origin.starts_with("https://"))
+        {
+            return Err(SettingsError::Invalid {
+                name: "GITEA_MCP_FILE_CLIENT_ORIGIN",
+                message: "must use HTTPS and also needs GITEA_MCP_FILE_PUBLIC_ORIGIN".to_string(),
+            });
+        }
         let package_uploads = PackageUploadSettings::from_env()?;
         if package_uploads.staging_dir.is_some() && file_public_origin.is_none() {
             return Err(SettingsError::Invalid {
@@ -369,10 +371,22 @@ impl Settings {
             max_request_bytes,
             max_concurrent_requests,
             file_public_origin,
+            file_client_origin,
             package_uploads,
             log_level: value_or("GITEA_MCP_LOG_LEVEL", "info"),
         })
     }
+}
+
+fn file_origin(name: &'static str) -> Result<Option<String>, SettingsError> {
+    env::var(name)
+        .ok()
+        .filter(|value| !value.is_empty())
+        .map(|origin| {
+            gitea_mcp::files::validate_public_origin(&origin)
+                .map_err(|message| SettingsError::Invalid { name, message })
+        })
+        .transpose()
 }
 
 fn identity_from_env() -> Result<Option<crate::identity::IdentityVerifier>, SettingsError> {
@@ -902,6 +916,7 @@ mod tests {
             max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
             max_concurrent_requests: DEFAULT_MAX_CONCURRENT_REQUESTS,
             file_public_origin: None,
+            file_client_origin: None,
             package_uploads: PackageUploadSettings::default(),
             identity: None,
             authentik: None,

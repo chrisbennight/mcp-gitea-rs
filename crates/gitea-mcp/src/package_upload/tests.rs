@@ -293,6 +293,46 @@ async fn a_large_file_streams_from_disk_to_gitea_once() {
 }
 
 #[tokio::test]
+async fn a_prepared_file_is_published_only_for_its_caller() {
+    let (upstream, registry) = fake_registry().await;
+    let staging = Staging::new("prepared");
+    let bytes = vec![7; 100 * 1024];
+    let sha256 = crate::package_upload::hex(&Sha256::digest(&bytes));
+    let prepare = CallToolRequestParams::new("prepare_upload").with_arguments(Map::from_iter([
+        ("size".to_owned(), json!(bytes.len())),
+        ("sha256".to_owned(), json!(sha256)),
+    ]));
+    let server = mcp(&upstream, &staging.files);
+    assert!(server.invoke_tool(prepare.clone()).await.is_err(), "unset");
+    let server = server.with_client_file_origin(Some("https://files.test".to_owned()));
+    let caller = |name| {
+        let owner = crate::ResourceOwner::verified("https://idp.test", name).unwrap();
+        server.for_owner(owner).unwrap()
+    };
+
+    let prepared = caller("alice").invoke_tool(prepare).await.unwrap();
+    let prepared = prepared.structured_content.unwrap();
+    let upload = &prepared["upload"];
+    let id = upload["url"].as_str().unwrap().rsplit('/').next().unwrap();
+    let credential = upload["headers"][TRANSFER_CREDENTIAL_HEADER].as_str();
+    let mut body = staging
+        .files
+        .begin_package_upload(id, credential.unwrap(), None)
+        .unwrap();
+    body.write(&bytes).await.unwrap();
+    body.finish().await.unwrap();
+
+    let publish = call(&arguments("a.bin", prepared["data_file"].as_str().unwrap()));
+    for (name, refused) in [("bob", true), ("alice", false)] {
+        let result = caller(name).invoke_tool(publish.clone()).await.unwrap();
+        assert_eq!(result.is_error, Some(refused), "{result:?}");
+    }
+    let received = registry.received.lock().unwrap();
+    assert_eq!(received.len(), 1);
+    assert_eq!(received[0].sha256, sha256);
+}
+
+#[tokio::test]
 async fn a_consumed_reference_cannot_be_used_again() {
     let (upstream, registry) = fake_registry().await;
     let staging = Staging::new("reuse");

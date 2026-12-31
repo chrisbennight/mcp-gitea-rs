@@ -171,6 +171,11 @@ fn package_upload_settings_are_bounded() {
         &[("GITEA_MCP_PACKAGE_STAGING_DIR", "relative/staging")],
         // Staging without file transfers could never receive a file.
         &[("GITEA_MCP_PACKAGE_STAGING_DIR", "/var/lib/mcp-gitea-rs")],
+        &[("GITEA_MCP_FILE_CLIENT_ORIGIN", "https://files.test")],
+        &[
+            ("GITEA_MCP_FILE_PUBLIC_ORIGIN", "http://gitea-mcp:8000"),
+            ("GITEA_MCP_FILE_CLIENT_ORIGIN", "http://files.test"),
+        ],
     ] {
         let output = server_command()
             .arg("--healthcheck")

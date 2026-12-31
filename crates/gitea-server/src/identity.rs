@@ -860,10 +860,23 @@ mod tests {
         )
         .unwrap();
         let authentik = authentik_verifier(&origin);
-        let (upstream, upstream_task) = serve(Router::new().route(
-            "/api/v1/repos/fixture/fixture/actions/jobs/1/logs",
-            get(|| async { "fixture log line\n".repeat(8192) }),
-        ))
+        let (upstream, upstream_task) = serve(
+            Router::new()
+                .route(
+                    "/api/v1/repos/fixture/fixture/actions/jobs/1/logs",
+                    get(|| async { "fixture log line\n".repeat(8192) }),
+                )
+                .route(
+                    "/api/v1/repos/fixture/fixture/actions/secrets/FIXTURE",
+                    axum::routing::put(|body: String| async move {
+                        if body.contains("made-up value") {
+                            StatusCode::NO_CONTENT
+                        } else {
+                            StatusCode::BAD_REQUEST
+                        }
+                    }),
+                ),
+        )
         .await;
         let settings = crate::config::Settings {
             upstream_url: upstream.clone(),
@@ -880,6 +893,7 @@ mod tests {
             max_request_bytes: 1024 * 1024,
             max_concurrent_requests: 8,
             file_public_origin: Some("http://127.0.0.1".into()),
+            file_client_origin: Some("https://files.test".into()),
             package_uploads: crate::config::PackageUploadSettings::default(),
             identity: Some(identity),
             authentik: Some(authentik),
@@ -992,6 +1006,79 @@ mod tests {
                 )
                 .await;
             assert_eq!(listed.to_string().contains(uri), owns);
+        }
+    }
+
+    #[tokio::test]
+    async fn prepared_links_work_once_and_uploads_only_for_their_caller() {
+        let fixture = fixture().await;
+        let rpc = &fixture.rpc;
+        let (alice, bob) = (token("alice", json!({})), token("bob", json!({})));
+        let call = async |identity: &str, name: &str, arguments: Value| {
+            let params = json!({"name":name, "arguments":arguments});
+            rpc.call_sessionless(identity, "tools/call", params).await.2["result"].clone()
+        };
+        let send = async |link: &Value, body: &'static str| {
+            let url = link["url"].as_str().unwrap();
+            let path = url.strip_prefix("https://files.test").unwrap();
+            let method = link["method"].as_str().unwrap().parse().unwrap();
+            let url = rpc.endpoint.replace("/mcp", path);
+            let mut request = rpc.client.request(method, url).body(body);
+            for (name, value) in link["headers"].as_object().unwrap() {
+                request = request.header(name, value.as_str().unwrap());
+            }
+            request.send().await.unwrap()
+        };
+
+        let result = call(&alice, "api_read", json!({"operation_id":"downloadActionsRunJobLogs", "arguments":{"owner":"fixture", "repo":"fixture", "job_id":1}})).await;
+        let payload = &result["structuredContent"]["payload"];
+        assert!(
+            payload["reason"]
+                .as_str()
+                .unwrap()
+                .contains("prepare_download")
+        );
+        let uri = json!({"uri":payload["resource_uri"]});
+        assert_eq!(
+            call(&bob, "prepare_download", uri.clone()).await["isError"],
+            true
+        );
+        // A used link is dead, whether or not its transfer finished; a new one
+        // recovers the same result.
+        for _ in 0..2 {
+            let prepared = call(&alice, "prepare_download", uri.clone()).await;
+            let link = &prepared["structuredContent"]["download"];
+            let complete = send(link, "").await.text().await.unwrap();
+            assert_eq!(complete, "fixture log line\n".repeat(8192));
+            assert_eq!(send(link, "").await.status(), StatusCode::FORBIDDEN);
+        }
+        // A gateway's own grant keeps its origin and can be repeated.
+        let (_, _, granted) = rpc
+            .call_sessionless(&alice, "files/authorizeDownload", uri)
+            .await;
+        let mut link = granted["result"]["download"].clone();
+        let path = link["url"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("http://127.0.0.1")
+            .unwrap();
+        link["url"] = json!(format!("https://files.test{path}"));
+        for _ in 0..2 {
+            assert_eq!(send(&link, "").await.status(), StatusCode::OK);
+        }
+
+        let prepared = call(&alice, "prepare_upload", json!({})).await["structuredContent"].clone();
+        let uploaded = send(&prepared["upload"], "made-up value").await;
+        assert_eq!(uploaded.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            send(&prepared["upload"], "again").await.status(),
+            StatusCode::FORBIDDEN
+        );
+        let secret = json!({"owner":"fixture", "repo":"fixture", "name":"FIXTURE", "data_file":prepared["data_file"]});
+        for (identity, refused) in [(&bob, true), (&alice, false), (&alice, true)] {
+            let set = call(identity, "repository_secret_set", secret.clone()).await;
+            assert_eq!(set["isError"], refused, "{set}");
+            assert!(!set.to_string().contains("made-up value"));
         }
     }
 

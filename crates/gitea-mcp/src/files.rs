@@ -19,6 +19,7 @@ use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 use zeroize::{Zeroize, Zeroizing};
 
+mod client;
 mod downloads;
 mod packages;
 pub use downloads::{AUTHORIZE_DOWNLOAD, AuthorizeDownloadParams, AuthorizeDownloadResult};
@@ -171,6 +172,7 @@ pub struct FilePlane {
     tickets: Mutex<HashMap<String, Ticket>>,
     staged: Mutex<HashMap<String, Staged>>,
     downloads: Mutex<HashMap<String, downloads::DownloadTicket>>,
+    client_uploads: Mutex<HashMap<String, client::ClientUpload>>,
     packages: Option<packages::Packages>,
 }
 
@@ -216,6 +218,7 @@ impl FilePlane {
             tickets: Mutex::new(HashMap::new()),
             staged: Mutex::new(HashMap::new()),
             downloads: Mutex::new(HashMap::new()),
+            client_uploads: Mutex::new(HashMap::new()),
             packages: staging.map(packages::Packages::new),
         });
         let weak = Arc::downgrade(&plane);
@@ -508,6 +511,7 @@ impl FilePlane {
         lock(&self.tickets).retain(|_, ticket| now <= ticket.expires_at);
         lock(&self.staged).retain(|_, staged| now <= staged.expires_at);
         lock(&self.downloads).retain(|_, ticket| now <= ticket.expires_at);
+        lock(&self.client_uploads).retain(|_, upload| now <= upload.expires_at);
         if let Some(packages) = &self.packages {
             packages.sweep(now);
         }

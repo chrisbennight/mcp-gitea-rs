@@ -28,6 +28,7 @@ provider. No particular secret manager or gateway is required.
 | `GITEA_MCP_MAX_REQUEST_BYTES` | MCP request body limit; default 8 MiB, allowed 1 KiB–64 MiB |
 | `GITEA_MCP_MAX_CONCURRENT_REQUESTS` | Shared MCP execution capacity and separate HTTP admission capacity; default 8, allowed 1–64 |
 | `GITEA_MCP_FILE_PUBLIC_ORIGIN` | Optional bare HTTP(S) origin reachable by file-transfer clients; unset disables uploads and downloads |
+| `GITEA_MCP_FILE_CLIENT_ORIGIN` | Optional client-reachable HTTPS origin. Lists `prepare_upload` and `prepare_download` (links use this origin). Needs `GITEA_MCP_FILE_PUBLIC_ORIGIN` |
 | `GITEA_MCP_PACKAGE_STAGING_DIR` | Optional absolute directory for staged package files; unset turns `package_upload` off. Needs `GITEA_MCP_FILE_PUBLIC_ORIGIN` |
 | `GITEA_MCP_PACKAGE_MAX_BYTES` | Largest package file; default 2 GiB (2147483648), allowed 65537 to 2^53 - 1 |
 | `GITEA_MCP_PACKAGE_MAX_PENDING` | Package uploads authorized, arriving, staged, or being sent; default 4, allowed 1–64 |
@@ -167,4 +168,7 @@ package size and quota limits still apply to its account.
 Hosts can use `files/authorizeDownload` as the owning identity to obtain a
 short-lived grant for a retained result. Download authorization preserves size,
 digest, and sensitivity metadata; transfer headers stay inside the host runtime.
+The `GITEA_MCP_FILE_CLIENT_ORIGIN` proxy must forward `PUT /files/upload/{id}` and
+`GET /files/download/{id}` to this server without proxy sign-in. The one-use
+credential in the request header authorizes each transfer.
 Do not promise multi-user isolation from a shared bearer.

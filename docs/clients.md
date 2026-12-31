@@ -83,7 +83,7 @@ if the tool reports `sent_outcome_unknown`, list the version's files with
 `api_read` and `listPackageFiles` before uploading again.
 
 Leave `GITEA_MCP_FILE_PUBLIC_ORIGIN` unset unless the client implements that
-contract. Never paste a secret into a model prompt to compensate for a missing
+contract or uses the [tools below](#without-the-extension). Never paste a secret into a model prompt to compensate for a missing
 upload integration. See [configuration](configuration.md) for the transfer
 boundary and [operation responses](operations.md) for result metadata.
 
@@ -110,3 +110,12 @@ The proxy still owns connection and slow-consumer limits. If a download expires,
 obtain a new grant while the original result remains available. The ordinary
 Python and TypeScript SDK checks cover whole-resource compatibility; protocol,
 authorization, and HTTP tests separately cover the file-transfer extension.
+
+### Without the extension
+
+When the operator sets `GITEA_MCP_FILE_CLIENT_ORIGIN`, the server adds two tools for clients whose gateway lacks the extension:
+
+- `prepare_upload` returns `data_file` and an `upload` link. Pass no arguments for a secret, or `size` and hexadecimal `sha256` for a package file. Send the exact bytes to the link, then pass `data_file` to `repository_secret_set` or `package_upload`. Only the caller that prepared it can use it.
+- `prepare_download` takes a stored result's `resource_uri` as `uri` and returns a `download` link for the complete result.
+
+Links work once and expire in 60 seconds. If a download fails, call `prepare_download` again while the result is still stored. Do not log the link's header or print a secret file.
