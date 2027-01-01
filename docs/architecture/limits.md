@@ -48,9 +48,9 @@ the sensitivity flag of the original result.
   They last until they expire, are evicted, or the process restarts. By default
   every caller is the one operator identity and shares stored results. Callers
   are kept apart only when identity verification is configured. With the
-  `GITEA_MCP_IDENTITY_*` settings, each request that uses the ingress bearer
-  must carry a signed `X-MCP-Identity` header, and the caller is identified by
-  issuer and subject. With the `GITEA_MCP_AUTHENTIK_*` settings, an Authentik
+  `GITEA_MCP_IDENTITY_*` settings, a request that uses the ingress bearer and
+  carries a signed `X-MCP-Identity` header is identified by issuer and subject;
+  requests without that header share the operator identity. With the `GITEA_MCP_AUTHENTIK_*` settings, an Authentik
   access token sent as the bearer, without `X-MCP-Identity`, identifies the
   caller by the Authentik issuer and subject.
 - The store limits each item and the total. Per-caller bookkeeping is limited

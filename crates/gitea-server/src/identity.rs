@@ -82,7 +82,15 @@ pub(crate) struct AuthentikAuthenticated;
 #[derive(Deserialize)]
 struct AuthentikClaims {
     sub: String,
-    act: Actor,
+    act: ExchangeActor,
+}
+
+#[derive(Deserialize)]
+struct ExchangeActor {
+    sub: String,
+    /// The program the user signed in with, when the gateway names it. It is
+    /// only logged, so an unexpected shape does not refuse the token.
+    act: Option<serde_json::Value>,
 }
 
 impl IdentityVerifier {
@@ -169,7 +177,8 @@ impl AuthentikVerifier {
 
     /// Return the caller named by a valid token, or `None` for any token that
     /// is not RS256 from a published RSA key with the configured issuer,
-    /// audience, and outermost actor, or that has expired.
+    /// audience, and outermost actor, or that has expired. Log the user and
+    /// program of an accepted token.
     pub(crate) async fn verify(&self, token: &str) -> Option<ResourceOwner> {
         if token.len() > 16 * 1024 {
             return None;
@@ -196,12 +205,20 @@ impl AuthentikVerifier {
         let claims = decode::<AuthentikClaims>(token, &key, &validation)
             .ok()?
             .claims;
-        // Only the outermost actor is compared; nested actors record earlier
-        // delegation and are ignored.
+        // Only the outermost actor is compared. The next one names the program
+        // and is only logged.
         if claims.act.sub != self.actor {
             return None;
         }
-        ResourceOwner::verified(&self.issuer, &claims.sub)
+        let owner = ResourceOwner::verified(&self.issuer, &claims.sub)?;
+        let program = claims.act.act.as_ref().and_then(|act| act["sub"].as_str());
+        tracing::info!(
+            target: "gitea_server::diagnostics",
+            user = owner.subject(),
+            program,
+            "accepted a signed token"
+        );
+        Some(owner)
     }
 }
 
@@ -303,11 +320,12 @@ pub(crate) async fn authenticate(
     }
     if let Some(verifier) = verifier {
         let mut headers = request.headers().get_all("x-mcp-identity").iter();
-        let token = headers.next().and_then(|value| value.to_str().ok());
-        if headers.next().is_some() {
-            return StatusCode::UNAUTHORIZED.into_response();
-        }
-        let Some(token) = token else {
+        // Without an assertion the request has no owner, so every such caller
+        // counts as the one shared-bearer caller.
+        let Some(token) = headers.next() else {
+            return next.run(request).await;
+        };
+        let (Ok(token), None) = (token.to_str(), headers.next()) else {
             return StatusCode::UNAUTHORIZED.into_response();
         };
         let Some(owner) = verifier.verify(token).await else {
@@ -929,10 +947,10 @@ mod tests {
     async fn retained_reads_selection_listing_and_downloads_follow_identity_across_sessions() {
         let fixture = fixture().await;
         let rpc = &fixture.rpc;
-        for bad in [None, Some("unverified")] {
+        for bad in [&["unverified"][..], &["é"], &["", ""]] {
             let mut request = rpc.client.post(&rpc.endpoint).bearer_auth(BEARER);
-            if let Some(bad) = bad {
-                request = request.header("x-mcp-identity", bad);
+            for value in bad {
+                request = request.header("x-mcp-identity", *value);
             }
             assert_eq!(
                 request.send().await.unwrap().status(),
@@ -1153,7 +1171,7 @@ mod tests {
             .call_sessionless(&waygate, "resources/read", read.clone())
             .await;
         assert_eq!(other["error"]["code"], -32602, "{other}");
-        // The static path is unchanged: the bearer still needs an assertion.
+        // The bearer with an assertion still works.
         let (status, _, unchanged) = rpc
             .call_sessionless(&waygate, "tools/call", produce.clone())
             .await;
@@ -1161,7 +1179,7 @@ mod tests {
         for (bearer, identity) in [
             // Two identities for one request are refused.
             (authentik.as_str(), Some(waygate.as_str())),
-            (BEARER, None),
+            (BEARER, Some("unverified")),
             (waygate.as_str(), None),
             ("not-a-token", None),
         ] {
@@ -1175,5 +1193,32 @@ mod tests {
             .call_sessionless_as(&expired, None, "resources/read", read)
             .await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn the_bearer_alone_is_one_shared_caller_apart_from_verified_ones() {
+        let fixture = fixture().await;
+        let rpc = &fixture.rpc;
+        let alice = token("alice", json!({}));
+        let produce = json!({"name":"api_read", "arguments":{"operation_id":"downloadActionsRunJobLogs", "arguments":{"owner":"fixture", "repo":"fixture", "job_id":1}}});
+        let (status, _, result) = rpc
+            .call_sessionless_as(BEARER, None, "tools/call", produce.clone())
+            .await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        let shared =
+            json!({"uri":result["result"]["structuredContent"]["payload"]["resource_uri"]});
+        let (_, _, result) = rpc.call_sessionless(&alice, "tools/call", produce).await;
+        let owned = json!({"uri":result["result"]["structuredContent"]["payload"]["resource_uri"]});
+        for (bearer, identity, uri, visible) in [
+            (BEARER, None, &shared, true),
+            (PREVIOUS, None, &shared, true),
+            (BEARER, None, &owned, false),
+            (BEARER, Some(alice.as_str()), &shared, false),
+        ] {
+            let (_, _, read) = rpc
+                .call_sessionless_as(bearer, identity, "resources/read", uri.clone())
+                .await;
+            assert_eq!(read["result"]["contents"].is_array(), visible, "{read}");
+        }
     }
 }
