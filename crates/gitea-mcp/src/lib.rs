@@ -4033,7 +4033,7 @@ mod tests {
         let (upstream_url, upstream) = loopback_json_with_request_body(
             "PUT /api/v1/repos/alice/demo/actions/secrets/CI_SECRET HTTP/1.1\r\n",
             r#"{"data":"fixture-value-never-production"}"#,
-            r#"{"message":"stored"}"#,
+            "stored, but not as JSON",
         )
         .await;
         let client = Arc::new(
@@ -4067,7 +4067,7 @@ mod tests {
 
         let structured = result.structured_content.expect("structured");
         assert_eq!(structured["operation_id"], json!("updateRepoSecret"));
-        assert_eq!(structured["data"], json!({"message": "stored"}));
+        assert_eq!(structured["data"], json!("stored, but not as JSON"));
         assert!(matches!(
             files.take_secret(&authorized.file.uri),
             Err(files::FileError::Unavailable)

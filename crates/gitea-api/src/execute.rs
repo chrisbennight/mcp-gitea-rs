@@ -191,12 +191,18 @@ impl GiteaClient {
             .as_deref()
             .or_else(|| operation.produces.as_slice().first().map(String::as_str));
         let mut binary = None;
-        let data = decode_response_body(decoding_content_type, &body)
-            .map_err(delivered)?
-            .unwrap_or_else(|| {
-                binary = Some(body);
-                Value::Null
-            });
+        let decoded = match decode_response_body(decoding_content_type, &body) {
+            // The status already confirms a secret write, so its reply is kept
+            // as text when it is not valid JSON.
+            Err(_) if secret.is_some() => {
+                Some(Value::String(String::from_utf8_lossy(&body).into_owned()))
+            }
+            decoded => decoded.map_err(delivered)?,
+        };
+        let data = decoded.unwrap_or_else(|| {
+            binary = Some(body);
+            Value::Null
+        });
         if let Some(pagination) = &mut pagination {
             pagination.observe_empty_page(data.as_array().is_some_and(Vec::is_empty));
         }

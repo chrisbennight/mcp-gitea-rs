@@ -221,8 +221,9 @@ impl TokenLifecycleClient {
             .map_err(delivered)?;
         let token: AccessTokenCreated = serde_json::from_slice(&body)
             .map_err(|error| delivered(ApiError::unusable(error, &body)))?;
-        if token.token.is_empty() {
-            return Err(delivered(ApiError::unusable("the token is empty", &body)));
+        if let Some(fault) = bounded_text_fault(&token.token, usize::MAX) {
+            let cause = format!("the token {fault}");
+            return Err(delivered(ApiError::unusable(cause, &body)));
         }
         Ok(token)
     }

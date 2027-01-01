@@ -137,10 +137,6 @@ fn classify_write(
         Ok(response) => ("unknown", Some(response.status)),
         Err(error) => match error.call_outcome() {
             gitea_api::CallOutcome::NotSent => ("refused", None),
-            // The status confirms the write even when its reply is unusable.
-            gitea_api::CallOutcome::Completed {
-                status: status @ (201 | 204),
-            } => ("stored", Some(status)),
             gitea_api::CallOutcome::Completed { status } => ("unknown", Some(status)),
             gitea_api::CallOutcome::Unknown => ("unknown", None),
         },
@@ -387,14 +383,6 @@ mod tests {
         assert_eq!(classify_write(response(202, true)), ("unknown", Some(202)));
         assert_eq!(classify_write(response(404, false)), ("refused", Some(404)));
         assert_eq!(classify_write(response(502, false)), ("unknown", Some(502)));
-        let unusable = gitea_api::ApiError::UnusableResponse {
-            cause: "expected value".to_owned(),
-            reply: "stored".to_owned(),
-        };
-        assert_eq!(
-            classify_write(Err(unusable.delivered_with(201))),
-            ("stored", Some(201))
-        );
     }
 
     #[test]
