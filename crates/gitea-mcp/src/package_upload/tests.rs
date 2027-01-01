@@ -293,6 +293,51 @@ async fn a_large_file_streams_from_disk_to_gitea_once() {
 }
 
 #[tokio::test]
+async fn a_prepared_file_is_published() {
+    let (upstream, registry) = fake_registry().await;
+    let staging = Staging::new("prepared");
+    let bytes = vec![7; 100 * 1024];
+    let sha256 = crate::package_upload::hex(&Sha256::digest(&bytes));
+    let prepare = CallToolRequestParams::new("prepare_upload").with_arguments(Map::from_iter([
+        ("size".to_owned(), json!(bytes.len())),
+        ("sha256".to_owned(), json!(sha256)),
+    ]));
+    let server = mcp(&upstream, &staging.files);
+    assert!(server.invoke_tool(prepare.clone()).await.is_err(), "unset");
+    let server = server.with_client_file_origin(Some("https://files.test".to_owned()));
+
+    for tool in ["prepare_upload", "prepare_download"] {
+        let describe = CallToolRequestParams::new("catalog_describe")
+            .with_arguments(Map::from_iter([("operation_id".to_owned(), json!(tool))]));
+        let described = server.invoke_tool(describe).await.unwrap();
+        assert_ne!(described.is_error, Some(true), "{described:?}");
+    }
+    let null_size = CallToolRequestParams::new("prepare_upload")
+        .with_arguments(Map::from_iter([("size".to_owned(), Value::Null)]));
+    let refused = server.invoke_tool(null_size).await.unwrap();
+    assert_eq!(refused.is_error, Some(true), "{refused:?}");
+
+    let prepared = server.invoke_tool(prepare).await.unwrap();
+    let prepared = prepared.structured_content.unwrap();
+    let upload = &prepared["upload"];
+    let id = upload["url"].as_str().unwrap().rsplit('/').next().unwrap();
+    let credential = upload["headers"][TRANSFER_CREDENTIAL_HEADER].as_str();
+    let mut body = staging
+        .files
+        .begin_package_upload(id, credential.unwrap(), None)
+        .unwrap();
+    body.write(&bytes).await.unwrap();
+    body.finish().await.unwrap();
+
+    let publish = call(&arguments("a.bin", prepared["data_file"].as_str().unwrap()));
+    let result = server.invoke_tool(publish).await.unwrap();
+    assert_eq!(result.is_error, Some(false), "{result:?}");
+    let received = registry.received.lock().unwrap();
+    assert_eq!(received.len(), 1);
+    assert_eq!(received[0].sha256, sha256);
+}
+
+#[tokio::test]
 async fn a_consumed_reference_cannot_be_used_again() {
     let (upstream, registry) = fake_registry().await;
     let staging = Staging::new("reuse");

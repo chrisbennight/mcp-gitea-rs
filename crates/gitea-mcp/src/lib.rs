@@ -24,6 +24,7 @@ use serde_json::{Map, Value, json};
 
 pub mod approval;
 mod bootstrap;
+mod client_files;
 mod discovery;
 pub mod files;
 mod lanes;
@@ -211,6 +212,8 @@ pub struct GiteaMcp {
     store: Arc<resources::ResourceStore>,
     owners: Arc<owners::OwnerStores>,
     files: Option<Arc<files::FilePlane>>,
+    /// The origin clients transfer files with directly, when configured.
+    client_file_origin: Option<String>,
     execution_slots: Arc<tokio::sync::Semaphore>,
     /// The verified caller of the current request, recorded in the audit
     /// event of a delegated token. `None` when the transport established no
@@ -290,6 +293,7 @@ impl GiteaMcp {
             #[cfg(test)]
             budget,
             files: None,
+            client_file_origin: None,
             execution_slots: Arc::new(tokio::sync::Semaphore::new(8)),
             caller: None,
             approval: None,
@@ -308,6 +312,24 @@ impl GiteaMcp {
     pub fn with_files(mut self, files: Option<Arc<files::FilePlane>>) -> Self {
         self.files = files;
         self
+    }
+
+    /// Publish `prepare_upload` and `prepare_download`, whose links name this
+    /// origin.
+    #[must_use]
+    pub fn with_client_file_origin(mut self, origin: Option<String>) -> Self {
+        self.client_file_origin = origin;
+        self
+    }
+
+    /// The tools this server lists with its current settings.
+    #[must_use]
+    pub fn published_tools(&self) -> ListToolsResult {
+        let mut listed = Self::list_tools_payload();
+        if self.client_file_origin.is_some() {
+            listed.tools.extend(client_files::tools());
+        }
+        listed
     }
 
     /// Set the shared execution capacity before creating client sessions.
@@ -460,7 +482,11 @@ impl GiteaMcp {
             Ok(stored) => json!({
                 "inlined": false,
                 "retained": true,
-                "reason": "above the context-scale ceiling",
+                "reason": if self.client_file_origin.is_some() {
+                    "above the context-scale ceiling; prepare_download with this resource_uri gets the full file"
+                } else {
+                    "above the context-scale ceiling"
+                },
                 "bytes": payload_bytes_len,
                 "context_ceiling_bytes": self.policy.context_ceiling_bytes,
                 "resource_uri": stored.uri,
@@ -654,7 +680,11 @@ impl GiteaMcp {
         mut params: CallToolRequestParams,
     ) -> Result<CallToolResult, McpError> {
         let _permit = self.execution_permit()?;
-        let Some(tool) = published_tool_name(&params.name) else {
+        let client_tool = self
+            .client_file_origin
+            .as_ref()
+            .and_then(|_| client_files::tool_name(&params.name));
+        let Some(tool) = client_tool.or_else(|| published_tool_name(&params.name)) else {
             return Err(unknown_tool(&params.name, params.arguments.as_ref()));
         };
         let started = std::time::Instant::now();
@@ -690,6 +720,9 @@ impl GiteaMcp {
     async fn run_tool(&self, params: CallToolRequestParams) -> Result<CallToolResult, McpError> {
         if params.name == selection::TOOL {
             return self.selection_result(params.arguments);
+        }
+        if let Some(tool) = client_files::tool_name(&params.name) {
+            return self.client_file_result(tool, params.arguments);
         }
         if params.name == SERVER_VERSION_TOOL {
             if params
@@ -1340,7 +1373,7 @@ impl GiteaMcp {
             discovery::DESCRIBE_TOOL,
             params.arguments,
         )?;
-        let value = discovery::describe(&arguments, &Self::list_tools_payload().tools)?;
+        let value = discovery::describe(&arguments, &self.published_tools().tools)?;
         self.bound_value(discovery::DESCRIBE_TOOL, &value, false)
     }
 }
@@ -1587,6 +1620,7 @@ pub(crate) fn published_validator(tool: &str) -> Option<&'static jsonschema::Val
             GiteaMcp::list_tools_payload()
                 .tools
                 .iter()
+                .chain(&client_files::tools())
                 .map(|published| {
                     let schema = Value::Object(published.input_schema.as_ref().clone());
                     let validator =
@@ -2298,6 +2332,7 @@ pub(crate) fn hand_written_domain(tool: &str) -> &'static str {
             "repository"
         }
         package_upload::TOOL_NAME => "package",
+        client_files::UPLOAD_TOOL | client_files::DOWNLOAD_TOOL => "file",
         selection::TOOL => "result",
         discovery::SEARCH_TOOL | discovery::DESCRIBE_TOOL => "catalog",
         lanes::READ_TOOL
@@ -3106,7 +3141,7 @@ impl ServerHandler for GiteaMcp {
         _ctx: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
         let _permit = self.execution_permit()?;
-        Ok(Self::list_tools_payload())
+        Ok(self.published_tools())
     }
 
     async fn list_resources(
@@ -6970,6 +7005,10 @@ mod tests {
             "a list this size must not be inlined: {structured}"
         );
         assert_eq!(structured["payload"]["retained"], json!(true));
+        assert_eq!(
+            structured["payload"]["reason"],
+            "above the context-scale ceiling"
+        );
         assert_eq!(
             structured["pagination"],
             json!({"next_page":null,"total_count":null,"complete":null})

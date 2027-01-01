@@ -41,7 +41,7 @@ the sensitivity flag of the original result.
 - `result_select` returns part of a stored result: a byte range, a text search,
   or JSON fields, up to the reply limit or 8 KiB, whichever is smaller.
 - `resources/read` still returns a whole stored result. When file transfers are
-  configured, a client can instead ask `files/authorizeDownload` for a
+  configured, a client can instead ask `files/authorizeDownload`, or `prepare_download` when listed, for a
   short-lived download: a URL plus a credential header that must be sent with
   it. A large file then does not pass through the model.
 - Stored results belong to the authenticated caller, not to the MCP session.

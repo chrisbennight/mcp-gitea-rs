@@ -23,7 +23,7 @@ describe — `server_version`, the four access-token tools,
 `repository_bootstrap`, `repository_secret_set`, `package_upload`, and
 `pull_request_merge` — are called directly.
 
-A session lists seventeen tools: the five `api_read`, `api_mutate`,
+By default, a session lists seventeen tools: the five `api_read`, `api_mutate`,
 `api_update`, `api_destroy`, and `api_admin` execution lanes, the discovery
 pair, and the ten hand-written tools, including `result_select`. A lane runs any
 catalog operation named by operation name or upstream operation id, validated

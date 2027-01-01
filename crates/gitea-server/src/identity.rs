@@ -860,10 +860,23 @@ mod tests {
         )
         .unwrap();
         let authentik = authentik_verifier(&origin);
-        let (upstream, upstream_task) = serve(Router::new().route(
-            "/api/v1/repos/fixture/fixture/actions/jobs/1/logs",
-            get(|| async { "fixture log line\n".repeat(8192) }),
-        ))
+        let (upstream, upstream_task) = serve(
+            Router::new()
+                .route(
+                    "/api/v1/repos/fixture/fixture/actions/jobs/1/logs",
+                    get(|| async { "fixture log line\n".repeat(8192) }),
+                )
+                .route(
+                    "/api/v1/repos/fixture/fixture/actions/secrets/FIXTURE",
+                    axum::routing::put(|body: String| async move {
+                        if body.contains("made-up value") {
+                            StatusCode::NO_CONTENT
+                        } else {
+                            StatusCode::BAD_REQUEST
+                        }
+                    }),
+                ),
+        )
         .await;
         let settings = crate::config::Settings {
             upstream_url: upstream.clone(),
@@ -880,6 +893,7 @@ mod tests {
             max_request_bytes: 1024 * 1024,
             max_concurrent_requests: 8,
             file_public_origin: Some("http://127.0.0.1".into()),
+            file_client_origin: Some("https://files.test".into()),
             package_uploads: crate::config::PackageUploadSettings::default(),
             identity: Some(identity),
             authentik: Some(authentik),
@@ -890,7 +904,7 @@ mod tests {
             gitea_api::GiteaClient::new(&upstream, "fixture", Duration::from_secs(5)).unwrap(),
         );
         let files =
-            gitea_mcp::files::FilePlane::new("http://127.0.0.1", Duration::from_secs(30)).unwrap();
+            gitea_mcp::files::FilePlane::new("http://files", Duration::from_secs(30)).unwrap();
         let cancel = CancellationToken::new();
         let (origin, server_task) = serve(
             crate::server::router(&settings, client, None, Some(files), &cancel).expect("router"),
@@ -993,6 +1007,54 @@ mod tests {
                 .await;
             assert_eq!(listed.to_string().contains(uri), owns);
         }
+    }
+
+    #[tokio::test]
+    async fn prepared_links_transfer_a_result_and_a_secret() {
+        let fixture = fixture().await;
+        let rpc = &fixture.rpc;
+        let (alice, bob) = (token("alice", json!({})), token("bob", json!({})));
+        let call = async |identity: &str, name: &str, arguments: Value| {
+            let params = json!({"name":name, "arguments":arguments});
+            rpc.call_sessionless(identity, "tools/call", params).await.2["result"].clone()
+        };
+        let send = async |link: &Value, body: &'static str| {
+            let url = link["url"].as_str().unwrap();
+            let path = url.strip_prefix("https://files.test").unwrap();
+            let method = link["method"].as_str().unwrap().parse().unwrap();
+            let url = rpc.endpoint.replace("/mcp", path);
+            let mut request = rpc.client.request(method, url).body(body);
+            for (name, value) in link["headers"].as_object().unwrap() {
+                request = request.header(name, value.as_str().unwrap());
+            }
+            request.send().await.unwrap()
+        };
+
+        let result = call(&alice, "api_read", json!({"operation_id":"downloadActionsRunJobLogs", "arguments":{"owner":"fixture", "repo":"fixture", "job_id":1}})).await;
+        let payload = &result["structuredContent"]["payload"];
+        assert!(
+            payload["reason"]
+                .as_str()
+                .unwrap()
+                .contains("prepare_download")
+        );
+        let uri = json!({"uri":payload["resource_uri"]});
+        assert_eq!(
+            call(&bob, "prepare_download", uri.clone()).await["isError"],
+            true
+        );
+        let prepared = call(&alice, "prepare_download", uri).await;
+        let download = send(&prepared["structuredContent"]["download"], "").await;
+        let complete = download.text().await.unwrap();
+        assert_eq!(complete, "fixture log line\n".repeat(8192));
+
+        let prepared = call(&alice, "prepare_upload", json!({})).await["structuredContent"].clone();
+        let uploaded = send(&prepared["upload"], "made-up value").await;
+        assert_eq!(uploaded.status(), StatusCode::NO_CONTENT);
+        let secret = json!({"owner":"fixture", "repo":"fixture", "name":"FIXTURE", "data_file":prepared["data_file"]});
+        let set = call(&alice, "repository_secret_set", secret).await;
+        assert_eq!(set["isError"], false, "{set}");
+        assert!(!set.to_string().contains("made-up value"));
     }
 
     #[tokio::test]
