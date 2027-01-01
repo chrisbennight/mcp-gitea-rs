@@ -177,7 +177,7 @@ impl GiteaClient {
     ) -> Result<u16, ApiError> {
         target
             .validate()
-            .map_err(|_| ApiError::InvalidArguments("package target".to_owned()))?;
+            .map_err(|reason| ApiError::InvalidArguments(reason.to_owned()))?;
         let url = self.generic_package_url(target)?;
         let body = reqwest::Body::wrap(FileBody {
             file,
@@ -211,7 +211,7 @@ impl GiteaClient {
         let api_root = url
             .path()
             .strip_suffix(crate::API_PREFIX)
-            .ok_or(ApiError::InvalidOperation)?
+            .ok_or_else(|| ApiError::InvalidOperation(format!("{url} is not an API root")))?
             .to_owned();
         let path = format!(
             "{api_root}api/packages/{}/generic/{}/{}/{}",

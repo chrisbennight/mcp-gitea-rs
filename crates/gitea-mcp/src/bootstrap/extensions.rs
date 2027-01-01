@@ -280,7 +280,7 @@ async fn apply_labels(
                     format!("label.{name}"),
                     "issueListLabels",
                     Some(200),
-                    "existing label has no id",
+                    format!("existing label has no id: {item}"),
                 );
                 return false;
             };
@@ -351,7 +351,7 @@ async fn apply_hooks(
                     format!("hook.{identity}"),
                     "repoListHooks",
                     Some(200),
-                    "existing hook has no id",
+                    format!("existing hook has no id: {item}"),
                 );
                 return false;
             };
@@ -423,7 +423,7 @@ async fn apply_deploy_keys(
                     format!("deploy_key.{title}"),
                     "repoListKeys",
                     Some(200),
-                    "same-title deploy key differs; delete before retrying",
+                    format!("same-title deploy key differs; delete before retrying: {item}"),
                 );
                 return false;
             }
@@ -603,7 +603,7 @@ async fn load_inventory(
                         step,
                         operation_id,
                         Some(response.status),
-                        "inventory response is not an array",
+                        format!("inventory response is not an array: {}", response.data),
                     );
                     return None;
                 };
@@ -667,7 +667,10 @@ async fn create_resource(
                     step,
                     operation_id,
                     Some(response.status),
-                    "automatic compensation unavailable because the response omitted its id",
+                    format!(
+                        "automatic compensation unavailable because the response omitted its id: {}",
+                        response.data
+                    ),
                 );
                 return false;
             };
@@ -850,9 +853,14 @@ where
     T: AsRef<str>,
 {
     let mut seen = HashSet::new();
-    targets
+    match targets
         .into_iter()
-        .all(|target| seen.insert(target.as_ref().to_string()))
-        .then_some(())
-        .ok_or_else(|| "bootstrap extension targets must be unique".into())
+        .find(|target| !seen.insert(target.as_ref().to_string()))
+    {
+        Some(target) => Err(format!(
+            "bootstrap extension targets must be unique: {:?}",
+            target.as_ref()
+        )),
+        None => Ok(()),
+    }
 }

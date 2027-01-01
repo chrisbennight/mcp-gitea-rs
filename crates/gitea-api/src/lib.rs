@@ -21,40 +21,16 @@ pub use token::{
 };
 
 const API_PREFIX: &str = "api/v1/";
-const MAX_VERSION_RESPONSE_BYTES: usize = 64 * 1024;
-const MAX_VERSION_CHARACTERS: usize = 128;
 /// Default of [`GiteaClient::with_max_response_bytes`].
 pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
-/// Read the reason out of a refusal and log it: the `message` of Gitea's JSON
-/// error when that is all it says, or else the body as it is.
-pub(crate) async fn read_error_message(response: reqwest::Response, limit: usize) -> String {
-    let status = response.status().as_u16();
-    let path = response.url().path().to_owned();
-    let (body, interrupted) = read_body_text(response, limit).await;
-    // Gitea's usual error is a `message` and the `url` of its API description.
-    let message = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&body)
-        .ok()
-        .filter(|error| error.keys().all(|key| key == "message" || key == "url"))
-        .and_then(|error| error.get("message")?.as_str().map(str::to_owned))
-        .unwrap_or(body);
-    let message = if message.trim().is_empty() {
-        format!("the response has no message{interrupted}")
-    } else {
-        format!("{message}{interrupted}")
-    };
-    tracing::warn!(target: "gitea_server::diagnostics", status, path, message, "Gitea refused a call");
-    message
-}
-
-/// Read a response body as text, and a note that is empty unless the body was
-/// not read to its end.
+/// Read the body of a response that is not the expected success, and log it.
+/// A body that was not read to its end is followed by a note saying why.
 ///
 /// At most `limit` bytes are read, because the process holds the body in memory.
-pub(crate) async fn read_body_text(
-    mut response: reqwest::Response,
-    limit: usize,
-) -> (String, String) {
+pub(crate) async fn read_error_message(mut response: reqwest::Response, limit: usize) -> String {
+    let status = response.status().as_u16();
+    let path = response.url().path().to_owned();
     let mut body = Vec::new();
     let mut interrupted = String::new();
     while body.len() <= limit {
@@ -71,7 +47,37 @@ pub(crate) async fn read_body_text(
         body.truncate(limit);
         interrupted = format!(" (the response is longer than the {limit} bytes read)");
     }
-    (String::from_utf8_lossy(&body).into_owned(), interrupted)
+    let reply = if body.is_empty() {
+        format!("the response has no body{interrupted}")
+    } else {
+        format!("{}{interrupted}", String::from_utf8_lossy(&body))
+    };
+    tracing::warn!(target: "gitea_server::diagnostics", status, path, reply, "Gitea did not answer with the expected success");
+    reply
+}
+
+/// Read a successful response's body of at most `limit` bytes.
+pub(crate) async fn read_body(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> Result<Vec<u8>, ApiError> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > limit as u64)
+    {
+        return Err(ApiError::ResponseTooLarge(limit));
+    }
+    let mut body = Vec::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) if body.len().saturating_add(chunk.len()) > limit => {
+                return Err(ApiError::ResponseTooLarge(limit));
+            }
+            Ok(Some(chunk)) => body.extend_from_slice(&chunk),
+            Ok(None) => return Ok(body),
+            Err(error) => return Err(ApiError::unusable(with_causes(&error), &body)),
+        }
+    }
 }
 
 /// An error followed by everything that caused it.
@@ -110,35 +116,29 @@ pub struct GiteaVersion {
 #[derive(Debug, Error)]
 pub enum ApiError {
     #[error("invalid Gitea base URL: {0}")]
-    InvalidBaseUrl(#[from] url::ParseError),
-    #[error("invalid service token")]
-    InvalidToken,
-    #[error("invalid token-lifecycle credentials")]
-    InvalidTokenCredentials,
+    InvalidBaseUrl(String),
+    #[error("invalid service token: {0}")]
+    InvalidToken(#[source] reqwest::header::InvalidHeaderValue),
+    #[error("invalid token-lifecycle credentials: {0}")]
+    InvalidTokenCredentials(String),
     #[error("invalid access-token input: {0}")]
-    InvalidAccessTokenInput(&'static str),
+    InvalidAccessTokenInput(String),
     #[error("failed to build HTTP client: {}", with_causes(.0))]
     ClientBuild(#[source] reqwest::Error),
     #[error("Gitea request failed: {}", with_causes(.0))]
     Transport(#[source] reqwest::Error),
     #[error("Gitea returned HTTP {status}: {message}")]
     Upstream { status: u16, message: String },
-    #[error("Gitea returned an invalid response: {}", with_causes(.0))]
-    InvalidResponse(#[source] reqwest::Error),
-    #[error("Gitea returned invalid JSON: {0}")]
-    InvalidJson(#[source] serde_json::Error),
-    #[error("Gitea returned a {0} response header that is not text")]
-    InvalidResponseHeader(String),
+    #[error("Gitea's response could not be used: {cause}; the response was: {reply}")]
+    UnusableResponse { cause: String, reply: String },
     #[error("Gitea's response is larger than the limit of {0} bytes")]
     ResponseTooLarge(usize),
-    #[error("Gitea returned an invalid version")]
-    InvalidVersion,
     #[error(
         "Gitea returned the same entries for page {repeated} as for page {first}, so the list could not be read completely"
     )]
     RepeatedPage { first: usize, repeated: usize },
-    #[error("generated Gitea operation is invalid")]
-    InvalidOperation,
+    #[error("generated Gitea operation is invalid: {0}")]
+    InvalidOperation(String),
     #[error("Gitea operation is not available through this authentication lane")]
     UnsupportedOperation,
     #[error("Gitea operation arguments are invalid at {0}")]
@@ -178,6 +178,14 @@ pub enum CallOutcome {
 }
 
 impl ApiError {
+    /// A success whose body could not be used, with the cause and the body.
+    pub(crate) fn unusable(cause: impl fmt::Display, body: &[u8]) -> Self {
+        Self::UnusableResponse {
+            cause: cause.to_string(),
+            reply: String::from_utf8_lossy(body).into_owned(),
+        }
+    }
+
     /// Whether this failure is a fault in the server's own configuration or
     /// generated catalog, which no change to the caller's request can fix.
     ///
@@ -187,10 +195,10 @@ impl ApiError {
     pub const fn is_server_fault(&self) -> bool {
         match self {
             Self::InvalidBaseUrl(_)
-            | Self::InvalidToken
-            | Self::InvalidTokenCredentials
+            | Self::InvalidToken(_)
+            | Self::InvalidTokenCredentials(_)
             | Self::ClientBuild(_)
-            | Self::InvalidOperation
+            | Self::InvalidOperation(_)
             | Self::UnsupportedOperation => true,
             Self::InvalidAccessTokenInput(_)
             | Self::InvalidArguments(_)
@@ -198,11 +206,8 @@ impl ApiError {
             | Self::InvalidUpload(_)
             | Self::Transport(_)
             | Self::Upstream { .. }
-            | Self::InvalidResponse(_)
-            | Self::InvalidJson(_)
-            | Self::InvalidResponseHeader(_)
+            | Self::UnusableResponse { .. }
             | Self::ResponseTooLarge(_)
-            | Self::InvalidVersion
             | Self::RepeatedPage { .. }
             | Self::ResponseNotDelivered { .. } => false,
         }
@@ -236,19 +241,16 @@ impl ApiError {
             // the status was not carried into the error; the generated lane
             // wraps these in `ResponseNotDelivered` and reports the status.
             Self::ResponseTooLarge(_)
-            | Self::InvalidResponse(_)
-            | Self::InvalidJson(_)
-            | Self::InvalidResponseHeader(_)
-            | Self::InvalidVersion
+            | Self::UnusableResponse { .. }
             | Self::RepeatedPage { .. } => CallOutcome::Unknown,
             // Configuration, validation, and construction failures all precede
             // the send.
             Self::InvalidBaseUrl(_)
-            | Self::InvalidToken
-            | Self::InvalidTokenCredentials
+            | Self::InvalidToken(_)
+            | Self::InvalidTokenCredentials(_)
             | Self::InvalidAccessTokenInput(_)
             | Self::ClientBuild(_)
-            | Self::InvalidOperation
+            | Self::InvalidOperation(_)
             | Self::UnsupportedOperation
             | Self::InvalidArguments(_)
             | Self::InvalidHeader(_)
@@ -296,7 +298,7 @@ impl GiteaClient {
         let mut headers = HeaderMap::new();
         if !service_token.is_empty() {
             let mut token = HeaderValue::from_str(&format!("token {service_token}"))
-                .map_err(|_| ApiError::InvalidToken)?;
+                .map_err(ApiError::InvalidToken)?;
             token.set_sensitive(true);
             headers.insert(AUTHORIZATION, token);
         }
@@ -332,8 +334,11 @@ impl GiteaClient {
     ///
     /// Returns a normalized transport, status, or response-decoding error.
     pub async fn version(&self) -> Result<GiteaVersion, ApiError> {
-        let url = self.base_url.join("version")?;
-        let mut response = self
+        let url = self
+            .base_url
+            .join("version")
+            .map_err(|error| ApiError::InvalidBaseUrl(error.to_string()))?;
+        let response = self
             .http
             .get(url)
             .send()
@@ -350,42 +355,20 @@ impl GiteaClient {
         // these classify as `Unknown` and tell a caller no response came back,
         // which is plainly false once a 2xx has been read.
         let delivered = |error: ApiError| error.delivered_with(status.as_u16());
-        if response
-            .content_length()
-            .is_some_and(|length| length > MAX_VERSION_RESPONSE_BYTES as u64)
-        {
-            return Err(delivered(ApiError::ResponseTooLarge(
-                MAX_VERSION_RESPONSE_BYTES,
-            )));
-        }
-        let mut body = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
+        let body = read_body(response, self.max_response_bytes)
             .await
-            .map_err(|error| delivered(ApiError::InvalidResponse(error)))?
-        {
-            if body.len().saturating_add(chunk.len()) > MAX_VERSION_RESPONSE_BYTES {
-                return Err(delivered(ApiError::ResponseTooLarge(
-                    MAX_VERSION_RESPONSE_BYTES,
-                )));
-            }
-            body.extend_from_slice(&chunk);
-        }
-        let version: GiteaVersion = serde_json::from_slice(&body)
-            .map_err(|error| delivered(ApiError::InvalidJson(error)))?;
-        if version.version.is_empty() || version.version.chars().count() > MAX_VERSION_CHARACTERS {
-            return Err(delivered(ApiError::InvalidVersion));
-        }
-        Ok(version)
+            .map_err(delivered)?;
+        serde_json::from_slice(&body).map_err(|error| delivered(ApiError::unusable(error, &body)))
     }
 }
 
 fn normalize_base_url(raw: &str) -> Result<Url, ApiError> {
-    let mut url = Url::parse(raw)?;
+    let mut url = Url::parse(raw).map_err(|error| ApiError::InvalidBaseUrl(error.to_string()))?;
     if url.scheme() != "http" && url.scheme() != "https" {
-        return Err(ApiError::InvalidBaseUrl(
-            url::ParseError::RelativeUrlWithoutBase,
-        ));
+        return Err(ApiError::InvalidBaseUrl(format!(
+            "the scheme is {:?}, not http or https",
+            url.scheme()
+        )));
     }
     url.set_query(None);
     url.set_fragment(None);
@@ -449,6 +432,7 @@ mod tests {
             CallOutcome::Completed { status: 200 },
             "the 200 was read before the body failed: {error:?}"
         );
+        assert!(error.to_string().contains("not json at all"), "{error}");
         upstream.await.expect("upstream task");
     }
 

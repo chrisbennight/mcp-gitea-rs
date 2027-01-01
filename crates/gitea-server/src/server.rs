@@ -163,8 +163,9 @@ pub fn router(
         );
     }
     if let (Some(service), Some(approval)) = (approval, settings.approval.as_ref()) {
-        let site = ApprovalSite::new(service, approval)
-            .map_err(|_| anyhow::anyhow!("the approval page could not get random bytes"))?;
+        let site = ApprovalSite::new(service, approval).map_err(|error| {
+            anyhow::anyhow!("the approval page could not get random bytes: {error}")
+        })?;
         router = router.merge(site.router());
     }
     Ok(router)
@@ -180,20 +181,35 @@ async fn receive_file(
         .get(TRANSFER_CREDENTIAL_HEADER)
         .and_then(|value| value.to_str().ok());
     let Some(credential) = credential else {
-        return file_refusal(StatusCode::FORBIDDEN, "gitea_file_unauthorized");
+        return file_refusal(
+            StatusCode::FORBIDDEN,
+            "gitea_file_unauthorized",
+            MISSING_CREDENTIAL,
+        );
     };
     if id.len() > 64 {
-        return file_refusal(StatusCode::FORBIDDEN, "gitea_file_unauthorized");
+        return file_refusal(
+            StatusCode::FORBIDDEN,
+            "gitea_file_unauthorized",
+            "the upload ID is longer than 64 bytes",
+        );
     }
     let kind = match state.files.verify_upload(&id, credential) {
         Ok(kind) => kind,
         // This route deliberately has no gateway bearer. Authentication
         // failures are ordinary Internet noise and must not amplify into log
         // storage before the bounded request-body path is entered.
-        Err(error) => return file_refusal(StatusCode::FORBIDDEN, error.code()),
+        Err(error) => return file_refusal(StatusCode::FORBIDDEN, error.code(), &error.to_string()),
     };
-    let Ok(_permit) = Arc::clone(&state.body_slots).acquire_owned().await else {
-        return file_refusal(StatusCode::SERVICE_UNAVAILABLE, "gitea_file_busy");
+    let _permit = match Arc::clone(&state.body_slots).acquire_owned().await {
+        Ok(permit) => permit,
+        Err(error) => {
+            return file_refusal(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "gitea_file_busy",
+                &error.to_string(),
+            );
+        }
     };
     if kind == UploadKind::Package {
         return receive_package(&state, &id, credential, &headers, body).await;
@@ -203,8 +219,12 @@ async fn receive_file(
     {
         Ok(Ok(bytes)) => bytes,
         Ok(Err(error)) => return body_failure("gitea_file", &error),
-        Err(_) => {
-            return file_refusal(StatusCode::REQUEST_TIMEOUT, "gitea_file_body_timeout");
+        Err(error) => {
+            return file_refusal(
+                StatusCode::REQUEST_TIMEOUT,
+                "gitea_file_body_timeout",
+                &error.to_string(),
+            );
         }
     };
     let bytes = ZeroizingUploadBody::from(bytes);
@@ -232,13 +252,23 @@ async fn receive_package(
         .package_staging()
         .map(|staging| staging.receive_timeout)
     else {
-        return file_refusal(StatusCode::FORBIDDEN, "gitea_file_unauthorized");
+        return file_refusal(
+            StatusCode::FORBIDDEN,
+            "gitea_file_unauthorized",
+            "package uploads are not enabled",
+        );
     };
     let content_length = match headers.get(axum::http::header::CONTENT_LENGTH) {
         None => None,
         Some(value) => match value.to_str().ok().and_then(|value| value.parse().ok()) {
             Some(length) => Some(length),
-            None => return file_refusal(StatusCode::BAD_REQUEST, "gitea_file_invalid_length"),
+            None => {
+                return file_refusal(
+                    StatusCode::BAD_REQUEST,
+                    "gitea_file_invalid_length",
+                    &format!("Content-Length is {value:?}, not a whole number"),
+                );
+            }
         },
     };
     let mut receiver = match state
@@ -266,7 +296,11 @@ async fn receive_package(
     match outcome {
         Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
         Ok(Err(refusal)) => refusal,
-        Err(_) => file_refusal(StatusCode::REQUEST_TIMEOUT, "gitea_file_body_timeout"),
+        Err(error) => file_refusal(
+            StatusCode::REQUEST_TIMEOUT,
+            "gitea_file_body_timeout",
+            &error.to_string(),
+        ),
     }
 }
 
@@ -279,14 +313,14 @@ fn refused_upload(error: &FileError) -> Response {
         | FileError::WrongTool => StatusCode::FORBIDDEN,
         FileError::TooManyOutstanding => StatusCode::SERVICE_UNAVAILABLE,
         FileError::StorageFull | FileError::MemoryFull(_) => StatusCode::INSUFFICIENT_STORAGE,
-        FileError::EntropyUnavailable | FileError::StorageFailed(_) => {
+        FileError::EntropyUnavailable(_) | FileError::StorageFailed(_) => {
             StatusCode::INTERNAL_SERVER_ERROR
         }
-        FileError::TooLarge | FileError::SizeMismatch => StatusCode::PAYLOAD_TOO_LARGE,
+        FileError::TooLarge(_) | FileError::SizeMismatch => StatusCode::PAYLOAD_TOO_LARGE,
         FileError::DigestMismatch
-        | FileError::UnsupportedDigest
+        | FileError::UnsupportedDigest(_)
         | FileError::InvalidMetadata
-        | FileError::InvalidSecret
+        | FileError::InvalidSecret(_)
         | FileError::DigestRequired
         | FileError::PackagesDisabled => StatusCode::BAD_REQUEST,
     };
@@ -307,7 +341,7 @@ fn body_failure(prefix: &str, error: &axum::Error) -> Response {
     } else {
         (StatusCode::BAD_REQUEST, "body_failed")
     };
-    tracing::warn!(target: "gitea_server::diagnostics", message, "could not read a request body");
+    tracing::warn!(target: "gitea_server::diagnostics", %error, "could not read a request body");
     (
         status,
         Json(serde_json::json!({"error": format!("{prefix}_{code}"), "message": message})),
@@ -315,8 +349,14 @@ fn body_failure(prefix: &str, error: &axum::Error) -> Response {
         .into_response()
 }
 
-fn file_refusal(status: StatusCode, code: &str) -> Response {
-    (status, Json(serde_json::json!({"error": code}))).into_response()
+const MISSING_CREDENTIAL: &str = "the Gitea-Transfer-Credential header is missing or not text";
+
+fn file_refusal(status: StatusCode, code: &str, message: &str) -> Response {
+    (
+        status,
+        Json(serde_json::json!({"error": code, "message": message})),
+    )
+        .into_response()
 }
 
 async fn send_download(
@@ -328,15 +368,26 @@ async fn send_download(
         .get(TRANSFER_CREDENTIAL_HEADER)
         .and_then(|value| value.to_str().ok())
     else {
-        return file_refusal(StatusCode::FORBIDDEN, "gitea_file_unauthorized");
+        return file_refusal(
+            StatusCode::FORBIDDEN,
+            "gitea_file_unauthorized",
+            MISSING_CREDENTIAL,
+        );
     };
     // Check the credential first, so that only valid downloads wait for a slot.
     let resource = match state.files.read_download(&id, credential) {
         Ok(resource) => resource,
-        Err(error) => return file_refusal(StatusCode::FORBIDDEN, error.code()),
+        Err(error) => return file_refusal(StatusCode::FORBIDDEN, error.code(), &error.to_string()),
     };
-    let Ok(permit) = state.body_slots.clone().acquire_owned().await else {
-        return file_refusal(StatusCode::SERVICE_UNAVAILABLE, "gitea_file_busy");
+    let permit = match state.body_slots.clone().acquire_owned().await {
+        Ok(permit) => permit,
+        Err(error) => {
+            return file_refusal(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "gitea_file_busy",
+                &error.to_string(),
+            );
+        }
     };
     let length = resource.body.len();
     let media_type = axum::http::HeaderValue::from_str(&resource.content_type)
@@ -435,13 +486,26 @@ async fn enforce_body_limit(
             .and_then(crate::config::normalize_origin)
             .is_some_and(|origin| state.allowed_origins.contains(&origin));
         if !allowed || origins.next().is_some() {
-            return file_refusal(StatusCode::FORBIDDEN, "gitea_origin_forbidden");
+            return file_refusal(
+                StatusCode::FORBIDDEN,
+                "gitea_origin_forbidden",
+                &format!(
+                    "the request needs exactly one Origin header that GITEA_MCP_ALLOWED_ORIGINS lists; the first is {origin:?}"
+                ),
+            );
         }
     }
     // Wait for a slot before the body is read, so that requests waiting here do
     // not hold bodies in memory.
-    let Ok(_permit) = state.slots.acquire().await else {
-        return file_refusal(StatusCode::SERVICE_UNAVAILABLE, "gitea_ingress_busy");
+    let _permit = match state.slots.acquire().await {
+        Ok(permit) => permit,
+        Err(error) => {
+            return file_refusal(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "gitea_ingress_busy",
+                &error.to_string(),
+            );
+        }
     };
     let method = match *request.method() {
         axum::http::Method::POST => "POST",
@@ -460,7 +524,11 @@ async fn enforce_body_limit(
                 .await
         }
         Ok(Err(error)) => body_failure("gitea", &error),
-        Err(_) => file_refusal(StatusCode::REQUEST_TIMEOUT, "gitea_body_timeout"),
+        Err(error) => file_refusal(
+            StatusCode::REQUEST_TIMEOUT,
+            "gitea_body_timeout",
+            &error.to_string(),
+        ),
     };
     tracing::debug!(target: "gitea_server::diagnostics", %method,
         status = response.status().as_u16(), "MCP HTTP request completed");

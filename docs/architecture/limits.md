@@ -22,14 +22,14 @@ and free execution slots at admission. These events omit arguments and results.
 There are two limits:
 
 - `GITEA_MCP_MAX_RESPONSE_BYTES` limits API operation responses to protect
-  process memory. Fixed limits apply to token and account calls (16 MiB) and
-  version responses (64 KiB). An error response that is longer than its limit is
-  reported up to the limit, and the message says so.
+  process memory. A fixed limit of 16 MiB applies to token and account calls. An
+  error response that is longer than its limit is reported up to the limit, and
+  the message says so.
 - `GITEA_MCP_MAX_REPLY_BYTES` is smaller, sized for what a model can read. A successful result
   above it is stored on the server and the reply carries a reference to it. If
-  the result is too large to store, or the store is full, the reply says what
-  was dropped. It is still reported as a success, so a caller does not repeat a
-  change that already happened.
+  the result is too large to store, or the store is full, it is returned whole;
+  for a binary file the reply says that it was not kept. It is still reported as
+  a success, so a caller does not repeat a change that already happened.
 
 The report of a server tool, such as `repository_bootstrap` or
 `access_token_to_secrets`, is returned whole if it cannot be stored.

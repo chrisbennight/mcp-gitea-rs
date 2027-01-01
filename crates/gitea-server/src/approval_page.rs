@@ -110,34 +110,43 @@ impl ApprovalSite {
             .with_state(Arc::clone(self))
     }
 
-    fn approver(&self, request: &Request) -> Option<Approver> {
-        let peer = request.extensions().get::<ConnectInfo<SocketAddr>>()?;
-        if !self.trusted_proxy_ips.contains(&peer.0.ip().to_canonical()) {
-            return None;
+    /// The approver a request is from, or why it is refused.
+    fn approver(&self, request: &Request) -> Result<Approver, String> {
+        let peer = request
+            .extensions()
+            .get::<ConnectInfo<SocketAddr>>()
+            .ok_or("the sender's address is unknown")?
+            .0
+            .ip()
+            .to_canonical();
+        if !self.trusted_proxy_ips.contains(&peer) {
+            return Err(format!(
+                "{peer} is not in GITEA_MCP_APPROVAL_TRUSTED_PROXY_IPS"
+            ));
         }
         let headers = request.headers();
-        if single_header(headers, header::HOST.as_str())?.to_ascii_lowercase() != self.host {
-            return None;
+        let host = single_header(headers, header::HOST.as_str())
+            .ok_or("the request needs exactly one Host header")?;
+        if host.to_ascii_lowercase() != self.host {
+            return Err(format!("the host is {host:?}, not {:?}", self.host));
         }
-        let mut authorization = headers.get_all(header::AUTHORIZATION).iter();
-        let bearer = authorization
-            .next()
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.strip_prefix("Bearer "));
-        if authorization.next().is_some()
-            || !bearer.is_some_and(|bearer| {
-                bool::from(bearer.as_bytes().ct_eq(self.proxy_bearer.as_slice()))
-            })
-        {
-            return None;
+        let bearer = single_header(headers, header::AUTHORIZATION.as_str())
+            .and_then(|value| value.strip_prefix("Bearer "))
+            .ok_or("the request needs exactly one `Authorization: Bearer` header")?;
+        if !bool::from(bearer.as_bytes().ct_eq(self.proxy_bearer.as_slice())) {
+            return Err("the bearer is not GITEA_MCP_APPROVAL_PROXY_BEARER".to_owned());
         }
-        let user = single_header(headers, USERNAME_HEADER)?;
-        if self.denied_users.iter().any(|denied| denied == user)
-            || !self.csrf_tokens.contains_key(user)
-        {
-            return None;
+        let user = single_header(headers, USERNAME_HEADER)
+            .ok_or_else(|| format!("the request needs exactly one {USERNAME_HEADER} header"))?;
+        if self.denied_users.iter().any(|denied| denied == user) {
+            return Err(format!("{user:?} is in GITEA_MCP_APPROVAL_DENIED_USERS"));
         }
-        Some(Approver(user.to_owned()))
+        if !self.csrf_tokens.contains_key(user) {
+            return Err(format!(
+                "{user:?} is not in GITEA_MCP_APPROVAL_APPROVER_USERS"
+            ));
+        }
+        Ok(Approver(user.to_owned()))
     }
 
     fn csrf_token(&self, user: &str) -> String {
@@ -173,7 +182,7 @@ async fn authenticate(
     next: Next,
 ) -> Response {
     let mut response = match site.approver(&request) {
-        Some(approver) => {
+        Ok(approver) => {
             request.extensions_mut().insert(approver);
             tokio::time::timeout(REQUEST_TIMEOUT, next.run(request))
                 .await
@@ -181,9 +190,11 @@ async fn authenticate(
                     refusal(StatusCode::REQUEST_TIMEOUT, "The request took too long")
                 })
         }
-        None => refusal(
+        Err(reason) => refusal(
             StatusCode::FORBIDDEN,
-            "Human approval requires the configured sign-in proxy and an approver account",
+            &format!(
+                "Human approval requires the configured sign-in proxy and an approver account: {reason}"
+            ),
         ),
     };
     let headers = response.headers_mut();

@@ -47,7 +47,7 @@ provider. No particular secret manager or gateway is required.
 | `GITEA_MCP_APPROVAL_PENDING_TTL_SECONDS` | Time to decide a request; default 900, allowed 1–86400 |
 | `GITEA_MCP_APPROVAL_ONCE_TTL_SECONDS` | Time to use a single approval; default 300, allowed 1–3600 |
 | `GITEA_MCP_APPROVAL_MAX_HELD_BYTES` | Memory for the text of all approval requests being held; default 32 MiB. A request is always accepted when no other is held |
-| `GITEA_MCP_LOG_LEVEL` | Verbosity filter for reviewed service diagnostics, default `info`; dependency payload events remain disabled |
+| `GITEA_MCP_LOG_LEVEL` | Log level or filter for the server and its libraries, default `info`; `debug` and `trace` include complete MCP requests and results |
 
 The ingress bearer variable retains its historical `GATEWAY` name for
 compatibility. A local operator can configure it directly in the client.
@@ -133,12 +133,6 @@ the client's download speed; keep connection limits at the reverse proxy.
 Cancelling a submitted upstream call does not imply that its mutation was
 reversed. Capacity remains held until that call returns or reaches its upstream
 timeout, and ambiguous mutation outcomes must not be replayed automatically.
-
-Only events on the reviewed `gitea_server::diagnostics` target are logged.
-Debug and trace filters cannot enable dependency events or spans containing
-protocol messages, headers, tool arguments, or retained payloads. Safe diagnostics
-include the listening address, HTTP method/status, and normalized upload error
-codes; dependency upgrades must pass the protocol logging regression tests.
 
 Gitea scopes and account permissions determine upstream authority. Start with
 read scopes for the domains you need, and enable write or administrative access

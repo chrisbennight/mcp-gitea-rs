@@ -212,9 +212,9 @@ model, a transcript, or an uploaded file.
 - The `all` scope and both `admin` scopes are refused, so the token cannot
   carry site administration.
 - Every argument and every secret target is checked before the token exists.
-- The value is written to each secret and then dropped. The server does not
-  return or log it. If Gitea does not confirm the creation, its reply is
-  returned as it came, and a token in it is returned too.
+- The value is written to each secret and then dropped. The result does not
+  contain it. If Gitea does not confirm the creation, its reply is returned and
+  logged as it came, including a token in it.
 - A write counts as refused only when it was never sent or Gitea answered with
   a 4xx status. Any other failure, such as a proxy's 502, is reported as
   `unknown`, because the request may have reached Gitea.
@@ -248,14 +248,12 @@ model, a transcript, or an uploaded file.
 
 ## Credentials in errors and logs
 
-- The server does not add its own credentials or a new token value to logs or
-  errors. Text from Gitea or a proxy is passed on unchanged, so a credential
-  that it quotes appears in the error and the log. A reply with an unexpected
-  success status to a token call can hold a new token, so it appears only in the
-  error, which is marked sensitive.
-- Production logs contain only this service's own diagnostics. Logging from
-  dependencies cannot be turned on, because the MCP library can log complete
-  requests and results. Tests check this after dependency updates.
+- The server does not add its own credentials to logs or errors. Text from Gitea
+  or a proxy is passed on unchanged, so a credential that it quotes, or a new
+  token in a reply that could not be used, appears in the error and the log. An
+  error that quotes a successful reply to a token call is marked sensitive.
+- `GITEA_MCP_LOG_LEVEL` applies to the whole process, including libraries. At
+  `debug` and `trace` the MCP library logs complete requests and results.
 
 ## Secret uploads
 
@@ -310,7 +308,7 @@ seconds after arriving, when an upload fails, and at startup. Only names this
 server creates are deleted, and startup stops if one cannot be deleted. Files
 are created, closed, and deleted off the request threads, so a slow network file system
 delays only the upload involved. A file's share of the disk total is returned
-only after it is closed and deleted. A deletion that fails is logged with its error kind
+only after it is closed and deleted. A deletion that fails is logged with its error
 and no file name; the file's size stays counted against the disk total, and
 the next startup removes the file. Package uploads are
 off until `GITEA_MCP_PACKAGE_STAGING_DIR` is set; the tool stays listed and

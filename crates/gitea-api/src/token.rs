@@ -8,8 +8,6 @@ use crate::{ApiError, normalize_base_url};
 
 const MAX_CREDENTIAL_CHARACTERS: usize = 4_096;
 const MAX_NAME_CHARACTERS: usize = 255;
-const MAX_SCOPE_CHARACTERS: usize = 64;
-const MAX_TOKEN_CHARACTERS: usize = 512;
 /// Most access tokens one list call may ask for.
 pub const MAX_TOKEN_RESULTS: u32 = 100;
 const MAX_RESPONSE_BYTES: usize = crate::DEFAULT_MAX_RESPONSE_BYTES;
@@ -110,16 +108,22 @@ impl TargetAccount {
     /// inactive, so it is refused too. A flag Gitea leaves out is unknown,
     /// and an unknown flag is refused like a disqualifying one.
     #[must_use]
-    pub fn ineligibility(&self) -> Option<&'static str> {
-        match (self.is_admin, self.prohibit_login, self.active) {
+    pub fn ineligibility(&self) -> Option<String> {
+        let reason = match (self.is_admin, self.prohibit_login, self.active) {
             (Some(true), _, _) => Some("the target account is a site administrator"),
             (_, Some(true), _) => Some("the target account is prohibited from signing in"),
             (_, _, Some(false)) => {
                 Some("the target account is inactive or its status cannot be read")
             }
             (Some(false), Some(false), Some(true)) => None,
-            _ => Some("Gitea did not report the target account's status"),
-        }
+            (is_admin, prohibit_login, active) => {
+                return Some(format!(
+                    "Gitea did not report the target account's whole status: is_admin is \
+                     {is_admin:?}, prohibit_login is {prohibit_login:?}, active is {active:?}"
+                ));
+            }
+        };
+        reason.map(str::to_owned)
     }
 }
 
@@ -136,11 +140,13 @@ impl TokenLifecycleClient {
         password: &str,
         timeout: Duration,
     ) -> Result<Self, ApiError> {
-        validate_credential(username, MAX_NAME_CHARACTERS)?;
+        validate_credential("username", username, MAX_NAME_CHARACTERS)?;
         if username.contains(':') {
-            return Err(ApiError::InvalidTokenCredentials);
+            return Err(ApiError::InvalidTokenCredentials(
+                "the username contains a colon".to_owned(),
+            ));
         }
-        validate_credential(password, MAX_CREDENTIAL_CHARACTERS)?;
+        validate_credential("password", password, MAX_CREDENTIAL_CHARACTERS)?;
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(timeout)
@@ -207,14 +213,17 @@ impl TokenLifecycleClient {
         // The status was accepted before the body was read, so a size or decode
         // failure below is a completed call, not an unknown one.
         let status = response.status().as_u16();
-        let token: AccessTokenCreated = read_json(response)
-            .await
-            .map_err(|error| error.delivered_with(status))?;
         // A 201 whose body does not describe a usable token is still a token
-        // that exists. Reporting the caller's input as invalid would say the
-        // request never ran, and for this lane that means a live credential
-        // nobody knows about.
-        validate_created(&token).map_err(|error| error.delivered_with(status))?;
+        // that exists, so its failure carries the status and the body.
+        let delivered = |error: ApiError| error.delivered_with(status);
+        let body = crate::read_body(response, MAX_RESPONSE_BYTES)
+            .await
+            .map_err(delivered)?;
+        let token: AccessTokenCreated = serde_json::from_slice(&body)
+            .map_err(|error| delivered(ApiError::unusable(error, &body)))?;
+        if token.token.is_empty() {
+            return Err(delivered(ApiError::unusable("the token is empty", &body)));
+        }
         Ok(token)
     }
 
@@ -343,16 +352,9 @@ impl TokenLifecycleClient {
             return Err(self.refusal(response).await);
         }
         let status = response.status().as_u16();
-        let account: TargetAccount = read_json(response)
+        read_json(response)
             .await
-            .map_err(|error| error.delivered_with(status))?;
-        if validate_target_username(&account.login).is_err() {
-            return Err(
-                ApiError::InvalidAccessTokenInput("Gitea returned an invalid account")
-                    .delivered_with(status),
-            );
-        }
-        Ok(account)
+            .map_err(|error| error.delivered_with(status))
     }
 
     fn authenticated(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
@@ -365,26 +367,19 @@ impl TokenLifecycleClient {
     /// does not recognise, a name already taken — and without it the only
     /// available move is to try the same call again.
     async fn refusal(&self, response: reqwest::Response) -> ApiError {
-        let status = response.status().as_u16();
-        // The body of an unexpected success can hold a new token, so the caller
-        // gets it and the log only names the status.
-        let message = if response.status().is_success() {
-            tracing::warn!(target: "gitea_server::diagnostics", status, "Gitea answered a token call with an unexpected success status");
-            let (body, interrupted) = crate::read_body_text(response, MAX_RESPONSE_BYTES).await;
-            format!("{body}{interrupted}")
-        } else {
-            crate::read_error_message(response, MAX_RESPONSE_BYTES).await
-        };
-        ApiError::Upstream { status, message }
+        ApiError::Upstream {
+            status: response.status().as_u16(),
+            message: crate::read_error_message(response, MAX_RESPONSE_BYTES).await,
+        }
     }
 
     /// `users/{username}` followed by `rest`, each one a separately encoded
     /// path segment.
     fn user_url(&self, username: &str, rest: &[&str]) -> Result<Url, ApiError> {
         let mut url = self.base_url.clone();
-        let mut segments = url
-            .path_segments_mut()
-            .map_err(|()| ApiError::InvalidOperation)?;
+        let mut segments = url.path_segments_mut().map_err(|()| {
+            ApiError::InvalidOperation(format!("{} cannot have a path", self.base_url))
+        })?;
         segments
             .pop_if_empty()
             .extend(["users", username])
@@ -394,14 +389,12 @@ impl TokenLifecycleClient {
     }
 }
 
-fn validate_credential(value: &str, max_characters: usize) -> Result<(), ApiError> {
-    if value.is_empty()
-        || value.chars().count() > max_characters
-        || value.chars().any(char::is_control)
-    {
-        return Err(ApiError::InvalidTokenCredentials);
-    }
-    Ok(())
+fn validate_credential(name: &str, value: &str, max_characters: usize) -> Result<(), ApiError> {
+    bounded_text_fault(value, max_characters).map_or(Ok(()), |fault| {
+        Err(ApiError::InvalidTokenCredentials(format!(
+            "the {name} {fault}"
+        )))
+    })
 }
 
 /// Validate an access-token request without performing an external mutation.
@@ -413,28 +406,28 @@ fn validate_credential(value: &str, max_characters: usize) -> Result<(), ApiErro
 pub fn validate_create_access_token(request: &CreateAccessToken) -> Result<(), ApiError> {
     validate_token_name(&request.name)?;
     if request.scopes.is_empty() || request.scopes.len() > TOKEN_SCOPE_DOMAINS.len() {
-        return Err(ApiError::InvalidAccessTokenInput(
-            "scopes must contain a bounded non-empty set",
-        ));
+        return Err(ApiError::InvalidAccessTokenInput(format!(
+            "scopes must name 1 to {} scopes, not {}",
+            TOKEN_SCOPE_DOMAINS.len(),
+            request.scopes.len()
+        )));
     }
-    if request.scopes.iter().any(|scope| {
-        scope.is_empty() || scope.chars().count() > MAX_SCOPE_CHARACTERS || !valid_scope(scope)
-    }) {
-        return Err(ApiError::InvalidAccessTokenInput(
-            "scope is not supported by Gitea",
-        ));
+    if let Some(scope) = request.scopes.iter().find(|scope| !valid_scope(scope)) {
+        return Err(ApiError::InvalidAccessTokenInput(format!(
+            "scope {scope:?} is not supported by Gitea"
+        )));
     }
     if request.scopes.iter().any(|scope| scope == "all") && request.scopes.len() != 1 {
         return Err(ApiError::InvalidAccessTokenInput(
-            "the all scope cannot be combined with other scopes",
+            "the all scope cannot be combined with other scopes".to_owned(),
         ));
     }
     let mut scopes = request.scopes.iter().collect::<Vec<_>>();
     scopes.sort_unstable();
-    if scopes.windows(2).any(|window| window[0] == window[1]) {
-        return Err(ApiError::InvalidAccessTokenInput(
-            "scopes must not contain duplicates",
-        ));
+    if let Some([scope, _]) = scopes.windows(2).find(|pair| pair[0] == pair[1]) {
+        return Err(ApiError::InvalidAccessTokenInput(format!(
+            "scopes must not contain duplicates: {scope}"
+        )));
     }
     Ok(())
 }
@@ -446,9 +439,11 @@ pub fn validate_create_access_token(request: &CreateAccessToken) -> Result<(), A
 /// Returns [`ApiError::InvalidAccessTokenInput`] for an empty, overlong,
 /// control-character, or path-like name.
 pub fn validate_target_username(username: &str) -> Result<(), ApiError> {
-    validate_bounded_text(username, MAX_NAME_CHARACTERS, "username is invalid")?;
+    validate_bounded_text(username, MAX_NAME_CHARACTERS, "username")?;
     if username.contains(['/', '\\', ':']) || username == "." || username == ".." {
-        return Err(ApiError::InvalidAccessTokenInput("username is invalid"));
+        return Err(ApiError::InvalidAccessTokenInput(format!(
+            "username {username:?} must not contain `/`, `\\` or `:` or be `.` or `..`"
+        )));
     }
     Ok(())
 }
@@ -463,23 +458,23 @@ pub fn validate_target_username(username: &str) -> Result<(), ApiError> {
 pub fn validate_selector(selector: &AccessTokenSelector) -> Result<(), ApiError> {
     match selector {
         AccessTokenSelector::Id(id) if *id > 0 => Ok(()),
-        AccessTokenSelector::Id(_) => Err(ApiError::InvalidAccessTokenInput(
-            "token identifier must be positive",
-        )),
+        AccessTokenSelector::Id(id) => Err(ApiError::InvalidAccessTokenInput(format!(
+            "token identifier must be positive, not {id}"
+        ))),
         AccessTokenSelector::Name(name) => validate_token_name(name),
     }
 }
 
 fn validate_token_name(name: &str) -> Result<(), ApiError> {
-    validate_bounded_text(name, MAX_NAME_CHARACTERS, "token name is invalid")?;
+    validate_bounded_text(name, MAX_NAME_CHARACTERS, "token name")?;
     let unsigned = name
         .strip_prefix('+')
         .or_else(|| name.strip_prefix('-'))
         .unwrap_or(name);
     if !unsigned.is_empty() && unsigned.bytes().all(|character| character.is_ascii_digit()) {
-        return Err(ApiError::InvalidAccessTokenInput(
-            "token name must not be a signed or unsigned decimal identifier",
-        ));
+        return Err(ApiError::InvalidAccessTokenInput(format!(
+            "token name {name:?} must not be a signed or unsigned decimal identifier"
+        )));
     }
     Ok(())
 }
@@ -494,50 +489,41 @@ fn valid_scope(scope: &str) -> bool {
     matches!(access, "read" | "write") && TOKEN_SCOPE_DOMAINS.contains(&domain)
 }
 
-fn validate_created(token: &AccessTokenCreated) -> Result<(), ApiError> {
-    validate_bounded_text(&token.name, MAX_NAME_CHARACTERS, "invalid token response")?;
-    validate_bounded_text(&token.token, MAX_TOKEN_CHARACTERS, "invalid token response")?;
-    Ok(())
-}
-
 fn validate_pagination(page: Option<u32>, limit: Option<u32>) -> Result<(), ApiError> {
     if page == Some(0) || limit.is_some_and(|value| !(1..=MAX_TOKEN_RESULTS).contains(&value)) {
-        return Err(ApiError::InvalidAccessTokenInput(
-            "pagination is outside the supported bounds",
-        ));
+        return Err(ApiError::InvalidAccessTokenInput(format!(
+            "page must be at least 1 and limit 1 to {MAX_TOKEN_RESULTS}; received page {page:?} and limit {limit:?}"
+        )));
     }
     Ok(())
 }
 
-fn validate_bounded_text(
-    value: &str,
-    max_characters: usize,
-    message: &'static str,
-) -> Result<(), ApiError> {
-    if value.is_empty()
-        || value.chars().count() > max_characters
-        || value.chars().any(char::is_control)
-    {
-        return Err(ApiError::InvalidAccessTokenInput(message));
+/// Why `value` is not accepted, without quoting it.
+fn bounded_text_fault(value: &str, max_characters: usize) -> Option<String> {
+    let characters = value.chars().count();
+    if value.is_empty() {
+        Some("is empty".to_owned())
+    } else if characters > max_characters {
+        Some(format!(
+            "has {characters} characters; the limit is {max_characters}"
+        ))
+    } else {
+        value
+            .chars()
+            .find(|character| character.is_control())
+            .map(|character| format!("contains the control character {character:?}"))
     }
-    Ok(())
 }
 
-async fn read_json<T: DeserializeOwned>(mut response: reqwest::Response) -> Result<T, ApiError> {
-    if response
-        .content_length()
-        .is_some_and(|length| length > MAX_RESPONSE_BYTES as u64)
-    {
-        return Err(ApiError::ResponseTooLarge(MAX_RESPONSE_BYTES));
-    }
-    let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(ApiError::InvalidResponse)? {
-        if body.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
-            return Err(ApiError::ResponseTooLarge(MAX_RESPONSE_BYTES));
-        }
-        body.extend_from_slice(&chunk);
-    }
-    serde_json::from_slice(&body).map_err(ApiError::InvalidJson)
+fn validate_bounded_text(value: &str, max_characters: usize, name: &str) -> Result<(), ApiError> {
+    bounded_text_fault(value, max_characters).map_or(Ok(()), |fault| {
+        Err(ApiError::InvalidAccessTokenInput(format!("{name} {fault}")))
+    })
+}
+
+async fn read_json<T: DeserializeOwned>(response: reqwest::Response) -> Result<T, ApiError> {
+    let body = crate::read_body(response, MAX_RESPONSE_BYTES).await?;
+    serde_json::from_slice(&body).map_err(|error| ApiError::unusable(error, &body))
 }
 
 #[cfg(test)]
@@ -679,7 +665,7 @@ mod tests {
                         },
                     )
                     .await,
-                Err(ApiError::InvalidAccessTokenInput("username is invalid"))
+                Err(ApiError::InvalidAccessTokenInput(reason)) if reason.contains("team/bot")
             ),
             "a caller-named account is still validated before any request"
         );
@@ -816,7 +802,7 @@ mod tests {
         };
         assert!(
             matches!(&error, ApiError::Upstream { status: 422, message }
-                if message == "access token name has already been used"),
+                if message == r#"{"message":"access token name has already been used"}"#),
             "the reason survives: {error:?}"
         );
         assert_eq!(
@@ -859,36 +845,6 @@ mod tests {
             error.call_outcome(),
             crate::CallOutcome::Completed { status: 201 },
             "201 was delivered, so the call is settled: {error:?}"
-        );
-        upstream.await.expect("upstream task");
-    }
-
-    #[tokio::test]
-    async fn an_uppercase_json_media_type_is_still_decoded_as_json() {
-        // HTTP media types are case-insensitive. Treating `Application/JSON` as
-        // opaque text made the whole serialized document the message, which both
-        // buries the reason and exposes the escaped forms inside it.
-        let (base_url, upstream) = refusing_upstream_typed(
-            "422 Unprocessable Entity",
-            "Application/JSON",
-            r#"{"message":"scope is not recognised"}"#,
-        )
-        .await;
-        let client = TokenLifecycleClient::new(
-            &base_url,
-            "token-user",
-            "token-password",
-            Duration::from_secs(1),
-        )
-        .expect("client");
-
-        let Err(error) = client.list(None, None).await else {
-            panic!("a 422 is a refusal")
-        };
-        assert!(
-            matches!(&error, ApiError::Upstream { status: 422, message }
-                if message == "scope is not recognised"),
-            "the decoded message, not the raw document: {error:?}"
         );
         upstream.await.expect("upstream task");
     }
@@ -1085,7 +1041,7 @@ mod tests {
         };
         assert!(
             matches!(&error, ApiError::Upstream { status: 500, message }
-                if message == "the response has no message"),
+                if message == "the response has no body"),
             "{error:?}"
         );
         upstream.await.expect("upstream task");

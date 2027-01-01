@@ -343,7 +343,10 @@ pub fn validate_input(arguments: &Value) -> Result<(), String> {
 
 pub fn validate(arguments: &Arguments) -> Result<(), String> {
     if arguments.owner.is_empty() || arguments.owner.chars().count() > 255 {
-        return Err("owner is invalid".into());
+        return Err(format!(
+            "owner must have 1 to 255 characters, not {}",
+            arguments.owner.chars().count()
+        ));
     }
     if !arguments.teams.is_empty() && !matches!(arguments.owner_kind, OwnerKind::Organization) {
         return Err("teams require an organization repository".into());
@@ -507,7 +510,10 @@ async fn verify_owner(
         }
         Ok(response) => {
             let detail = if response.success {
-                "service identity does not match owner".to_string()
+                format!(
+                    "service identity does not match owner {:?}: {}",
+                    arguments.owner, response.data
+                )
             } else {
                 refusal_detail(&response, "Gitea rejected service-identity lookup")
             };
@@ -969,12 +975,15 @@ async fn apply_access_token(
             );
             true
         }
-        Ok(Some(_)) => {
+        Ok(Some(existing)) => {
             result.failed_step(
                 format!("access_token.{}", token.name),
                 "userGetTokens",
                 Some(200),
-                "named token has different scopes; revoke before retrying",
+                format!(
+                    "named token has different scopes ({}); revoke before retrying",
+                    existing.scopes.join(", ")
+                ),
             );
             false
         }
@@ -1269,20 +1278,11 @@ async fn apply_operation(
 /// Which step failed, and what Gitea objected to.
 ///
 /// `context` names the step in this workflow's terms; the generated lane
-/// supplies the upstream reason, already normalized, in
-/// `data.message`. Reporting only the context leaves a caller knowing the
+/// supplies Gitea's whole error. Reporting only the context leaves a caller knowing the
 /// workflow stopped but not what to change, and reporting only the reason
 /// loses which of several similar steps produced it.
 pub(super) fn refusal_detail(response: &OperationResponse, context: &str) -> String {
-    response
-        .data
-        .get("message")
-        .and_then(Value::as_str)
-        .filter(|message| !message.trim().is_empty())
-        .map_or_else(
-            || context.to_string(),
-            |message| format!("{context}: {message}"),
-        )
+    format!("{context}: {}", response.data)
 }
 
 /// Record how far a failed step got, alongside why it failed.
@@ -1306,7 +1306,9 @@ async fn invoke(
     operation_id: &str,
     arguments: Map<String, Value>,
 ) -> std::result::Result<OperationResponse, ApiError> {
-    let operation = exposed_operation_by_id(operation_id).ok_or(ApiError::InvalidOperation)?;
+    let operation = exposed_operation_by_id(operation_id).ok_or_else(|| {
+        ApiError::InvalidOperation(format!("{operation_id} is not in the catalog"))
+    })?;
     client.execute_operation(operation, arguments).await
 }
 
@@ -1328,12 +1330,12 @@ fn push_step(
 }
 
 fn validate_operation(operation_id: &str, arguments: Map<String, Value>) -> Result<(), String> {
-    let operation =
-        exposed_operation_by_id(operation_id).ok_or("bootstrap operation is missing")?;
+    let operation = exposed_operation_by_id(operation_id)
+        .ok_or_else(|| format!("{operation_id} is not in the catalog"))?;
     // The cached validator, shared with the API tools: one bootstrap call can
     // check hundreds of declarations against the same few operations.
-    let validator = crate::operation_validator(operation)
-        .map_err(|_| "bootstrap operation schema is invalid")?;
+    let validator =
+        crate::operation_validator(operation).map_err(|error| error.message.into_owned())?;
     validator
         .validate(&Value::Object(arguments))
         .map_err(|error| {
@@ -1350,11 +1352,10 @@ fn validate_path(name: &str, value: &str) -> Result<(), String> {
 
 fn validate_unique_targets<'a>(targets: impl IntoIterator<Item = &'a str>) -> Result<(), String> {
     let mut seen = HashSet::new();
-    targets
-        .into_iter()
-        .all(|target| seen.insert(target))
-        .then_some(())
-        .ok_or_else(|| "bootstrap targets must be unique".into())
+    match targets.into_iter().find(|target| !seen.insert(*target)) {
+        Some(target) => Err(format!("bootstrap targets must be unique: {target:?}")),
+        None => Ok(()),
+    }
 }
 
 fn repository_name(arguments: &Arguments) -> Result<&str, String> {

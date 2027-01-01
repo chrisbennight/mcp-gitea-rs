@@ -374,7 +374,7 @@ fn identity_from_env() -> Result<Option<crate::identity::IdentityVerifier>, Sett
             crate::identity::IdentityVerifier::new(&url, issuer, actor).map_err(|message| {
                 SettingsError::Invalid {
                     name: "GITEA_MCP_IDENTITY_*",
-                    message: message.to_string(),
+                    message,
                 }
             })?,
         ),
@@ -412,7 +412,7 @@ fn authentik_from_values(
                 .map(Some)
                 .map_err(|message| SettingsError::Invalid {
                     name: "GITEA_MCP_AUTHENTIK_*",
-                    message: message.to_string(),
+                    message,
                 })
         }
         _ => Err(SettingsError::Invalid {
