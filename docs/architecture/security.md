@@ -250,7 +250,9 @@ model, a transcript, or an uploaded file.
 
 - The server does not add its own credentials or a new token value to logs or
   errors. Text from Gitea or a proxy is passed on unchanged, so a credential
-  that it quotes appears in the error and the log.
+  that it quotes appears in the error and the log. A reply with an unexpected
+  success status to a token call can hold a new token, so it appears only in the
+  error, which is marked sensitive.
 - Production logs contain only this service's own diagnostics. Logging from
   dependencies cannot be turned on, because the MCP library can log complete
   requests and results. Tests check this after dependency updates.

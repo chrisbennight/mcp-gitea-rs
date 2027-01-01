@@ -1117,7 +1117,7 @@ impl GiteaMcp {
             OUTCOME_META.to_string(),
             outcome_data(CallOutcome::Unknown),
         )]));
-        Ok(failure_result(
+        let mut result = failure_result(
             &format!("token creation may have succeeded: {error}"),
             &format!(
                 "; a token named {:?} may now exist for {:?} with no secret holding it. \
@@ -1125,7 +1125,11 @@ impl GiteaMcp {
                 arguments.name, arguments.username
             ),
             Some(meta),
-        ))
+        );
+        if quotes_unexpected_success(error) {
+            mark_sensitive(&mut result);
+        }
+        Ok(result)
     }
 
     /// Record who asked for a delegated token, for whom, with what authority,
@@ -1850,7 +1854,25 @@ fn upstream_failure(error: &ApiError) -> Result<CallToolResult, McpError> {
     if let ApiError::InvalidAccessTokenInput(message) = error {
         return Err(McpError::invalid_params((*message).to_string(), None));
     }
-    gitea_failure(error, None)
+    let mut result = gitea_failure(error, None)?;
+    if quotes_unexpected_success(error) {
+        mark_sensitive(&mut result);
+    }
+    Ok(result)
+}
+
+/// Whether an error carries the reply of a token call that Gitea answered with
+/// an unexpected success status. That reply can hold a new token.
+fn quotes_unexpected_success(error: &ApiError) -> bool {
+    matches!(error, ApiError::Upstream { status, .. } if (200..300).contains(status))
+}
+
+fn mark_sensitive(result: &mut CallToolResult) {
+    result
+        .meta
+        .get_or_insert_with(MetaObject::default)
+        .0
+        .insert(SENSITIVE_RESULT_META.to_string(), Value::Bool(true));
 }
 
 /// The payload an oversized response would have inlined, plus its media type.
@@ -6221,6 +6243,51 @@ mod tests {
             error.contains("confirm no other call created it"),
             "{error}"
         );
+    }
+
+    #[tokio::test]
+    async fn an_unconfirmed_creation_returns_the_reply_without_logging_it() {
+        const REPLY: &str = r#"{"id":31,"name":"release-tags","sha1":"unconfirmed-token-value","scopes":["write:repository"]}"#;
+        let logs = process_logs();
+        let (url, upstream) = loopback_script(vec![
+            (
+                "GET /api/v1/users/release-bot HTTP/1.1",
+                true,
+                "200 OK",
+                ELIGIBLE_ACCOUNT,
+            ),
+            (
+                "POST /api/v1/users/release-bot/tokens HTTP/1.1",
+                true,
+                "200 OK",
+                REPLY,
+            ),
+        ])
+        .await;
+        let delegated = token_to_secrets_server(&url)
+            .invoke_tool(token_to_secrets_request(
+                json!(["write:repository"]),
+                json!([{"owner": "owner", "repo": "one", "name": "RELEASE_TOKEN"}]),
+            ))
+            .await
+            .expect("tool result");
+        upstream.await.expect("upstream task");
+        let own = upstream_failure(&ApiError::Upstream {
+            status: 200,
+            message: REPLY.to_string(),
+        })
+        .expect("tool result");
+
+        for result in [delegated, own] {
+            assert_eq!(result.is_error, Some(true));
+            let text = &result.content[0].as_text().expect("text").text;
+            assert!(text.contains(REPLY), "{text}");
+            let meta = result.meta.expect("metadata");
+            assert_eq!(meta.0[SENSITIVE_RESULT_META], json!(true));
+        }
+        let output = logs.text();
+        assert!(output.contains("a token may have been created"), "{output}");
+        assert!(!output.contains("unconfirmed-token-value"), "{output}");
     }
 
     #[tokio::test]
