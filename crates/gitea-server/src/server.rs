@@ -13,9 +13,10 @@ use bytes::{Bytes, BytesMut};
 use futures_util::StreamExt as _;
 use gitea_api::{GiteaClient, TokenLifecycleClient};
 use gitea_mcp::{
-    GiteaMcp,
+    GiteaMcp, LargeContentPolicy,
     approval::{ApprovalLimits, ApprovalService},
     files::{FileError, FilePlane, MAX_SECRET_BYTES, TRANSFER_CREDENTIAL_HEADER, UploadKind},
+    resources::ResourceLimits,
 };
 use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
@@ -101,10 +102,20 @@ pub fn router(
             ApprovalLimits {
                 pending_ttl: approval.pending_ttl,
                 once_ttl: approval.once_ttl,
+                max_held_bytes: approval.max_held_bytes,
             },
         ))
     });
-    let mcp = GiteaMcp::new(client, token_client)
+    let defaults = LargeContentPolicy::default();
+    let policy = LargeContentPolicy {
+        context_ceiling_bytes: settings.max_reply_bytes,
+        limits: ResourceLimits {
+            max_object_bytes: settings.max_response_bytes,
+            max_total_bytes: settings.max_stored_bytes,
+            ..defaults.limits
+        },
+    };
+    let mcp = GiteaMcp::with_large_content_policy(client, token_client, policy)
         .with_files(files.clone())
         .with_client_file_origin(settings.file_client_origin.clone())
         .with_approval(approval.clone())
@@ -118,7 +129,11 @@ pub fn router(
             .with_allowed_hosts(settings.allowed_hosts.clone())
             // The ingress layer already enforces the operator's limit; the
             // transport's own default must not impose a smaller one.
-            .with_max_request_body_bytes(settings.max_request_bytes),
+            .with_max_request_body_bytes(
+                settings
+                    .max_request_bytes
+                    .saturating_add(APPROVAL_TOKEN_ALLOWANCE),
+            ),
     );
     let health = Health {
         status: "ok",
@@ -177,12 +192,7 @@ async fn receive_file(
         // storage before the bounded request-body path is entered.
         Err(error) => return file_refusal(StatusCode::FORBIDDEN, error.code()),
     };
-    let Ok(Ok(_permit)) = tokio::time::timeout(
-        state.body_timeout,
-        Arc::clone(&state.body_slots).acquire_owned(),
-    )
-    .await
-    else {
+    let Ok(_permit) = Arc::clone(&state.body_slots).acquire_owned().await else {
         return file_refusal(StatusCode::SERVICE_UNAVAILABLE, "gitea_file_busy");
     };
     if kind == UploadKind::Package {
@@ -192,9 +202,7 @@ async fn receive_file(
         .await
     {
         Ok(Ok(bytes)) => bytes,
-        Ok(Err(_)) => {
-            return file_refusal(StatusCode::PAYLOAD_TOO_LARGE, "gitea_file_too_large");
-        }
+        Ok(Err(error)) => return body_failure("gitea_file", &error),
         Err(_) => {
             return file_refusal(StatusCode::REQUEST_TIMEOUT, "gitea_file_body_timeout");
         }
@@ -243,18 +251,21 @@ async fn receive_package(
     let mut chunks = body.into_data_stream();
     let outcome = tokio::time::timeout(receive_timeout, async move {
         while let Some(chunk) = chunks.next().await {
-            let Ok(chunk) = chunk else {
-                return Err(None);
-            };
-            receiver.write(&chunk).await.map_err(Some)?;
+            let chunk = chunk.map_err(|error| body_failure("gitea_file", &error))?;
+            receiver
+                .write(&chunk)
+                .await
+                .map_err(|error| refused_upload(&error))?;
         }
-        receiver.finish().await.map_err(Some)
+        receiver
+            .finish()
+            .await
+            .map_err(|error| refused_upload(&error))
     })
     .await;
     match outcome {
         Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
-        Ok(Err(Some(error))) => refused_upload(&error),
-        Ok(Err(None)) => file_refusal(StatusCode::BAD_REQUEST, "gitea_file_body_failed"),
+        Ok(Err(refusal)) => refusal,
         Err(_) => file_refusal(StatusCode::REQUEST_TIMEOUT, "gitea_file_body_timeout"),
     }
 }
@@ -267,8 +278,8 @@ fn refused_upload(error: &FileError) -> Response {
         | FileError::MissingResult
         | FileError::WrongTool => StatusCode::FORBIDDEN,
         FileError::TooManyOutstanding => StatusCode::SERVICE_UNAVAILABLE,
-        FileError::StorageFull => StatusCode::INSUFFICIENT_STORAGE,
-        FileError::EntropyUnavailable | FileError::StorageFailed => {
+        FileError::StorageFull | FileError::MemoryFull(_) => StatusCode::INSUFFICIENT_STORAGE,
+        FileError::EntropyUnavailable | FileError::StorageFailed(_) => {
             StatusCode::INTERNAL_SERVER_ERROR
         }
         FileError::TooLarge | FileError::SizeMismatch => StatusCode::PAYLOAD_TOO_LARGE,
@@ -279,8 +290,29 @@ fn refused_upload(error: &FileError) -> Response {
         | FileError::DigestRequired
         | FileError::PackagesDisabled => StatusCode::BAD_REQUEST,
     };
-    tracing::warn!(target: "gitea_server::diagnostics", code = error.code(), "refused a file upload");
-    file_refusal(status, error.code())
+    tracing::warn!(target: "gitea_server::diagnostics", code = error.code(), %error, "refused a file upload");
+    (
+        status,
+        Json(serde_json::json!({"error": error.code(), "message": error.to_string()})),
+    )
+        .into_response()
+}
+
+/// Report why a request body could not be read: it is over the limit, or the
+/// connection failed.
+fn body_failure(prefix: &str, error: &axum::Error) -> Response {
+    let message = error.to_string();
+    let (status, code) = if message.contains("length limit exceeded") {
+        (StatusCode::PAYLOAD_TOO_LARGE, "too_large")
+    } else {
+        (StatusCode::BAD_REQUEST, "body_failed")
+    };
+    tracing::warn!(target: "gitea_server::diagnostics", message, "could not read a request body");
+    (
+        status,
+        Json(serde_json::json!({"error": format!("{prefix}_{code}"), "message": message})),
+    )
+        .into_response()
 }
 
 fn file_refusal(status: StatusCode, code: &str) -> Response {
@@ -298,12 +330,13 @@ async fn send_download(
     else {
         return file_refusal(StatusCode::FORBIDDEN, "gitea_file_unauthorized");
     };
-    let Ok(permit) = state.body_slots.clone().try_acquire_owned() else {
-        return file_refusal(StatusCode::SERVICE_UNAVAILABLE, "gitea_file_busy");
-    };
+    // Check the credential first, so that only valid downloads wait for a slot.
     let resource = match state.files.read_download(&id, credential) {
         Ok(resource) => resource,
         Err(error) => return file_refusal(StatusCode::FORBIDDEN, error.code()),
+    };
+    let Ok(permit) = state.body_slots.clone().acquire_owned().await else {
+        return file_refusal(StatusCode::SERVICE_UNAVAILABLE, "gitea_file_busy");
     };
     let length = resource.body.len();
     let media_type = axum::http::HeaderValue::from_str(&resource.content_type)
@@ -405,8 +438,9 @@ async fn enforce_body_limit(
             return file_refusal(StatusCode::FORBIDDEN, "gitea_origin_forbidden");
         }
     }
-    // Refuse excess admission instead of accumulating an unbounded wait queue.
-    let Ok(_permit) = state.slots.try_acquire() else {
+    // Wait for a slot before the body is read, so that requests waiting here do
+    // not hold bodies in memory.
+    let Ok(_permit) = state.slots.acquire().await else {
         return file_refusal(StatusCode::SERVICE_UNAVAILABLE, "gitea_ingress_busy");
     };
     let method = match *request.method() {
@@ -416,15 +450,18 @@ async fn enforce_body_limit(
         _ => "other",
     };
     let (parts, body) = request.into_parts();
-    let response =
-        match tokio::time::timeout(state.body_timeout, to_bytes(body, state.max_bytes)).await {
-            Ok(Ok(bytes)) => {
-                next.run(Request::from_parts(parts, Body::from(bytes)))
-                    .await
-            }
-            Ok(Err(_)) => StatusCode::PAYLOAD_TOO_LARGE.into_response(),
-            Err(_) => file_refusal(StatusCode::REQUEST_TIMEOUT, "gitea_body_timeout"),
-        };
+    let max_bytes = state.max_bytes.saturating_add(APPROVAL_TOKEN_ALLOWANCE);
+    let response = match tokio::time::timeout(state.body_timeout, to_bytes(body, max_bytes)).await {
+        Ok(Ok(bytes)) if bytes.len() > state.max_bytes && !has_approval_token(&bytes) => {
+            body_failure("gitea", &axum::Error::new("length limit exceeded"))
+        }
+        Ok(Ok(bytes)) => {
+            next.run(Request::from_parts(parts, Body::from(bytes)))
+                .await
+        }
+        Ok(Err(error)) => body_failure("gitea", &error),
+        Err(_) => file_refusal(StatusCode::REQUEST_TIMEOUT, "gitea_body_timeout"),
+    };
     tracing::debug!(target: "gitea_server::diagnostics", %method,
         status = response.status().as_u16(), "MCP HTTP request completed");
     response
@@ -448,6 +485,15 @@ pub async fn healthcheck(host: &str, port: u16) -> anyhow::Result<()> {
     } else {
         anyhow::bail!("health endpoint returned {}", response.status())
     }
+}
+
+/// Room for the `approval_token` argument above the request size limit, so that
+/// a request that was approved also fits when it is repeated with its token.
+const APPROVAL_TOKEN_ALLOWANCE: usize = 128;
+
+fn has_approval_token(body: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(body)
+        .is_ok_and(|call| call["params"]["arguments"]["approval_token"].is_string())
 }
 
 #[cfg(test)]
@@ -479,6 +525,9 @@ mod tests {
             body_timeout: Duration::from_secs(1),
             max_request_bytes: 1024,
             max_concurrent_requests: 1,
+            max_response_bytes: gitea_api::DEFAULT_MAX_RESPONSE_BYTES,
+            max_stored_bytes: gitea_mcp::DEFAULT_MAX_STORED_BYTES,
+            max_reply_bytes: 64 * 1024,
             file_public_origin: None,
             file_client_origin: None,
             package_uploads: crate::config::PackageUploadSettings::default(),
@@ -722,6 +771,7 @@ mod tests {
             let files = FilePlane::with_package_staging(
                 "https://gitea.example.test",
                 Duration::from_mins(1),
+                gitea_mcp::DEFAULT_MAX_STORED_BYTES,
                 Some(gitea_mcp::files::PackageStaging {
                     directory: directory.clone(),
                     max_file_bytes: 512 * 1024 * 1024,
@@ -1254,7 +1304,7 @@ mod tests {
         assert!(body["result"].get("structuredContent").is_none(), "{body}");
         assert_eq!(
             body["result"]["content"][0]["text"],
-            "server_version does not accept arguments"
+            "server_version does not accept arguments; received `unexpected`"
         );
 
         let unknown = serde_json::json!({"jsonrpc":"2.0", "id":3, "method":"tools/call",
@@ -1308,6 +1358,30 @@ mod tests {
         release: Semaphore,
     }
 
+    #[tokio::test]
+    async fn an_approval_token_does_not_count_against_the_request_limit() {
+        let settings = test_settings(None);
+        let app = apply_ingress_controls(
+            Router::new().route("/mcp", post(|| async { StatusCode::OK })),
+            &settings,
+        );
+        let token = "0123456789012345678901234567890123456789012";
+        for (name, expected) in [
+            ("approval_token", StatusCode::OK),
+            (r"approval\u005ftoken", StatusCode::OK),
+            ("mentions approval_token", StatusCode::PAYLOAD_TOO_LARGE),
+        ] {
+            let call = |padding: &str| {
+                format!(r#"{{"params":{{"arguments":{{"{name}":"{token}","text":"{padding}"}}}}}}"#)
+            };
+            let padding = settings.max_request_bytes + 100 - call("").len();
+            let mut request = authenticated_request();
+            *request.body_mut() = Body::from(call(&"x".repeat(padding)));
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), expected);
+        }
+    }
+
     async fn blocking_handler(State(probe): State<Arc<ConcurrencyProbe>>) -> StatusCode {
         probe.entered.fetch_add(1, Ordering::SeqCst);
         probe.entered_notify.notify_one();
@@ -1316,7 +1390,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ingress_limits_aggregate_request_concurrency() {
+    async fn a_request_above_the_concurrency_limit_waits() {
         let probe = Arc::new(ConcurrencyProbe {
             entered: AtomicUsize::new(0),
             entered_notify: Notify::new(),
@@ -1334,12 +1408,9 @@ mod tests {
         while probe.entered.load(Ordering::SeqCst) < 1 {
             probe.entered_notify.notified().await;
         }
-        let second = app
-            .clone()
-            .oneshot(authenticated_request())
-            .await
-            .expect("response");
-        assert_eq!(second.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let second = tokio::spawn(app.oneshot(authenticated_request()));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!second.is_finished());
         assert_eq!(probe.entered.load(Ordering::SeqCst), 1);
         probe.release.add_permits(1);
         assert_eq!(
@@ -1352,9 +1423,10 @@ mod tests {
         );
         probe.release.add_permits(1);
         assert_eq!(
-            app.oneshot(authenticated_request())
+            second
                 .await
-                .expect("response")
+                .expect("second task")
+                .expect("second response")
                 .status(),
             StatusCode::OK
         );
@@ -1444,14 +1516,7 @@ mod tests {
         };
         let first = tokio::spawn(app.clone().oneshot(pending_request(Arc::clone(&entered))));
         entered.notified().await;
-        assert_eq!(
-            app.clone()
-                .oneshot(authenticated_request())
-                .await
-                .unwrap()
-                .status(),
-            StatusCode::SERVICE_UNAVAILABLE
-        );
+        let waiting = tokio::spawn(app.clone().oneshot(authenticated_request()));
         assert_eq!(
             tokio::time::timeout(Duration::from_secs(2), first)
                 .await
@@ -1461,14 +1526,7 @@ mod tests {
                 .status(),
             StatusCode::REQUEST_TIMEOUT
         );
-        assert_eq!(
-            app.clone()
-                .oneshot(authenticated_request())
-                .await
-                .unwrap()
-                .status(),
-            StatusCode::OK
-        );
+        assert_eq!(waiting.await.unwrap().unwrap().status(), StatusCode::OK);
         let abandoned = tokio::spawn(app.clone().oneshot(pending_request(Arc::clone(&entered))));
         entered.notified().await;
         abandoned.abort();
@@ -1575,7 +1633,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sse_execution_capacity_is_shared_across_sessions_until_upstream_completion() {
+    async fn a_call_above_the_limit_waits_and_a_cancelled_one_is_never_sent() {
         let probe = Arc::new(ConcurrencyProbe {
             entered: AtomicUsize::new(0),
             entered_notify: Notify::new(),
@@ -1609,65 +1667,26 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(2), probe.entered_notify.notified())
             .await
             .expect("upstream work started");
-        for (index, session) in [&session, &other].into_iter().enumerate() {
-            let mut pending = version.clone();
-            pending["id"] = serde_json::json!(10 + index);
-            let response = app
-                .clone()
-                .oneshot(rpc_request(&pending, Some(session)))
-                .await
-                .unwrap();
-            let result = rpc_json(response).await;
-            assert_eq!(result["error"]["data"]["code"], "gitea_execution_busy");
-            assert_eq!(result["error"]["data"]["outcome"], "not_sent");
-        }
-        let response = app.clone().oneshot(rpc_request(&serde_json::json!({"jsonrpc":"2.0", "id":3, "method":"resources/read", "params":{"uri":gitea_mcp::CATALOG_INDEX_URI}}), Some(&other))).await.unwrap();
-        assert_eq!(
-            rpc_json(response).await["error"]["data"]["code"],
-            "gitea_execution_busy"
-        );
-        // A request without a session shares the same capacity, and the
-        // refusal stays an ordinary error with HTTP 200.
-        let response = app
+        let mut cancelled = version.clone();
+        cancelled["id"] = serde_json::json!(10);
+        let cancelled = app
             .clone()
-            .oneshot(sessionless_request(&version))
+            .oneshot(rpc_request(&cancelled, Some(&session)))
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(
-            rpc_json(response).await["error"]["data"]["code"],
-            "gitea_execution_busy"
-        );
+        let waiting = app
+            .clone()
+            .oneshot(rpc_request(&version, Some(&other)))
+            .await
+            .unwrap();
+        app.clone().oneshot(rpc_request(&serde_json::json!({"jsonrpc":"2.0", "method":"notifications/cancelled", "params":{"requestId":10}}), Some(&session))).await.unwrap();
+        drop(cancelled);
+        tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(probe.entered.load(Ordering::SeqCst), 1);
-        // Cancelling the protocol request must not release capacity while the
-        // submitted upstream request can still be executing.
-        app.clone().oneshot(rpc_request(&serde_json::json!({"jsonrpc":"2.0", "method":"notifications/cancelled", "params":{"requestId":2}}), Some(&session))).await.unwrap();
-        let response = app
-            .clone()
-            .oneshot(rpc_request(&version, Some(&other)))
-            .await
-            .unwrap();
-        assert_eq!(
-            rpc_json(response).await["error"]["data"]["code"],
-            "gitea_execution_busy"
-        );
-        probe.release.add_permits(1);
-        // Cancellation may close SSE without a result; it does not settle the
-        // submitted upstream request. Wait for execution capacity to recover.
-        let _ = to_bytes(first.into_body(), 256 * 1024).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                let response = app.clone().oneshot(rpc_request(&serde_json::json!({"jsonrpc":"2.0", "id":20, "method":"resources/read", "params":{"uri":gitea_mcp::CATALOG_INDEX_URI}}), Some(&other))).await.unwrap();
-                if rpc_json(response).await.get("result").is_some() { break; }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        }).await.expect("capacity released after upstream completion");
-        probe.release.add_permits(1);
-        let response = app
-            .oneshot(rpc_request(&version, Some(&other)))
-            .await
-            .unwrap();
-        assert!(rpc_json(response).await.get("result").is_some());
+        probe.release.add_permits(2);
+        assert!(rpc_json(first).await.get("result").is_some());
+        assert!(rpc_json(waiting).await.get("result").is_some());
+        // The cancelled call would have been next in line.
         assert_eq!(probe.entered.load(Ordering::SeqCst), 2);
         upstream_task.abort();
     }

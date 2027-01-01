@@ -1,19 +1,14 @@
 use std::{env, fmt, net::IpAddr, path::PathBuf, time::Duration};
 
 use thiserror::Error;
+use tokio::sync::Semaphore;
 
 const DEFAULT_HOST: &str = "0.0.0.0";
 const DEFAULT_PORT: u16 = 8000;
 const DEFAULT_TIMEOUT_SECONDS: u64 = 30;
-const MIN_TIMEOUT_SECONDS: u64 = 1;
-const MAX_TIMEOUT_SECONDS: u64 = 300;
 const DEFAULT_MAX_REQUEST_BYTES: usize = 8 * 1024 * 1024;
-const MIN_MAX_REQUEST_BYTES: usize = 1024;
-const MAX_MAX_REQUEST_BYTES: usize = 64 * 1024 * 1024;
 const DEFAULT_MAX_CONCURRENT_REQUESTS: usize = 8;
-const MAX_MAX_CONCURRENT_REQUESTS: usize = 64;
-const MAX_ALLOWED_HOSTS: usize = 32;
-const MAX_HOST_CHARACTERS: usize = 255;
+const DEFAULT_APPROVAL_MAX_HELD_BYTES: usize = 32 * 1024 * 1024;
 /// Package files at most this size stay in memory like secrets, so a smaller
 /// maximum would leave disk staging unused.
 const MIN_PACKAGE_MAX_BYTES: u64 = 64 * 1024 + 1;
@@ -21,9 +16,7 @@ const MIN_PACKAGE_MAX_BYTES: u64 = 64 * 1024 + 1;
 /// cannot read a larger integer exactly.
 const MAX_PACKAGE_BYTES_SETTING: u64 = 9_007_199_254_740_991;
 const DEFAULT_PACKAGE_MAX_PENDING: usize = 4;
-const MAX_PACKAGE_MAX_PENDING: usize = 64;
 const DEFAULT_PACKAGE_TIMEOUT_SECONDS: u64 = 1800;
-const MAX_PACKAGE_TIMEOUT_SECONDS: u64 = 24 * 60 * 60;
 const MIN_APPROVAL_PROXY_BEARER_BYTES: usize = 32;
 const DEFAULT_APPROVAL_TRUSTED_PROXY_IPS: &str = "127.0.0.1,::1";
 const DEFAULT_APPROVAL_PENDING_TTL_SECONDS: u64 = 900;
@@ -59,6 +52,11 @@ pub struct Settings {
     pub timeout: Duration,
     pub body_timeout: Duration,
     pub max_request_bytes: usize,
+    /// Largest response read from Gitea, and so the largest stored result.
+    pub max_response_bytes: usize,
+    pub max_stored_bytes: usize,
+    /// A longer result is stored and the reply refers to it.
+    pub max_reply_bytes: usize,
     pub max_concurrent_requests: usize,
     pub file_public_origin: Option<String>,
     /// HTTPS origin for the links of `prepare_upload` and `prepare_download`.
@@ -86,6 +84,7 @@ pub struct ApprovalSettings {
     pub denied_users: Vec<String>,
     pub pending_ttl: Duration,
     pub once_ttl: Duration,
+    pub max_held_bytes: usize,
 }
 
 impl fmt::Debug for ApprovalSettings {
@@ -99,6 +98,7 @@ impl fmt::Debug for ApprovalSettings {
             .field("denied_users", &self.denied_users)
             .field("pending_ttl", &self.pending_ttl)
             .field("once_ttl", &self.once_ttl)
+            .field("max_held_bytes", &self.max_held_bytes)
             .finish()
     }
 }
@@ -130,6 +130,9 @@ impl fmt::Debug for Settings {
             .field("timeout", &self.timeout)
             .field("body_timeout", &self.body_timeout)
             .field("max_request_bytes", &self.max_request_bytes)
+            .field("max_response_bytes", &self.max_response_bytes)
+            .field("max_stored_bytes", &self.max_stored_bytes)
+            .field("max_reply_bytes", &self.max_reply_bytes)
             .field("max_concurrent_requests", &self.max_concurrent_requests)
             .field(
                 "file_public_origin_configured",
@@ -210,13 +213,13 @@ impl PackageUploadSettings {
         let settings = Self {
             staging_dir,
             max_bytes,
-            max_pending: parsed_or("GITEA_MCP_PACKAGE_MAX_PENDING", DEFAULT_PACKAGE_MAX_PENDING)?,
+            max_pending: positive("GITEA_MCP_PACKAGE_MAX_PENDING", DEFAULT_PACKAGE_MAX_PENDING)?,
             max_disk_bytes,
-            receive_timeout: Duration::from_secs(parsed_or(
+            receive_timeout: Duration::from_secs(positive(
                 "GITEA_MCP_PACKAGE_RECEIVE_TIMEOUT_SECONDS",
                 DEFAULT_PACKAGE_TIMEOUT_SECONDS,
             )?),
-            send_timeout: Duration::from_secs(parsed_or(
+            send_timeout: Duration::from_secs(positive(
                 "GITEA_MCP_PACKAGE_SEND_TIMEOUT_SECONDS",
                 DEFAULT_PACKAGE_TIMEOUT_SECONDS,
             )?),
@@ -242,26 +245,6 @@ impl PackageUploadSettings {
                      {MAX_PACKAGE_BYTES_SETTING}"
                 ),
             });
-        }
-        if !(1..=MAX_PACKAGE_MAX_PENDING).contains(&self.max_pending) {
-            return Err(SettingsError::Invalid {
-                name: "GITEA_MCP_PACKAGE_MAX_PENDING",
-                message: format!("must be between 1 and {MAX_PACKAGE_MAX_PENDING}"),
-            });
-        }
-        for (name, timeout) in [
-            (
-                "GITEA_MCP_PACKAGE_RECEIVE_TIMEOUT_SECONDS",
-                self.receive_timeout,
-            ),
-            ("GITEA_MCP_PACKAGE_SEND_TIMEOUT_SECONDS", self.send_timeout),
-        ] {
-            if !(1..=MAX_PACKAGE_TIMEOUT_SECONDS).contains(&timeout.as_secs()) {
-                return Err(SettingsError::Invalid {
-                    name,
-                    message: format!("must be between 1 and {MAX_PACKAGE_TIMEOUT_SECONDS}"),
-                });
-            }
         }
         Ok(())
     }
@@ -305,29 +288,14 @@ impl Settings {
         if let Some(previous) = gateway_bearer_previous.as_deref() {
             validate_bearer("GITEA_MCP_GATEWAY_BEARER_PREVIOUS", previous)?;
         }
-        let timeout_seconds = parsed_or("GITEA_MCP_HTTP_TIMEOUT_SECONDS", DEFAULT_TIMEOUT_SECONDS)?;
-        if !(MIN_TIMEOUT_SECONDS..=MAX_TIMEOUT_SECONDS).contains(&timeout_seconds) {
-            return Err(SettingsError::Invalid {
-                name: "GITEA_MCP_HTTP_TIMEOUT_SECONDS",
-                message: format!("must be between {MIN_TIMEOUT_SECONDS} and {MAX_TIMEOUT_SECONDS}"),
-            });
-        }
-        let max_request_bytes =
-            parsed_or("GITEA_MCP_MAX_REQUEST_BYTES", DEFAULT_MAX_REQUEST_BYTES)?;
-        validate_max_request_bytes(max_request_bytes)?;
-        let max_concurrent_requests = parsed_or(
+        let timeout_seconds = positive("GITEA_MCP_HTTP_TIMEOUT_SECONDS", DEFAULT_TIMEOUT_SECONDS)?;
+        let max_request_bytes = positive("GITEA_MCP_MAX_REQUEST_BYTES", DEFAULT_MAX_REQUEST_BYTES)?;
+        let max_concurrent_requests = positive(
             "GITEA_MCP_MAX_CONCURRENT_REQUESTS",
             DEFAULT_MAX_CONCURRENT_REQUESTS,
         )?;
-        validate_max_concurrent_requests(max_concurrent_requests)?;
         let body_timeout_seconds =
-            parsed_or("GITEA_MCP_BODY_TIMEOUT_SECONDS", DEFAULT_TIMEOUT_SECONDS)?;
-        if !(MIN_TIMEOUT_SECONDS..=MAX_TIMEOUT_SECONDS).contains(&body_timeout_seconds) {
-            return Err(SettingsError::Invalid {
-                name: "GITEA_MCP_BODY_TIMEOUT_SECONDS",
-                message: format!("must be between {MIN_TIMEOUT_SECONDS} and {MAX_TIMEOUT_SECONDS}"),
-            });
-        }
+            positive("GITEA_MCP_BODY_TIMEOUT_SECONDS", DEFAULT_TIMEOUT_SECONDS)?;
         let file_public_origin = file_origin("GITEA_MCP_FILE_PUBLIC_ORIGIN")?;
         let file_client_origin = file_origin("GITEA_MCP_FILE_CLIENT_ORIGIN")?;
         if file_client_origin
@@ -346,13 +314,7 @@ impl Settings {
                 message: "package uploads also need GITEA_MCP_FILE_PUBLIC_ORIGIN".to_string(),
             });
         }
-        let approval = parse_approval(
-            &[
-                gateway_bearer_current.as_str(),
-                gateway_bearer_previous.as_deref().unwrap_or_default(),
-            ],
-            |name| Ok(optional(name)),
-        )?;
+        let approval = parse_approval(|name| Ok(optional(name)))?;
         Ok(Self {
             approval,
             identity: identity_from_env()?,
@@ -369,7 +331,19 @@ impl Settings {
             timeout: Duration::from_secs(timeout_seconds),
             body_timeout: Duration::from_secs(body_timeout_seconds),
             max_request_bytes,
-            max_concurrent_requests,
+            max_response_bytes: positive(
+                "GITEA_MCP_MAX_RESPONSE_BYTES",
+                gitea_api::DEFAULT_MAX_RESPONSE_BYTES,
+            )?,
+            max_stored_bytes: positive(
+                "GITEA_MCP_MAX_STORED_BYTES",
+                gitea_mcp::DEFAULT_MAX_STORED_BYTES,
+            )?,
+            max_reply_bytes: positive(
+                "GITEA_MCP_MAX_REPLY_BYTES",
+                gitea_mcp::DEFAULT_CONTEXT_CEILING_BYTES,
+            )?,
+            max_concurrent_requests: max_concurrent_requests.min(Semaphore::MAX_PERMITS),
             file_public_origin,
             file_client_origin,
             package_uploads,
@@ -453,7 +427,6 @@ fn authentik_from_values(
 /// `GITEA_MCP_HUMAN_APPROVAL_ENABLED` is `true`; an enabled configuration that
 /// is incomplete or invalid is a startup error.
 fn parse_approval(
-    gateway_bearers: &[&str],
     lookup: impl Fn(&'static str) -> Result<Option<String>, SettingsError>,
 ) -> Result<Option<ApprovalSettings>, SettingsError> {
     const ENABLED: &str = "GITEA_MCP_HUMAN_APPROVAL_ENABLED";
@@ -493,12 +466,6 @@ fn parse_approval(
         return Err(invalid(
             PROXY_BEARER,
             "must contain only visible ASCII characters",
-        ));
-    }
-    if gateway_bearers.contains(&proxy_bearer.as_str()) {
-        return Err(invalid(
-            PROXY_BEARER,
-            "must differ from the ingress bearers",
         ));
     }
     let trusted_proxy_ips = parse_trusted_proxy_ips(
@@ -542,6 +509,10 @@ fn parse_approval(
         denied_users,
         pending_ttl,
         once_ttl,
+        max_held_bytes: match lookup("GITEA_MCP_APPROVAL_MAX_HELD_BYTES")? {
+            None => DEFAULT_APPROVAL_MAX_HELD_BYTES,
+            Some(raw) => parse_positive("GITEA_MCP_APPROVAL_MAX_HELD_BYTES", &raw)?,
+        },
     }))
 }
 
@@ -687,6 +658,28 @@ where
     }
 }
 
+/// Read a whole number of at least 1.
+fn positive<T>(name: &'static str, default: T) -> Result<T, SettingsError>
+where
+    T: std::str::FromStr<Err = std::num::ParseIntError> + PartialOrd + From<u8>,
+{
+    optional(name).map_or(Ok(default), |raw| parse_positive(name, &raw))
+}
+
+fn parse_positive<T>(name: &'static str, raw: &str) -> Result<T, SettingsError>
+where
+    T: std::str::FromStr<Err = std::num::ParseIntError> + PartialOrd + From<u8>,
+{
+    raw.parse()
+        .map_err(|error: std::num::ParseIntError| error.to_string())
+        .and_then(|value| {
+            (value >= T::from(1))
+                .then_some(value)
+                .ok_or_else(|| "must be at least 1".to_string())
+        })
+        .map_err(|message| SettingsError::Invalid { name, message })
+}
+
 fn allowed_hosts() -> Result<Vec<String>, SettingsError> {
     let raw = value_or("GITEA_MCP_ALLOWED_HOSTS", "localhost,127.0.0.1,::1");
     let hosts: Vec<String> = raw
@@ -695,15 +688,10 @@ fn allowed_hosts() -> Result<Vec<String>, SettingsError> {
         .filter(|value| !value.is_empty())
         .map(str::to_string)
         .collect();
-    if hosts.is_empty()
-        || hosts.len() > MAX_ALLOWED_HOSTS
-        || hosts
-            .iter()
-            .any(|host| host.chars().count() > MAX_HOST_CHARACTERS)
-    {
+    if hosts.is_empty() {
         return Err(SettingsError::Invalid {
             name: "GITEA_MCP_ALLOWED_HOSTS",
-            message: format!("must contain 1 to {MAX_ALLOWED_HOSTS} bounded entries"),
+            message: "must name at least one host".to_string(),
         });
     }
     Ok(hosts)
@@ -712,24 +700,12 @@ fn allowed_hosts() -> Result<Vec<String>, SettingsError> {
 fn parse_allowed_origins(raw: &str) -> Result<Vec<String>, SettingsError> {
     let invalid = || SettingsError::Invalid {
         name: "GITEA_MCP_ALLOWED_ORIGINS",
-        message: "must contain at most 32 bare HTTP(S) origins, each at most 255 bytes".to_string(),
+        message: "must contain bare HTTP(S) origins".to_string(),
     };
-    let entries: Vec<_> = raw
-        .split(',')
+    raw.split(',')
         .map(str::trim)
         .filter(|entry| !entry.is_empty())
-        .collect();
-    if entries.len() > MAX_ALLOWED_HOSTS {
-        return Err(invalid());
-    }
-    entries
-        .into_iter()
-        .map(|entry| {
-            if entry.len() > MAX_HOST_CHARACTERS {
-                return Err(invalid());
-            }
-            normalize_origin(entry).ok_or_else(invalid)
-        })
+        .map(|entry| normalize_origin(entry).ok_or_else(invalid))
         .collect()
 }
 
@@ -754,32 +730,12 @@ fn validate_bearer(name: &'static str, bearer: &str) -> Result<(), SettingsError
     Ok(())
 }
 
-fn validate_max_request_bytes(max_request_bytes: usize) -> Result<(), SettingsError> {
-    if !(MIN_MAX_REQUEST_BYTES..=MAX_MAX_REQUEST_BYTES).contains(&max_request_bytes) {
-        return Err(SettingsError::Invalid {
-            name: "GITEA_MCP_MAX_REQUEST_BYTES",
-            message: format!("must be between {MIN_MAX_REQUEST_BYTES} and {MAX_MAX_REQUEST_BYTES}"),
-        });
-    }
-    Ok(())
-}
-
-fn validate_max_concurrent_requests(max_concurrent_requests: usize) -> Result<(), SettingsError> {
-    if !(1..=MAX_MAX_CONCURRENT_REQUESTS).contains(&max_concurrent_requests) {
-        return Err(SettingsError::Invalid {
-            name: "GITEA_MCP_MAX_CONCURRENT_REQUESTS",
-            message: format!("must be between 1 and {MAX_MAX_CONCURRENT_REQUESTS}"),
-        });
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn origins_are_explicit_bounded_http_origins() {
+    fn origins_are_explicit_http_origins() {
         assert_eq!(parse_allowed_origins("").unwrap(), Vec::<String>::new());
         assert_eq!(
             parse_allowed_origins("https://EXAMPLE.test:443,http://localhost:8080").unwrap(),
@@ -796,8 +752,6 @@ mod tests {
         ] {
             assert!(parse_allowed_origins(invalid).is_err());
         }
-        assert!(parse_allowed_origins(&vec!["https://example.test"; 33].join(",")).is_err());
-        assert!(parse_allowed_origins(&format!("https://{}.test", "a".repeat(256))).is_err());
     }
 
     #[test]
@@ -835,20 +789,6 @@ mod tests {
     }
 
     #[test]
-    fn request_body_limit_rejects_unbounded_configuration() {
-        assert!(validate_max_request_bytes(DEFAULT_MAX_REQUEST_BYTES).is_ok());
-        assert!(validate_max_request_bytes(MIN_MAX_REQUEST_BYTES - 1).is_err());
-        assert!(validate_max_request_bytes(MAX_MAX_REQUEST_BYTES + 1).is_err());
-    }
-
-    #[test]
-    fn concurrency_limit_rejects_unbounded_configuration() {
-        assert!(validate_max_concurrent_requests(DEFAULT_MAX_CONCURRENT_REQUESTS).is_ok());
-        assert!(validate_max_concurrent_requests(0).is_err());
-        assert!(validate_max_concurrent_requests(MAX_MAX_CONCURRENT_REQUESTS + 1).is_err());
-    }
-
-    #[test]
     fn package_upload_limits_are_bounded_and_consistent() {
         let defaults = PackageUploadSettings::default();
         assert!(defaults.validate().is_ok());
@@ -879,18 +819,6 @@ mod tests {
                 max_disk_bytes: defaults.max_bytes - 1,
                 ..PackageUploadSettings::default()
             },
-            PackageUploadSettings {
-                max_pending: 0,
-                ..PackageUploadSettings::default()
-            },
-            PackageUploadSettings {
-                receive_timeout: Duration::ZERO,
-                ..PackageUploadSettings::default()
-            },
-            PackageUploadSettings {
-                send_timeout: Duration::from_secs(MAX_PACKAGE_TIMEOUT_SECONDS + 1),
-                ..PackageUploadSettings::default()
-            },
         ] {
             assert!(invalid.validate().is_err(), "{invalid:?}");
         }
@@ -915,12 +843,15 @@ mod tests {
             body_timeout: Duration::from_secs(DEFAULT_TIMEOUT_SECONDS),
             max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
             max_concurrent_requests: DEFAULT_MAX_CONCURRENT_REQUESTS,
+            max_response_bytes: gitea_api::DEFAULT_MAX_RESPONSE_BYTES,
+            max_stored_bytes: gitea_mcp::DEFAULT_MAX_STORED_BYTES,
+            max_reply_bytes: 64 * 1024,
             file_public_origin: None,
             file_client_origin: None,
             package_uploads: PackageUploadSettings::default(),
             identity: None,
             authentik: None,
-            approval: parse_approval(&[], |name| {
+            approval: parse_approval(|name| {
                 Ok(approval_values()
                     .iter()
                     .find(|(key, _)| *key == name)
@@ -963,7 +894,7 @@ mod tests {
                 values.push((name, value));
             }
         }
-        parse_approval(&["0123456789abcdef0123456789abcdef"], move |name| {
+        parse_approval(move |name| {
             Ok(values
                 .iter()
                 .find(|(key, _)| *key == name)
@@ -1025,10 +956,6 @@ mod tests {
             (
                 "GITEA_MCP_APPROVAL_PROXY_BEARER",
                 Some("approval-proxy-bearer-0123456789abcd\u{e9}f"),
-            ),
-            (
-                "GITEA_MCP_APPROVAL_PROXY_BEARER",
-                Some("0123456789abcdef0123456789abcdef"),
             ),
             ("GITEA_MCP_APPROVAL_TRUSTED_PROXY_IPS", Some("10.0.0.0/8")),
             ("GITEA_MCP_APPROVAL_TRUSTED_PROXY_IPS", Some(" , ")),

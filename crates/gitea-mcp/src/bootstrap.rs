@@ -12,8 +12,6 @@ use serde_json::{Map, Value, json};
 mod extensions;
 
 pub const TOOL_NAME: &str = "repository_bootstrap";
-const MAX_ITEMS: usize = 100;
-const MAX_TOKEN_SEARCH_PAGES: u32 = 20;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -214,7 +212,6 @@ fn input_schema() -> Map<String, Value> {
         "collaborators": collaborator_array_schema(),
         "branch_protections": {
             "type": "array",
-            "maxItems": MAX_ITEMS,
             "items": branch_protection_schema()
         },
         "access_token": access_token_schema(),
@@ -233,7 +230,6 @@ fn input_schema() -> Map<String, Value> {
 fn string_array_schema(max_length: usize) -> Value {
     json!({
         "type": "array",
-        "maxItems": MAX_ITEMS,
         "uniqueItems": true,
         "items": {"type": "string", "minLength": 1, "maxLength": max_length}
     })
@@ -242,7 +238,6 @@ fn string_array_schema(max_length: usize) -> Value {
 fn collaborator_array_schema() -> Value {
     json!({
         "type": "array",
-        "maxItems": MAX_ITEMS,
         "items": {
             "type": "object",
             "properties": {
@@ -325,9 +320,9 @@ fn access_token_schema() -> Value {
 }
 
 /// Read checked arguments, moving their strings rather than copying them.
-pub fn parse(arguments: Value) -> Result<Arguments, &'static str> {
+pub fn parse(arguments: Value) -> Result<Arguments, String> {
     serde_json::from_value(arguments)
-        .map_err(|_| "arguments do not match the repository bootstrap schema")
+        .map_err(|error| format!("arguments do not match the repository bootstrap schema: {error}"))
 }
 
 /// Check arguments against the published bootstrap schema.
@@ -346,23 +341,12 @@ pub fn validate_input(arguments: &Value) -> Result<(), String> {
     })
 }
 
-pub fn validate(arguments: &Arguments) -> Result<(), &'static str> {
+pub fn validate(arguments: &Arguments) -> Result<(), String> {
     if arguments.owner.is_empty() || arguments.owner.chars().count() > 255 {
-        return Err("owner is invalid");
-    }
-    for length in [
-        arguments.topics.as_ref().map_or(0, Vec::len),
-        arguments.teams.len(),
-        arguments.collaborators.len(),
-        arguments.branch_protections.len(),
-        arguments.extensions.max_collection_len(),
-    ] {
-        if length > MAX_ITEMS {
-            return Err("repository bootstrap collection exceeds its bound");
-        }
+        return Err("owner is invalid".into());
     }
     if !arguments.teams.is_empty() && !matches!(arguments.owner_kind, OwnerKind::Organization) {
-        return Err("teams require an organization repository");
+        return Err("teams require an organization repository".into());
     }
     let repository_name = repository_name(arguments)?;
     validate_path("owner", &arguments.owner)?;
@@ -431,15 +415,12 @@ pub fn validate(arguments: &Arguments) -> Result<(), &'static str> {
     validate_branch_protections(arguments, repository_name)?;
     extensions::validate(&arguments.extensions, &arguments.owner, repository_name)?;
     if let Some(token) = &arguments.access_token {
-        validate_create_access_token(token).map_err(|_| "access token declaration is invalid")?;
+        validate_create_access_token(token).map_err(|error| error.to_string())?;
     }
     Ok(())
 }
 
-fn validate_branch_protections(
-    arguments: &Arguments,
-    repository_name: &str,
-) -> Result<(), &'static str> {
+fn validate_branch_protections(arguments: &Arguments, repository_name: &str) -> Result<(), String> {
     for protection in &arguments.branch_protections {
         let name = protection
             .get("rule_name")
@@ -1015,24 +996,39 @@ async fn find_access_token(
     token_client: &TokenLifecycleClient,
     name: &str,
 ) -> Result<Option<AccessTokenMetadata>, ApiError> {
-    for page in 1..=MAX_TOKEN_SEARCH_PAGES {
+    let mut page = 1;
+    let mut earlier_pages = Vec::new();
+    loop {
         let tokens = token_client.list(Some(page), Some(100)).await?;
         // A server may cap a requested page below its requested limit. Only an
         // empty page establishes exhaustion when continuation data is absent.
         if tokens.is_empty() {
             return Ok(None);
         }
+        let ids = tokens.iter().map(|token| Some(token.id)).collect();
+        record_page(&mut earlier_pages, ids).map_err(|error| error.delivered_with(200))?;
         if let Some(token) = tokens.into_iter().find(|candidate| candidate.name == name) {
             return Ok(Some(token));
         }
+        page += 1;
     }
-    // The list reached Gitea and answered 200; what was exceeded is this
-    // workflow's own search bound. Reporting it as never sent would be false
-    // about the call.
-    Err(
-        ApiError::InvalidAccessTokenInput("token inventory exceeds the bootstrap search bound")
-            .delivered_with(200),
-    )
+}
+
+/// Remember the entry IDs of one page of a list, or fail if an earlier page had
+/// the same ones. A server that repeats pages never sends the empty page that
+/// ends a list, and the entries read so far may not be all of them.
+fn record_page(
+    earlier_pages: &mut Vec<Vec<Option<i64>>>,
+    ids: Vec<Option<i64>>,
+) -> Result<(), ApiError> {
+    if let Some(index) = earlier_pages.iter().position(|earlier| *earlier == ids) {
+        return Err(ApiError::RepeatedPage {
+            first: index + 1,
+            repeated: earlier_pages.len() + 1,
+        });
+    }
+    earlier_pages.push(ids);
+    Ok(())
 }
 
 fn scopes_match(existing: &[String], requested: &[String]) -> bool {
@@ -1273,7 +1269,7 @@ async fn apply_operation(
 /// Which step failed, and what Gitea objected to.
 ///
 /// `context` names the step in this workflow's terms; the generated lane
-/// supplies the upstream reason, already normalized and redacted, in
+/// supplies the upstream reason, already normalized, in
 /// `data.message`. Reporting only the context leaves a caller knowing the
 /// workflow stopped but not what to change, and reporting only the reason
 /// loses which of several similar steps produced it.
@@ -1331,10 +1327,7 @@ fn push_step(
     });
 }
 
-fn validate_operation(
-    operation_id: &str,
-    arguments: Map<String, Value>,
-) -> Result<(), &'static str> {
+fn validate_operation(operation_id: &str, arguments: Map<String, Value>) -> Result<(), String> {
     let operation =
         exposed_operation_by_id(operation_id).ok_or("bootstrap operation is missing")?;
     // The cached validator, shared with the API tools: one bootstrap call can
@@ -1343,31 +1336,34 @@ fn validate_operation(
         .map_err(|_| "bootstrap operation schema is invalid")?;
     validator
         .validate(&Value::Object(arguments))
-        .map_err(|_| "bootstrap declaration does not match a Gitea operation")
+        .map_err(|error| {
+            format!(
+                "bootstrap declaration does not match {operation_id}{}",
+                crate::describe_schema_error(&error)
+            )
+        })
 }
 
-fn validate_path(name: &str, value: &str) -> Result<(), &'static str> {
-    validate_path_segment(name, value).map_err(|_| "bootstrap contains an invalid path segment")
+fn validate_path(name: &str, value: &str) -> Result<(), String> {
+    validate_path_segment(name, value).map_err(|error| error.to_string())
 }
 
-fn validate_unique_targets<'a>(
-    targets: impl IntoIterator<Item = &'a str>,
-) -> Result<(), &'static str> {
+fn validate_unique_targets<'a>(targets: impl IntoIterator<Item = &'a str>) -> Result<(), String> {
     let mut seen = HashSet::new();
     targets
         .into_iter()
         .all(|target| seen.insert(target))
         .then_some(())
-        .ok_or("bootstrap targets must be unique")
+        .ok_or_else(|| "bootstrap targets must be unique".into())
 }
 
-fn repository_name(arguments: &Arguments) -> Result<&str, &'static str> {
+fn repository_name(arguments: &Arguments) -> Result<&str, String> {
     arguments
         .repository
         .get("name")
         .and_then(Value::as_str)
         .filter(|name| !name.is_empty())
-        .ok_or("repository name is required")
+        .ok_or_else(|| "repository name is required".into())
 }
 
 fn create_operation_id(owner_kind: &OwnerKind) -> &'static str {
@@ -1614,29 +1610,8 @@ mod tests {
             false
         );
         assert_eq!(
-            schema["properties"]["labels"]["items"]["properties"]["name"]["maxLength"],
-            1_024
-        );
-        assert_eq!(
-            schema["properties"]["hooks"]["items"]["properties"]["events"]["maxItems"],
-            100
-        );
-        assert_eq!(
-            schema["properties"]["hooks"]["items"]["properties"]["config"]["maxProperties"],
-            32
-        );
-        assert_eq!(
             schema["properties"]["hooks"]["items"]["properties"]["config"]["required"],
             json!(["content_type", "url"])
-        );
-        assert_eq!(
-            schema["properties"]["hooks"]["items"]["properties"]["config"]["additionalProperties"]
-                ["maxLength"],
-            16_384
-        );
-        assert_eq!(
-            schema["properties"]["deploy_keys"]["items"]["properties"]["key"]["maxLength"],
-            16_384
         );
     }
 
@@ -1700,11 +1675,14 @@ mod tests {
             .clone()
         };
         for field in ["priority", "required_approvals"] {
-            for (value, rule) in [(limit + 1, "maximum"), (-limit - 1, "minimum")] {
+            for (value, rule) in [
+                (limit + 1, format!("greater than the maximum of {limit}")),
+                (-limit - 1, format!("less than the minimum of -{limit}")),
+            ] {
                 assert_eq!(
                     validate_input(&Value::Object(arguments(field, value))),
                     Err(format!(
-                        "arguments do not match the repository bootstrap schema at /branch_protections/0/{field}: violates `{rule}`"
+                        "arguments do not match the repository bootstrap schema at /branch_protections/0/{field}: {value} is {rule}"
                     ))
                 );
             }
@@ -1727,10 +1705,8 @@ mod tests {
             "collaborators": [{"username": "alice", "permission": "owner"}]
         }))
         .expect("parse");
-        assert_eq!(
-            validate(&arguments),
-            Err("bootstrap declaration does not match a Gitea operation")
-        );
+        let refusal = validate(&arguments).unwrap_err();
+        assert!(refusal.contains("/permission"), "{refusal}");
 
         let empty_branch = parsed(&json!({
             "owner": "acme",
@@ -1738,10 +1714,8 @@ mod tests {
             "repository": {"name": "widget"},
             "branch_protections": [{"rule_name": ""}]
         }));
-        assert_eq!(
-            validate(&empty_branch),
-            Err("bootstrap contains an invalid path segment")
-        );
+        let refusal = validate(&empty_branch).unwrap_err();
+        assert!(refusal.contains("must not be empty"), "{refusal}");
 
         let user_team = parsed(&json!({
             "owner": "alice",
@@ -1751,7 +1725,7 @@ mod tests {
         }));
         assert_eq!(
             validate(&user_team),
-            Err("teams require an organization repository")
+            Err("teams require an organization repository".to_owned())
         );
 
         assert!(validate_unique_targets(["main", "main"]).is_err());
@@ -1767,7 +1741,7 @@ mod tests {
         .clone();
         assert_eq!(
             validate_input(&Value::Object(duplicate_topics)),
-            Err("arguments do not match the repository bootstrap schema at /topics: violates `uniqueItems`".to_string())
+            Err("arguments do not match the repository bootstrap schema at /topics: [\"mcp\",\"mcp\"] has non-unique elements".to_string())
         );
 
         let rename = json!({
@@ -1781,7 +1755,7 @@ mod tests {
         .clone();
         assert_eq!(
             validate_input(&Value::Object(rename)),
-            Err("arguments do not match the repository bootstrap schema at /settings: 1 property is not in the schema".to_string())
+            Err("arguments do not match the repository bootstrap schema at /settings: Additional properties are not allowed ('name' was unexpected)".to_string())
         );
 
         let incomplete_hook = json!({
@@ -2176,50 +2150,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_token_search_bound_hit_records_the_call_that_reached_gitea() {
-        // The list answered 200; what was exceeded is this workflow's own search
-        // bound. Recording no status would say the request never ran, which is
-        // false about a call Gitea served.
-        let tokens = (0..100)
-            .map(|id| json!({"id": id + 1, "name": format!("other-{id}"), "scopes": []}))
-            .collect::<Vec<_>>();
-        let mut responses = vec![(REPO_GET, "200 OK", "{}")];
-        for page in 1..=MAX_TOKEN_SEARCH_PAGES {
-            let request: &'static str = Box::leak(
-                format!("GET /api/v1/users/token-user/tokens?page={page}&limit=100 HTTP/1.1")
-                    .into_boxed_str(),
-            );
-            responses.push((request, "200 OK", leak_json(&tokens)));
-        }
-        let result = run_bootstrap(
-            responses,
-            json!({
-                "owner": "acme",
-                "owner_kind": "organization",
-                "repository": {"name": "widget"},
-                "if_exists": "adopt",
-                "access_token": {"name": "agent", "scopes": ["read:user"]}
-            }),
-        )
-        .await;
-
-        assert!(!result.complete);
-        let failed = result.steps.last().expect("failed step");
-        assert_eq!(failed.operation_id, "userGetTokens");
-        assert_eq!(
-            failed.status,
-            Some(200),
-            "the search bound was hit on a response Gitea delivered: {}",
-            failed.detail
-        );
-        assert!(
-            !failed.detail.contains("never sent"),
-            "the request plainly was sent: {}",
-            failed.detail
-        );
-    }
-
-    #[tokio::test]
     async fn token_lookup_finds_a_later_page_under_a_server_page_cap_without_creating() {
         let tokens = (1..=50)
             .map(|id| json!({"id":id,"name":format!("other-{id}"),"scopes":[]}))
@@ -2266,6 +2196,35 @@ mod tests {
                 assert_eq!(result.steps.last().unwrap().status, Some(503));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn repeated_token_page_stops_the_search_without_creating() {
+        let page = r#"[{"id":1,"name":"other","scopes":[]}]"#;
+        let result = run_bootstrap(vec![
+            (REPO_GET, "200 OK", "{}"),
+            (TOKEN_GET, "200 OK", page),
+            ("GET /api/v1/users/token-user/tokens?page=2&limit=100 HTTP/1.1", "200 OK", page),
+        ], json!({"owner":"acme","owner_kind":"organization","repository":{"name":"widget"},"if_exists":"adopt","access_token":{"name":"agent","scopes":["read:user"]}})).await;
+        assert!(!result.complete);
+        assert!(result.access_token.is_none());
+        let step = serde_json::to_string(result.steps.last().unwrap()).unwrap();
+        assert!(step.contains("for page 2 as for page 1"), "{step}");
+    }
+
+    #[tokio::test]
+    async fn repeated_inventory_page_stops_the_lookup_without_creating() {
+        let first = r#"[{"id":1,"type":"gitea","config":{"url":"https://one.test"}}]"#;
+        let second = r#"[{"id":2,"type":"gitea","config":{"url":"https://two.test"}}]"#;
+        let result = run_bootstrap(vec![
+            (REPO_GET, "200 OK", "{}"),
+            ("GET /api/v1/repos/acme/widget/hooks?page=1&limit=100 HTTP/1.1", "200 OK", first),
+            ("GET /api/v1/repos/acme/widget/hooks?page=2&limit=100 HTTP/1.1", "200 OK", second),
+            ("GET /api/v1/repos/acme/widget/hooks?page=3&limit=100 HTTP/1.1", "200 OK", first),
+        ], json!({"owner":"acme","owner_kind":"organization","repository":{"name":"widget"},"if_exists":"adopt","hooks":[{"type":"gitea","config":{"url":"https://three.test","content_type":"json"}}]})).await;
+        assert!(!result.complete);
+        let step = serde_json::to_string(result.steps.last().unwrap()).unwrap();
+        assert!(step.contains("for page 3 as for page 1"), "{step}");
     }
 
     #[tokio::test]
@@ -2363,7 +2322,7 @@ mod tests {
     async fn a_failed_step_records_what_gitea_objected_to() {
         // A bootstrap that reports only "Gitea rejected the declared state"
         // tells its caller to abandon the workflow without telling them what to
-        // change. The generated lane already normalizes and redacts the reason;
+        // change. The generated lane already reports the reason;
         // the step detail carries it through.
         let result = run_bootstrap(
             vec![

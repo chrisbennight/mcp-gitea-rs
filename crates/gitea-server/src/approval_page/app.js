@@ -30,7 +30,7 @@ async function decide(id, decision, controls) {
     const response = await fetch(`/approval/api/requests/${encodeURIComponent(id)}`, {
       method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json', 'x-csrf-token': context.csrf }, body: JSON.stringify(decision),
     });
-    if (!response.ok) { message('Could not save your decision. Refresh to check the current status and your sign-in.', true); return; }
+    if (!response.ok) { const { error } = await response.json().catch(() => ({})); message(`Could not save your decision: ${error ?? `HTTP ${response.status}`}. Refresh to check the current status and your sign-in.`, true); return; }
     message(decision.decision === 'deny' ? 'Request denied.' : decision.decision === 'revoke' ? 'Approval revoked. New calls that use it are blocked.' : 'Approval saved. Return to the client and retry. No changes were made.');
     await load();
   } catch { message('Could not reach the approval service. Refresh to check the current status.', true); }

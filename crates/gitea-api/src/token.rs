@@ -1,6 +1,5 @@
 use std::{fmt, sync::Arc, time::Duration};
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use url::Url;
@@ -13,7 +12,7 @@ const MAX_SCOPE_CHARACTERS: usize = 64;
 const MAX_TOKEN_CHARACTERS: usize = 512;
 /// Most access tokens one list call may ask for.
 pub const MAX_TOKEN_RESULTS: u32 = 100;
-const MAX_RESPONSE_BYTES: usize = 256 * 1024;
+const MAX_RESPONSE_BYTES: usize = crate::DEFAULT_MAX_RESPONSE_BYTES;
 const TOKEN_SCOPE_DOMAINS: [&str; 9] = [
     "activitypub",
     "admin",
@@ -267,14 +266,6 @@ impl TokenLifecycleClient {
         let tokens: Vec<AccessTokenMetadata> = read_json(response)
             .await
             .map_err(|error| error.delivered_with(status))?;
-        let max_results =
-            usize::try_from(MAX_TOKEN_RESULTS).map_err(|_| ApiError::InvalidOperation)?;
-        if tokens.len() > max_results || tokens.iter().any(invalid_metadata) {
-            return Err(
-                ApiError::InvalidAccessTokenInput("Gitea returned invalid token metadata")
-                    .delivered_with(status),
-            );
-        }
         pagination.observe_empty_page(tokens.is_empty());
         Ok(AccessTokenPage { tokens, pagination })
     }
@@ -373,49 +364,16 @@ impl TokenLifecycleClient {
     /// The reason is what a caller needs to correct the request — a scope Gitea
     /// does not recognise, a name already taken — and without it the only
     /// available move is to try the same call again.
-    ///
-    /// The configured Basic Auth credentials are redacted from the reason
-    /// before it leaves this function. Gitea is not expected to echo them, but
-    /// this lane is the one place where they exist, and an error message is a
-    /// durable artifact: it reaches logs, transcripts, and the model.
-    /// Redaction happens inside the read, before truncation. Scrubbing a
-    /// message that has already been cut can miss a credential straddling the
-    /// boundary, because only a complete occurrence matches.
     async fn refusal(&self, response: reqwest::Response) -> ApiError {
         let status = response.status().as_u16();
-        let message = crate::read_error_message(response, &self.secrets()).await;
-        ApiError::Upstream { status, message }
-    }
-
-    /// Values that must never survive into an error this client produces.
-    ///
-    /// Every representation that goes on the wire, not just the ones a reader
-    /// would name. The Basic blob is what an echoed `Authorization` header
-    /// contains, and base64 is reversible. The percent-encoded username is what
-    /// an echoed request path contains, and `validate_credential` admits
-    /// characters — `%`, `/` — whose encoded form differs from the raw value,
-    /// so redacting only the raw one would leave the path copy intact.
-    fn secrets(&self) -> [String; 4] {
-        [
-            self.username.to_string(),
-            self.password.to_string(),
-            STANDARD.encode(format!("{}:{}", self.username, self.password)),
-            self.path_encoded_username(),
-        ]
-    }
-
-    /// The username exactly as `user_url` writes it into a path segment.
-    ///
-    /// Derived through the same URL machinery rather than a hand-rolled
-    /// encoder, so the two cannot disagree about what a character becomes.
-    fn path_encoded_username(&self) -> String {
-        let mut url = self.base_url.clone();
-        let Ok(mut segments) = url.path_segments_mut() else {
-            return self.username.to_string();
+        // The body of an unexpected success can hold a new token.
+        let message = if response.status().is_success() {
+            tracing::warn!(target: "gitea_server::diagnostics", status, "Gitea answered a token call with an unexpected success status");
+            "Gitea answered with an unexpected success status".to_owned()
+        } else {
+            crate::read_error_message(response, MAX_RESPONSE_BYTES).await
         };
-        segments.clear().push(self.username.as_ref());
-        drop(segments);
-        url.path().trim_start_matches('/').to_string()
+        ApiError::Upstream { status, message }
     }
 
     /// `users/{username}` followed by `rest`, each one a separately encoded
@@ -537,29 +495,7 @@ fn valid_scope(scope: &str) -> bool {
 fn validate_created(token: &AccessTokenCreated) -> Result<(), ApiError> {
     validate_bounded_text(&token.name, MAX_NAME_CHARACTERS, "invalid token response")?;
     validate_bounded_text(&token.token, MAX_TOKEN_CHARACTERS, "invalid token response")?;
-    if token.scopes.len() > TOKEN_SCOPE_DOMAINS.len()
-        || token
-            .scopes
-            .iter()
-            .any(|scope| scope.chars().count() > MAX_SCOPE_CHARACTERS || !valid_scope(scope))
-        || token.token_last_eight.chars().count() > 8
-    {
-        return Err(ApiError::InvalidAccessTokenInput(
-            "Gitea returned an invalid token",
-        ));
-    }
     Ok(())
-}
-
-fn invalid_metadata(token: &AccessTokenMetadata) -> bool {
-    token.name.is_empty()
-        || token.name.chars().count() > MAX_NAME_CHARACTERS
-        || token.scopes.len() > TOKEN_SCOPE_DOMAINS.len()
-        || token
-            .scopes
-            .iter()
-            .any(|scope| scope.chars().count() > MAX_SCOPE_CHARACTERS || !valid_scope(scope))
-        || token.token_last_eight.chars().count() > 8
 }
 
 fn validate_pagination(page: Option<u32>, limit: Option<u32>) -> Result<(), ApiError> {
@@ -590,12 +526,12 @@ async fn read_json<T: DeserializeOwned>(mut response: reqwest::Response) -> Resu
         .content_length()
         .is_some_and(|length| length > MAX_RESPONSE_BYTES as u64)
     {
-        return Err(ApiError::ResponseTooLarge);
+        return Err(ApiError::ResponseTooLarge(MAX_RESPONSE_BYTES));
     }
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(ApiError::InvalidResponse)? {
         if body.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
-            return Err(ApiError::ResponseTooLarge);
+            return Err(ApiError::ResponseTooLarge(MAX_RESPONSE_BYTES));
         }
         body.extend_from_slice(&chunk);
     }
@@ -605,6 +541,7 @@ async fn read_json<T: DeserializeOwned>(mut response: reqwest::Response) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine as _;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
@@ -754,7 +691,7 @@ mod tests {
         let address = listener.local_addr().expect("listener address");
         let expected_auth = format!(
             "authorization: Basic {}",
-            STANDARD.encode("bot user:password")
+            base64::engine::general_purpose::STANDARD.encode("bot user:password")
         );
         let upstream = tokio::spawn(async move {
             for (request_line, status, body) in [
@@ -824,32 +761,6 @@ mod tests {
         upstream.await.expect("upstream task");
     }
 
-    #[tokio::test]
-    async fn transport_errors_do_not_disclose_the_configured_username() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("listener");
-        let address = listener.local_addr().expect("listener address");
-        let upstream = tokio::spawn(async move {
-            let (socket, _) = listener.accept().await.expect("request");
-            drop(socket);
-        });
-        let client = TokenLifecycleClient::new(
-            &format!("http://{address}"),
-            "sensitive-automation-user",
-            "sensitive-password",
-            Duration::from_secs(1),
-        )
-        .expect("client");
-
-        let error = client.list(None, None).await.expect_err("closed response");
-        let public_error = error.to_string();
-        assert_eq!(public_error, "Gitea request failed");
-        assert!(!public_error.contains("sensitive-automation-user"));
-        assert!(!public_error.contains("sensitive-password"));
-        upstream.await.expect("upstream task");
-    }
-
     async fn refusing_upstream(
         status_line: &'static str,
         body: &'static str,
@@ -909,122 +820,6 @@ mod tests {
         assert_eq!(
             error.call_outcome(),
             crate::CallOutcome::Completed { status: 422 }
-        );
-        upstream.await.expect("upstream task");
-    }
-
-    #[tokio::test]
-    async fn a_refusal_that_echoes_the_credentials_redacts_them() {
-        // This lane is the only place the Basic Auth credentials exist, and an
-        // error message is durable: it reaches logs, transcripts, and the model.
-        // Gitea is not expected to echo them; the guarantee must not rest on
-        // that.
-        let (base_url, upstream) = refusing_upstream(
-            "401 Unauthorized",
-            r#"{"message":"user sensitive-automation-user with password hunter2-not-real failed"}"#,
-        )
-        .await;
-        let client = TokenLifecycleClient::new(
-            &base_url,
-            "sensitive-automation-user",
-            "hunter2-not-real",
-            Duration::from_secs(1),
-        )
-        .expect("client");
-
-        let Err(error) = client.revoke(&AccessTokenSelector::Id(7)).await else {
-            panic!("a 401 is a refusal")
-        };
-        let rendered = error.to_string();
-        assert!(
-            !rendered.contains("sensitive-automation-user")
-                && !rendered.contains("hunter2-not-real"),
-            "credentials must not survive into the error: {rendered}"
-        );
-        assert!(
-            rendered.contains("[REDACTED]"),
-            "redaction is visible: {rendered}"
-        );
-        assert!(
-            rendered.contains("401"),
-            "the status still reaches the caller: {rendered}"
-        );
-        upstream.await.expect("upstream task");
-    }
-
-    #[tokio::test]
-    async fn a_refusal_echoing_the_authorization_header_redacts_the_basic_value() {
-        // What goes on the wire is base64("user:password"), not the raw pair.
-        // Redacting only the raw values leaves that blob intact, and base64 is
-        // reversible — leaking it leaks the password.
-        let username = "token-user";
-        let password = "hunter2-not-real";
-        let encoded = STANDARD.encode(format!("{username}:{password}"));
-        let body = leak(format!(
-            r#"{{"message":"rejected credential Basic {encoded}"}}"#
-        ));
-
-        let (base_url, upstream) = refusing_upstream("401 Unauthorized", body).await;
-        let client =
-            TokenLifecycleClient::new(&base_url, username, password, Duration::from_secs(1))
-                .expect("client");
-
-        let Err(error) = client.list(None, None).await else {
-            panic!("a 401 is a refusal")
-        };
-        let rendered = error.to_string();
-        assert!(
-            !rendered.contains(&encoded),
-            "the encoded Basic credential must not survive: {rendered}"
-        );
-        assert!(
-            rendered.contains("[REDACTED]"),
-            "redaction is visible: {rendered}"
-        );
-        upstream.await.expect("upstream task");
-    }
-
-    #[tokio::test]
-    async fn a_refusal_echoing_the_request_path_redacts_the_encoded_username() {
-        // validate_credential admits '%' and '/', whose percent-encoded form in
-        // a path segment differs from the raw username. Redacting only the raw
-        // value would leave the path copy intact.
-        //
-        // Driven through `list`. An earlier version called `secrets` and
-        // `redact` directly, so it stayed green even if the production refusal
-        // path stopped passing the encoded form to the reducer.
-        let username = "svc/automation%40acme";
-        let password = "hunter2-not-real";
-        let encoded = TokenLifecycleClient::new(
-            "http://placeholder.invalid",
-            username,
-            password,
-            Duration::from_secs(1),
-        )
-        .expect("client")
-        .path_encoded_username();
-        assert_ne!(
-            encoded, username,
-            "the fixture is only meaningful if the two forms differ"
-        );
-        let body = leak(format!(r#"{{"message":"no such user {encoded}"}}"#));
-
-        let (base_url, upstream) = refusing_upstream("404 Not Found", body).await;
-        let client =
-            TokenLifecycleClient::new(&base_url, username, password, Duration::from_secs(1))
-                .expect("client");
-
-        let Err(error) = client.list(None, None).await else {
-            panic!("a 404 is a refusal")
-        };
-        let rendered = error.to_string();
-        assert!(
-            !rendered.contains(&encoded),
-            "the wire form of the username must not survive: {rendered}"
-        );
-        assert!(
-            rendered.contains("[REDACTED]"),
-            "redaction is visible: {rendered}"
         );
         upstream.await.expect("upstream task");
     }
@@ -1096,37 +891,6 @@ mod tests {
         upstream.await.expect("upstream task");
     }
 
-    #[tokio::test]
-    async fn a_credential_containing_json_metacharacters_is_redacted_when_escaped() {
-        // A password with a quote or a backslash appears escaped inside a body
-        // reproduced verbatim, so the raw form does not match there.
-        let password = r#"pa"ss\word"#;
-        let escaped = serde_json::to_string(password).expect("json");
-        let body = leak(format!(
-            r#"{{"other":"rejected {}"}}"#,
-            escaped.trim_matches('"')
-        ));
-        // text/plain, so the body itself becomes the reason — that is the branch
-        // where an escaped credential appears. Under application/json the
-        // extractor would look for a `message` key, find none, and fall back to
-        // the generic sentence, which would let this test pass either way.
-        let (base_url, upstream) =
-            refusing_upstream_typed("401 Unauthorized", "text/plain", body).await;
-        let client =
-            TokenLifecycleClient::new(&base_url, "token-user", password, Duration::from_secs(1))
-                .expect("client");
-
-        let Err(error) = client.list(None, None).await else {
-            panic!("a 401 is a refusal")
-        };
-        let rendered = error.to_string();
-        assert!(
-            !rendered.contains(escaped.trim_matches('"')),
-            "the escaped credential must not survive: {rendered}"
-        );
-        upstream.await.expect("upstream task");
-    }
-
     async fn refusing_upstream_typed(
         status_line: &'static str,
         content_type: &'static str,
@@ -1153,24 +917,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_refusal_whose_body_read_fails_midway_yields_no_partial_reason() {
-        // A chunk error used to end the loop like a clean EOF, so whatever had
-        // arrived was normalized. The cut can fall inside a credential, and
-        // redaction matches only complete occurrences.
-        //
-        // The body is text/plain deliberately. A JSON body cut mid-credential is
-        // invalid JSON, so extraction already falls back to the generic
-        // sentence; the exposure is reachable only where the raw bytes become
-        // the message.
-        let password = "hunter2-not-real-and-quite-long-indeed";
-        let leaked_prefix: String = password.chars().take(20).collect();
-        // The delivered bytes stop *inside* the credential, which is what a
-        // connection dying mid-body produces. Padding after it makes the prefix
-        // land in a chunk the client actually receives before the read fails.
-        let body = leak(format!(
-            "rejected credential {leaked_prefix}{}",
-            "x".repeat(8_192)
-        ));
+    async fn a_refusal_is_reported_unchanged_and_whole() {
+        // base64 of "token-user:token-password", and a text above 64 KiB.
+        let body = format!(
+            "token-user sent Basic dG9rZW4tdXNlcjp0b2tlbi1wYXNzd29yZA== (token-password) {}",
+            "x".repeat(100_000)
+        );
+        let (base_url, upstream) = refusing_upstream("401 Unauthorized", body.clone().leak()).await;
+        let client = TokenLifecycleClient::new(
+            &base_url,
+            "token-user",
+            "token-password",
+            Duration::from_secs(1),
+        )
+        .expect("client");
+
+        let error = client.list(None, None).await.expect_err("a refusal");
+        assert!(
+            matches!(&error, ApiError::Upstream { status: 401, message } if *message == body),
+            "{error:?}"
+        );
+        upstream.await.expect("upstream task");
+    }
+
+    #[tokio::test]
+    async fn a_refusal_whose_body_read_fails_midway_reports_what_arrived() {
+        let body = "the database is locked";
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -1194,7 +966,7 @@ mod tests {
         let client = TokenLifecycleClient::new(
             &format!("http://{address}"),
             "token-user",
-            password,
+            "token-password",
             Duration::from_secs(2),
         )
         .expect("client");
@@ -1204,12 +976,10 @@ mod tests {
         };
         let rendered = error.to_string();
         assert!(
-            !rendered.contains(&leaked_prefix),
-            "no credential run from a partial body: {rendered}"
-        );
-        assert!(
-            rendered.contains("401"),
-            "the status still reaches the caller: {rendered}"
+            rendered.contains("401")
+                && rendered.contains(body)
+                && rendered.contains("reading the response failed"),
+            "{rendered}"
         );
         upstream.await.expect("upstream task");
     }
@@ -1263,63 +1033,6 @@ mod tests {
         upstream.await.expect("upstream task");
     }
 
-    fn leak(value: String) -> &'static str {
-        Box::leak(value.into_boxed_str())
-    }
-
-    #[tokio::test]
-    async fn a_credential_crossing_the_truncation_boundary_is_still_redacted() {
-        // Passwords are accepted up to MAX_CREDENTIAL_CHARACTERS, which is
-        // larger than the 2 KiB message cap. Redacting after truncation would
-        // leave a straddling credential unmatched, and its surviving prefix
-        // would reach the error: redaction replaces complete occurrences only.
-        const PASSWORD_LENGTH: usize = 3_000;
-        let password = "p".repeat(PASSWORD_LENGTH);
-        // Push the credential across the cap: 1 KiB of filler, then the value.
-        let body = format!(
-            r#"{{"message":"{}{}"}}"#,
-            "x".repeat(1_024),
-            "p".repeat(PASSWORD_LENGTH)
-        );
-        let leaked_prefix = "p".repeat(64);
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("listener");
-        let address = listener.local_addr().expect("listener address");
-        let upstream = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.expect("request");
-            let mut request = vec![0_u8; 8_192];
-            let _length = socket.read(&mut request).await.expect("read request");
-            let response = format!(
-                "HTTP/1.1 401 Unauthorized\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            socket
-                .write_all(response.as_bytes())
-                .await
-                .expect("write response");
-        });
-        let client = TokenLifecycleClient::new(
-            &format!("http://{address}"),
-            "token-user",
-            &password,
-            Duration::from_secs(1),
-        )
-        .expect("client");
-
-        let Err(error) = client.list(None, None).await else {
-            panic!("a 401 is a refusal")
-        };
-        let rendered = error.to_string();
-        assert!(
-            !rendered.contains(&leaked_prefix),
-            "no run of the password survives truncation: {} characters rendered",
-            rendered.chars().count()
-        );
-        upstream.await.expect("upstream task");
-    }
-
     #[tokio::test]
     async fn a_refusal_with_no_readable_body_still_reports_its_status() {
         // Losing the reason must not also lose the status; that would put the
@@ -1338,8 +1051,8 @@ mod tests {
         };
         assert!(
             matches!(&error, ApiError::Upstream { status: 500, message }
-                if message == "Gitea rejected the operation"),
-            "a generic reason, not a missing one: {error:?}"
+                if message == "the response has no message"),
+            "{error:?}"
         );
         upstream.await.expect("upstream task");
     }

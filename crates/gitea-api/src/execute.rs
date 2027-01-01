@@ -20,10 +20,7 @@ use crate::{
     catalog::{AuthLane, OperationSpec, ParameterLocation, ParameterSpec},
 };
 
-const MAX_OPERATION_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
-const MAX_ERROR_RESPONSE_BYTES: usize = 64 * 1024;
 const MAX_DECLARED_RESPONSE_HEADER_BYTES: usize = 64 * 1024;
-const MAX_UPLOAD_BYTES: usize = 48 * 1024 * 1024;
 
 #[derive(Serialize, PartialEq)]
 pub struct OperationResponse {
@@ -157,89 +154,62 @@ impl GiteaClient {
         // an error that hides it reads like a request that never ran — and the
         // obvious response to that is to send it again.
         let delivered = |error: ApiError| error.delivered_with(status.as_u16());
-        let response_bound = if status.is_success() {
-            MAX_OPERATION_RESPONSE_BYTES
-        } else {
-            MAX_ERROR_RESPONSE_BYTES
-        };
-        // A refusal whose body cannot be read is still a refusal, and the status
-        // is what a caller acts on. Returning an error there would hide a
-        // delivered answer behind something that reads like the request never
-        // ran. A *successful* response that cannot be read stays an error,
-        // because there the body was the whole point of the call.
-        let refused = || OperationResponse {
-            operation_id: operation.operation_id.clone(),
-            status: status.as_u16(),
-            success: false,
-            content_type: None,
-            headers: Map::new(),
-            pagination: None,
-            data: json!({"message": "Gitea rejected the operation"}),
-        };
-        if response
-            .content_length()
-            .is_some_and(|length| length > response_bound as u64)
-        {
-            if !status.is_success() {
-                return Ok((refused(), None));
-            }
-            return Err(delivered(ApiError::ResponseTooLarge));
-        }
         let content_type = response
             .headers()
             .get(CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())
             .map(str::to_string);
-        let headers = match declared_response_headers(operation, response.headers()) {
-            Ok(headers) => headers,
-            // A refusal's declared headers are not what a caller came for, so an
-            // unreadable one costs them the headers and nothing else. Returning
-            // here instead would also discard the body, which is where the
-            // reason lives — trading one loss for a larger one.
-            Err(_) if !status.is_success() => Map::new(),
-            Err(error) => return Err(delivered(error)),
-        };
+        if !status.is_success() {
+            // A refusal whose headers or body cannot be read is still a
+            // refusal, so neither turns it into an error.
+            let headers =
+                declared_response_headers(operation, response.headers()).unwrap_or_default();
+            let message = crate::read_error_message(response, self.max_response_bytes).await;
+            let response = OperationResponse {
+                operation_id: operation.operation_id.clone(),
+                status: status.as_u16(),
+                success: false,
+                content_type,
+                headers,
+                pagination: None,
+                data: json!({"message": message}),
+            };
+            return Ok((response, None));
+        }
+        let response_bound = self.max_response_bytes;
+        if response
+            .content_length()
+            .is_some_and(|length| length > response_bound as u64)
+        {
+            return Err(delivered(ApiError::ResponseTooLarge(response_bound)));
+        }
+        let headers =
+            declared_response_headers(operation, response.headers()).map_err(delivered)?;
         let mut pagination = pagination_for(operation, &response);
         let mut body = Vec::new();
-        loop {
-            match response.chunk().await {
-                Ok(None) => break,
-                Ok(Some(chunk)) => {
-                    if body.len().saturating_add(chunk.len()) > response_bound {
-                        if !status.is_success() {
-                            return Ok((refused(), None));
-                        }
-                        return Err(delivered(ApiError::ResponseTooLarge));
-                    }
-                    body.extend_from_slice(&chunk);
-                }
-                Err(error) => {
-                    if !status.is_success() {
-                        return Ok((refused(), None));
-                    }
-                    return Err(delivered(ApiError::InvalidResponse(error)));
-                }
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|error| delivered(ApiError::InvalidResponse(error)))?
+        {
+            if body.len().saturating_add(chunk.len()) > response_bound {
+                return Err(delivered(ApiError::ResponseTooLarge(response_bound)));
             }
+            body.extend_from_slice(&chunk);
         }
         let decoding_content_type = content_type
             .as_deref()
             .or_else(|| operation.produces.as_slice().first().map(String::as_str));
         let mut binary = None;
         let data = if secret.is_some() {
-            if status.is_success() {
-                Value::Null
-            } else {
-                json!({"message": crate::GENERIC_REFUSAL})
-            }
-        } else if status.is_success() {
+            Value::Null
+        } else {
             decode_response_body(decoding_content_type, &body)
                 .map_err(delivered)?
                 .unwrap_or_else(|| {
                     binary = Some(body);
                     Value::Null
                 })
-        } else {
-            normalize_error_data(decoding_content_type, &body, &arguments, &self.secrets())
         };
         if let Some(pagination) = &mut pagination {
             pagination.observe_empty_page(data.as_array().is_some_and(Vec::is_empty));
@@ -247,7 +217,7 @@ impl GiteaClient {
         let response = OperationResponse {
             operation_id: operation.operation_id.clone(),
             status: status.as_u16(),
-            success: status.is_success(),
+            success: true,
             content_type,
             headers,
             pagination,
@@ -339,7 +309,7 @@ fn render_path_segment(template: &str, arguments: &Map<String, Value>) -> Result
         }
         let value = arguments
             .get(name)
-            .ok_or_else(|| ApiError::InvalidArguments(name.to_string()))?;
+            .ok_or_else(|| ApiError::InvalidArguments(format!("{name}: missing")))?;
         let value = scalar_string(value)?;
         validate_path_segment(name, &value)?;
         rendered.push_str(&value);
@@ -359,7 +329,9 @@ fn render_path_segment(template: &str, arguments: &Map<String, Value>) -> Result
 /// Returns [`ApiError::InvalidArguments`] for invalid segments.
 pub fn validate_path_segment(name: &str, value: &str) -> Result<(), ApiError> {
     if value.is_empty() || matches!(value, "." | "..") {
-        return Err(ApiError::InvalidArguments(name.to_string()));
+        return Err(ApiError::InvalidArguments(format!(
+            "{name}: the value must not be empty, `.` or `..`"
+        )));
     }
     Ok(())
 }
@@ -417,12 +389,15 @@ fn apply_headers(
         let Some(value) = arguments.get(&parameter.name) else {
             continue;
         };
-        let name = HeaderName::from_str(&parameter.name).map_err(|_| ApiError::InvalidHeader)?;
+        let invalid =
+            |reason: &str| ApiError::InvalidHeader(format!("{}: {reason}", parameter.name));
+        let name =
+            HeaderName::from_str(&parameter.name).map_err(|error| invalid(&error.to_string()))?;
         if name == reqwest::header::AUTHORIZATION || name == reqwest::header::COOKIE {
-            return Err(ApiError::InvalidHeader);
+            return Err(invalid("the server sets this header itself"));
         }
-        let value =
-            HeaderValue::from_str(&scalar_string(value)?).map_err(|_| ApiError::InvalidHeader)?;
+        let value = HeaderValue::from_str(&scalar_string(value)?)
+            .map_err(|error| invalid(&error.to_string()))?;
         request = request.header(name, value);
     }
     Ok(request)
@@ -475,35 +450,37 @@ fn apply_payload(
 }
 
 fn file_part(value: &Value) -> Result<Part, ApiError> {
-    let object = value.as_object().ok_or(ApiError::InvalidUpload)?;
+    let invalid = |reason: &str| ApiError::InvalidUpload(reason.to_string());
+    let object = value
+        .as_object()
+        .ok_or_else(|| invalid("the file must be an object"))?;
     let filename = object
         .get("filename")
         .and_then(Value::as_str)
-        .ok_or(ApiError::InvalidUpload)?;
+        .ok_or_else(|| invalid("filename is missing"))?;
     if filename.is_empty()
         || filename.len() > 255
         || filename
             .chars()
             .any(|character| matches!(character, '\r' | '\n' | '\0'))
     {
-        return Err(ApiError::InvalidUpload);
+        return Err(invalid(
+            "filename must have 1 to 255 bytes and no line break or NUL",
+        ));
     }
     let encoded = object
         .get("content_base64")
         .and_then(Value::as_str)
-        .ok_or(ApiError::InvalidUpload)?;
+        .ok_or_else(|| invalid("content_base64 is missing"))?;
     let bytes = STANDARD
         .decode(encoded)
         .or_else(|_| STANDARD_NO_PAD.decode(encoded))
-        .map_err(|_| ApiError::InvalidUpload)?;
-    if bytes.len() > MAX_UPLOAD_BYTES {
-        return Err(ApiError::InvalidUpload);
-    }
+        .map_err(|error| invalid(&format!("content_base64: {error}")))?;
     let mut part = Part::bytes(bytes).file_name(filename.to_string());
     if let Some(media_type) = object.get("media_type").and_then(Value::as_str) {
         part = part
             .mime_str(media_type)
-            .map_err(|_| ApiError::InvalidUpload)?;
+            .map_err(|error| invalid(&format!("media_type: {error}")))?;
     }
     Ok(part)
 }
@@ -567,10 +544,12 @@ fn declared_response_headers(
         for value in &headers.get_all(header_name) {
             let value = value
                 .to_str()
-                .map_err(|_| ApiError::InvalidResponseHeader)?;
+                .map_err(|_| ApiError::InvalidResponseHeader(name.clone()))?;
             total_bytes = total_bytes.saturating_add(value.len());
             if total_bytes > MAX_DECLARED_RESPONSE_HEADER_BYTES {
-                return Err(ApiError::ResponseTooLarge);
+                return Err(ApiError::ResponseTooLarge(
+                    MAX_DECLARED_RESPONSE_HEADER_BYTES,
+                ));
             }
             values.push(Value::String(value.to_string()));
         }
@@ -585,56 +564,6 @@ fn declared_response_headers(
         }
     }
     Ok(result)
-}
-
-fn normalize_error_data(
-    content_type: Option<&str>,
-    body: &[u8],
-    arguments: &Map<String, Value>,
-    client_secrets: &[String],
-) -> Value {
-    // Sensitive argument values *and* the configured service token: the caller
-    // can put a credential in the request, and the client always sends one. A
-    // refusal body that echoes either must not carry it back out.
-    let mut secrets = Vec::new();
-    collect_sensitive_values(&Value::Object(arguments.clone()), None, &mut secrets);
-    secrets.extend_from_slice(client_secrets);
-    json!({"message": crate::reduce_error_message(content_type, body, &secrets)})
-}
-
-fn collect_sensitive_values(value: &Value, key: Option<&str>, found: &mut Vec<String>) {
-    match value {
-        Value::Object(object) => {
-            for (name, nested) in object {
-                collect_sensitive_values(nested, Some(name), found);
-            }
-        }
-        Value::Array(values) => {
-            for nested in values {
-                collect_sensitive_values(nested, key, found);
-            }
-        }
-        Value::String(value) if key.is_some_and(is_sensitive_name) && !value.is_empty() => {
-            found.push(value.clone());
-        }
-        _ => {}
-    }
-}
-
-/// Whether a field name looks like it holds a credential, ignoring case and
-/// treating `-` like `_`.
-#[must_use]
-pub fn is_sensitive_name(name: &str) -> bool {
-    let normalized = name.to_ascii_lowercase().replace('-', "_");
-    normalized.contains("password")
-        || normalized.contains("secret")
-        || normalized.contains("token")
-        || normalized.contains("credential")
-        || normalized.contains("authorization")
-        || normalized == "cookie"
-        || normalized.contains("private_key")
-        || normalized == "content_base64"
-        || normalized == "data"
 }
 
 #[cfg(test)]
@@ -694,7 +623,10 @@ mod tests {
             "content_base64": "aGVsbG8="
         });
 
-        assert!(matches!(file_part(&upload), Err(ApiError::InvalidUpload)));
+        assert!(matches!(
+            file_part(&upload),
+            Err(ApiError::InvalidUpload(_))
+        ));
     }
 
     #[tokio::test]
@@ -987,48 +919,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn upstream_error_messages_redact_sensitive_argument_values() {
-        let (base_url, request) = loopback_response(
-            "422 Unprocessable Entity",
-            "application/json",
-            br#"{"message":"authorization value Bearer webhook-secret is invalid","detail":"not exposed"}"#,
-            None,
-        )
-        .await;
-        let operation =
-            crate::catalog::exposed_operation("repository.create_hook").expect("operation");
-        let arguments = Map::from_iter([
-            ("owner".to_string(), json!("alice")),
-            ("repo".to_string(), json!("demo")),
-            (
-                "body".to_string(),
-                json!({
-                    "type": "gitea",
-                    "config": {"url": "https://hooks.example.test"},
-                    "authorization_header": "Bearer webhook-secret"
-                }),
-            ),
-        ]);
-
-        let response = client(&base_url)
-            .execute_operation(operation, arguments)
-            .await
-            .expect("structured HTTP response");
-
-        assert_eq!(
-            response.data,
-            json!({"message": "authorization value [REDACTED] is invalid"})
-        );
-        request.await.expect("request task");
-    }
-
-    #[tokio::test]
     async fn declared_oversize_responses_fail_before_body_read() {
         let (base_url, request) = loopback_response(
             "200 OK",
             "application/octet-stream",
             b"",
-            Some(MAX_OPERATION_RESPONSE_BYTES + 1),
+            Some(crate::DEFAULT_MAX_RESPONSE_BYTES + 1),
         )
         .await;
         let operation =
@@ -1049,7 +945,7 @@ mod tests {
             matches!(
                 &error,
                 ApiError::ResponseNotDelivered { status: 200, source }
-                    if matches!(**source, ApiError::ResponseTooLarge)
+                    if matches!(**source, ApiError::ResponseTooLarge(_))
             ),
             "the status Gitea answered with survives the bound failure: {error:?}"
         );
@@ -1074,7 +970,7 @@ mod tests {
             "200 OK",
             "application/json",
             b"",
-            Some(MAX_OPERATION_RESPONSE_BYTES + 1),
+            Some(crate::DEFAULT_MAX_RESPONSE_BYTES + 1),
         )
         .await;
         let operation = crate::catalog::exposed_operation("repository.delete")
@@ -1145,7 +1041,7 @@ mod tests {
             "409 Conflict",
             "application/json",
             b"",
-            Some(MAX_ERROR_RESPONSE_BYTES + 1),
+            Some(crate::DEFAULT_MAX_RESPONSE_BYTES + 1),
         )
         .await;
         let operation =
@@ -1161,10 +1057,8 @@ mod tests {
             .expect("a refusal survives an unreadable body");
         assert_eq!(response.status, 409);
         assert!(!response.success);
-        assert_eq!(
-            response.data["message"], "Gitea rejected the operation",
-            "the documented generic fallback, not a missing reason"
-        );
+        let message = response.data["message"].as_str().expect("a reason");
+        assert!(message.contains("no message"), "{message}");
         request.await.expect("request task");
     }
 
@@ -1177,7 +1071,7 @@ mod tests {
             "200 OK",
             "application/json",
             b"",
-            Some(MAX_OPERATION_RESPONSE_BYTES + 1),
+            Some(crate::DEFAULT_MAX_RESPONSE_BYTES + 1),
         )
         .await;
         let operation =
@@ -1196,45 +1090,6 @@ mod tests {
         assert_eq!(
             error.call_outcome(),
             crate::CallOutcome::Completed { status: 200 }
-        );
-        request.await.expect("request task");
-    }
-
-    #[tokio::test]
-    async fn a_refusal_echoing_the_service_token_does_not_carry_it_back() {
-        // The client sends the service token on every request, so any refusal
-        // body is a place it could come back. Redacting only caller-supplied
-        // argument values would miss it, and the normalized message is durable:
-        // it becomes OperationResponse.data and reaches the model.
-        const SERVICE_TOKEN: &str = "gta-not-a-real-token-8f2c1d";
-        let (base_url, request) = loopback_response(
-            "403 Forbidden",
-            "application/json",
-            br#"{"message":"token gta-not-a-real-token-8f2c1d lacks scope write:repository"}"#,
-            None,
-        )
-        .await;
-        let operation =
-            crate::catalog::exposed_operation("repository.get").expect("repository get operation");
-        let arguments = Map::from_iter([
-            ("owner".to_string(), json!("alice")),
-            ("repo".to_string(), json!("demo")),
-        ]);
-
-        let response = GiteaClient::new(&base_url, SERVICE_TOKEN, Duration::from_secs(1))
-            .expect("client")
-            .execute_operation(operation, arguments)
-            .await
-            .expect("a 403 is a structured refusal, not an error");
-        assert_eq!(response.status, 403);
-        let message = response.data["message"].as_str().expect("a reason");
-        assert!(
-            !message.contains(SERVICE_TOKEN),
-            "the service token must not survive into the result: {message}"
-        );
-        assert!(
-            message.contains("[REDACTED]") && message.contains("write:repository"),
-            "the rest of the reason still reaches the caller: {message}"
         );
         request.await.expect("request task");
     }
@@ -1312,7 +1167,7 @@ mod tests {
         // wrong: telling a caller nothing happened when it might have, and
         // claiming a settled outcome that was never observed.
         assert_eq!(
-            ApiError::ResponseTooLarge.call_outcome(),
+            ApiError::ResponseTooLarge(1).call_outcome(),
             crate::CallOutcome::Unknown,
             "a response fault without a status cannot claim the call is settled"
         );
@@ -1363,7 +1218,7 @@ mod tests {
     fn a_status_already_recorded_is_not_overwritten() {
         // Two wrappings would bury the status the call actually answered with
         // behind whichever one ran last.
-        let once = ApiError::ResponseTooLarge.delivered_with(201);
+        let once = ApiError::ResponseTooLarge(1).delivered_with(201);
         let twice = once.delivered_with(500);
         assert_eq!(
             twice.call_outcome(),

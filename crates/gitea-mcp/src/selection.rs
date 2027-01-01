@@ -7,23 +7,16 @@ use serde_json::{Map, Value, json};
 use crate::resources::StoredResource;
 
 pub const TOOL: &str = "result_select";
-const MAX_REPLY_BYTES: usize = 8 * 1024;
-const MAX_JSON_BYTES: usize = 2 * 1024 * 1024;
-const MAX_WINDOW_BYTES: usize = 4096;
-
-/// The default stored-result size limit as a schema bound. No payload stored
-/// under that limit has more bytes, rows or lines than this.
-#[expect(
-    clippy::cast_possible_wrap,
-    reason = "16 MiB is far below the largest i64"
-)]
-const MAX_COUNT: i64 = crate::DEFAULT_MAX_STORED_RESULT_BYTES as i64;
+/// Bytes of a text or search selection when the caller names no limit.
+const DEFAULT_WINDOW_BYTES: usize = 4096;
 
 /// Allowed `offset` and `context_lines`.
-const COUNT_FROM_ZERO: crate::IntegerRange = crate::IntegerRange::new(0, MAX_COUNT);
+const COUNT_FROM_ZERO: crate::IntegerRange =
+    crate::IntegerRange::new(0, crate::MAX_EXACT_JSON_INTEGER);
 
 /// Allowed `limit`.
-const COUNT_FROM_ONE: crate::IntegerRange = crate::IntegerRange::new(1, MAX_COUNT);
+const COUNT_FROM_ONE: crate::IntegerRange =
+    crate::IntegerRange::new(1, crate::MAX_EXACT_JSON_INTEGER);
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -63,18 +56,18 @@ pub fn tool() -> rmcp::model::Tool {
     let mut tool = Tool::new(
         Cow::Borrowed(TOOL),
         Cow::Borrowed(
-            "Read a bounded selection from a retained gitea-response URI owned by the authenticated identity. Use text for UTF-8 byte ranges, search for a literal with surrounding lines, or json for an RFC 6901 pointer, rows and exact object fields. Resume with next_offset. Replies stay within 8 KiB; JSON parsing is limited to 2 MiB. Complete payloads remain available through resources/read and authorized downloads.",
+            "Read a bounded selection from a retained gitea-response URI owned by the authenticated identity. Use text for UTF-8 byte ranges, search for a literal with surrounding lines, or json for an RFC 6901 pointer, rows and exact object fields. Resume with next_offset. Replies stay within the reply limit. Complete payloads remain available through resources/read and authorized downloads.",
         ),
         Arc::new(crate::json_object_schema(
             json!({
-                "uri":{"type":"string","minLength":1,"maxLength":512},
+                "uri":{"type":"string","minLength":1},
                 "mode":{"type":"string","enum":["text","search","json"]},
                 "offset":COUNT_FROM_ZERO.schema("UTF-8 byte offset for text/search, or row offset for a JSON array."),
                 "limit":COUNT_FROM_ONE.schema("Maximum selection bytes for text/search, or rows for JSON; the reply byte bound may reduce this."),
-                "text":{"type":"string","minLength":1,"maxLength":128,"description":"Search-only literal, at most 128 UTF-8 bytes; no regular expressions."},
+                "text":{"type":"string","minLength":1,"description":"Search-only literal; no regular expressions."},
                 "context_lines":COUNT_FROM_ZERO.schema("Search-only number of lines kept before and after the match; 2 when omitted."),
-                "pointer":{"type":"string","maxLength":512,"description":"JSON-only pointer, at most 512 UTF-8 bytes; empty selects the root."},
-                "fields":{"type":"array","maxItems":16,"items":{"type":"string","maxLength":128},"description":"Exact JSON object field names, each at most 128 UTF-8 bytes."}
+                "pointer":{"type":"string","description":"JSON-only pointer; empty selects the root."},
+                "fields":{"type":"array","items":{"type":"string"},"description":"Exact JSON object field names."}
             }),
             &["uri", "mode"],
         )),
@@ -112,21 +105,11 @@ impl Arguments {
         COUNT_FROM_ZERO.reject_above_maximum("offset", Some(self.offset))?;
         COUNT_FROM_ONE.reject_above_maximum("limit", self.limit)?;
         COUNT_FROM_ZERO.reject_above_maximum("context_lines", self.context_lines)?;
-        if self.uri.len() > 512
-            || self.limit == Some(0)
-            || self
-                .text
-                .as_ref()
-                .is_some_and(|text| text.is_empty() || text.len() > 128)
-            || self
-                .pointer
-                .as_ref()
-                .is_some_and(|pointer| pointer.len() > 512)
-            || self.fields.as_ref().is_some_and(|fields| {
-                fields.len() > 16 || fields.iter().any(|field| field.len() > 128)
-            })
-        {
-            return Err(invalid("selection exceeds its argument bounds"));
+        if self.limit == Some(0) {
+            return Err(invalid("limit must be at least 1"));
+        }
+        if self.text.as_deref() == Some("") {
+            return Err(invalid("text must not be empty"));
         }
         let valid = match self.mode {
             Mode::Text => {
@@ -155,19 +138,26 @@ pub fn select(
     arguments.validate()?;
     let requested_limit = arguments.limit.unwrap_or(match arguments.mode {
         Mode::Json => 20,
-        _ => MAX_WINDOW_BYTES,
+        _ => DEFAULT_WINDOW_BYTES,
     });
-    let ceiling = MAX_REPLY_BYTES.min(ceiling);
     let mut limit = requested_limit.min(ceiling).min(resource.body.len().max(1));
     let mut source = if matches!(arguments.mode, Mode::Json) {
-        if !crate::declares_json(&resource.content_type) || resource.body.len() > MAX_JSON_BYTES {
-            return Err(invalid(
-                "JSON selection requires a JSON payload within 2 MiB; use the complete download for larger objects",
+        if !crate::declares_json(&resource.content_type) {
+            return Err(McpError::invalid_params(
+                format!(
+                    "JSON selection needs a JSON payload, and this one is {}",
+                    resource.content_type
+                ),
+                None,
             ));
         }
         Source::Json(
-            serde_json::from_slice::<Value>(&resource.body)
-                .map_err(|_| invalid("retained payload is not valid JSON"))?,
+            serde_json::from_slice::<Value>(&resource.body).map_err(|error| {
+                McpError::invalid_params(
+                    format!("retained payload is not valid JSON: {error}"),
+                    None,
+                )
+            })?,
         )
     } else {
         let text = std::str::from_utf8(&resource.body)
@@ -277,10 +267,12 @@ fn json_selection(
         .pointer_mut(args.pointer.as_deref().unwrap_or(""))
         .ok_or_else(|| invalid("JSON pointer does not identify a value"))?;
     let mut remaining = ceiling;
+    let fields: Option<std::collections::HashSet<_>> =
+        args.fields.as_ref().map(|fields| fields.iter().collect());
     // Project in this request's private parse tree. Only clone what could
     // fit in the reply, even if the first row contains a very large field.
     let mut project = |value: &mut Value| -> Result<Option<Value>, McpError> {
-        if let Some(fields) = &args.fields {
+        if let Some(fields) = &fields {
             value
                 .as_object_mut()
                 .ok_or_else(|| invalid("field selection requires JSON objects"))?
@@ -325,11 +317,13 @@ fn json_selection(
 mod tests {
     use super::*;
 
+    const REPLY_BYTES: usize = 8 * 1024;
+
     fn select(
         resource: &StoredResource,
         arguments: &Arguments,
     ) -> Result<CallToolResult, McpError> {
-        super::select(resource, arguments, MAX_REPLY_BYTES)
+        super::select(resource, arguments, REPLY_BYTES)
     }
 
     #[test]
@@ -370,7 +364,7 @@ mod tests {
         )
         .unwrap();
         assert!(resource.body.len() >= 10 * 1024 * 1024);
-        assert!(serde_json::to_vec(&result).unwrap().len() <= MAX_REPLY_BYTES);
+        assert!(serde_json::to_vec(&result).unwrap().len() <= REPLY_BYTES);
         assert!(
             result.structured_content.unwrap()["selection"]["data"]
                 .as_str()
@@ -400,13 +394,13 @@ mod tests {
     #[test]
     fn large_explicit_limits_and_context_are_bounded_by_the_response() {
         let resource = resource(b"line\n".repeat(2000), "text/plain");
-        for limit in [4442, crate::DEFAULT_MAX_STORED_RESULT_BYTES] {
+        for limit in [4442, 16 * 1024 * 1024] {
             let result = select(
                 &resource,
                 &arguments(json!({"uri":resource.uri,"mode":"text","limit":limit})),
             )
             .unwrap();
-            assert!(serde_json::to_vec(&result).unwrap().len() <= MAX_REPLY_BYTES);
+            assert!(serde_json::to_vec(&result).unwrap().len() <= REPLY_BYTES);
             let value = result.structured_content.unwrap();
             assert_eq!(value["requested_limit"], limit);
             assert!(value["selection"]["next_offset"].is_number());
@@ -443,13 +437,6 @@ mod tests {
         .unwrap();
         assert_eq!(result["selection"]["data"].as_array().unwrap().len(), 200);
         assert_eq!(result["selection"]["complete"], true);
-        for field in ["offset", "limit", "context_lines"] {
-            assert_eq!(
-                tool().input_schema["properties"][field]["maximum"],
-                json!(crate::DEFAULT_MAX_STORED_RESULT_BYTES),
-                "{field} is bounded by the stored-result size limit"
-            );
-        }
     }
 
     #[test]
@@ -485,7 +472,7 @@ mod tests {
 
     #[test]
     fn projection_stops_before_rows_beyond_the_reply_budget() {
-        let body = json!([{"id":1},{"id":"x".repeat(MAX_REPLY_BYTES)},false]);
+        let body = json!([{"id":1},{"id":"x".repeat(REPLY_BYTES)},false]);
         let resource = resource(serde_json::to_vec(&body).unwrap(), "application/json");
         let mut args = arguments(json!({"uri":resource.uri,"mode":"json","fields":["id"]}));
         let page = select(&resource, &args)

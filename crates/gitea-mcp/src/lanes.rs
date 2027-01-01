@@ -174,9 +174,6 @@ fn wrong_lane(operation: &OperationSpec, owner: Lane, called: Lane) -> McpError 
 /// Returns invalid-params for an oversized or unknown identifier — the
 /// unknown case carries the nearest registered identifiers — and for an
 /// operation that belongs to a different lane, naming the lane it belongs to.
-/// Messages name only registered identifiers, never the caller's text: an
-/// identifier field can hold a misplaced credential, and a name that matched
-/// is reported by its registered spelling.
 pub fn resolve(lane: Lane, arguments: &LaneArguments) -> Result<&'static OperationSpec, McpError> {
     if exceeds_chars(&arguments.operation_id, MAX_NAME_CHARS) {
         return Err(McpError::invalid_params(
@@ -272,7 +269,8 @@ pub fn resolve(lane: Lane, arguments: &LaneArguments) -> Result<&'static Operati
             .collect();
         return Err(McpError::invalid_params(
             format!(
-                "operation_id matches no catalog operation; nearest: {}",
+                "{:?} matches no catalog operation; nearest: {}",
+                arguments.operation_id,
                 nearest_names(&arguments.operation_id, &candidates).join(", ")
             ),
             None,

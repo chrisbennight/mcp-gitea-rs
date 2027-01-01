@@ -94,9 +94,9 @@ pub(crate) const MAX_NAME_CHARS: usize = 128;
 const MAX_QUERY_CHARS: usize = 256;
 const MAX_DOMAIN_CHARS: usize = 64;
 
-/// Largest `limit` and `offset` for `catalog_search`. The catalog holds a few
-/// hundred operations, so this leaves ample room while staying a small number.
-const MAX_SEARCH_COUNT: i64 = 100_000;
+/// Largest `limit` and `offset` for `catalog_search`: what JSON clients can
+/// send exactly.
+const MAX_SEARCH_COUNT: i64 = crate::MAX_EXACT_JSON_INTEGER;
 const SEARCH_LIMIT_RANGE: crate::IntegerRange = crate::IntegerRange::new(1, MAX_SEARCH_COUNT);
 const SEARCH_OFFSET_RANGE: crate::IntegerRange = crate::IntegerRange::new(0, MAX_SEARCH_COUNT);
 
@@ -174,7 +174,7 @@ pub fn search(arguments: &SearchArguments, entries: &[IndexEntry]) -> Result<Val
             if !domains.contains(&normalized) {
                 return Err(McpError::invalid_params(
                     format!(
-                        "domain matches no known domain; domains: {}",
+                        "{domain:?} matches no known domain; domains: {}",
                         domains.join(", ")
                     ),
                     None,
@@ -270,7 +270,7 @@ fn validated_limit(arguments: &SearchArguments) -> Result<usize, McpError> {
         && !matches!(risk, "read" | "mutation" | "update" | "destructive")
     {
         return Err(McpError::invalid_params(
-            "risk must be one of read, mutation, update, destructive",
+            format!("risk must be one of read, mutation, update, destructive, not {risk:?}"),
             None,
         ));
     }
@@ -336,8 +336,7 @@ fn match_row(entry: &IndexEntry) -> Value {
 /// # Errors
 ///
 /// Returns invalid-params for a name matching no registered tool or operation.
-/// The message lists registered names only and never repeats the caller's
-/// text, which could be a misplaced credential.
+/// The message lists the nearest registered names.
 pub fn describe(arguments: &DescribeArguments, registered: &[Tool]) -> Result<Value, McpError> {
     if exceeds_chars(&arguments.name, MAX_NAME_CHARS) {
         // Refused before any normalization or matching: the suggestion path is
@@ -381,7 +380,8 @@ pub fn describe(arguments: &DescribeArguments, registered: &[Tool]) -> Result<Va
     );
     Err(McpError::invalid_params(
         format!(
-            "operation_id matches no tool or operation; nearest: {}",
+            "{:?} matches no tool or operation; nearest: {}",
+            arguments.name,
             nearest_names(&arguments.name, &candidates).join(", ")
         ),
         None,
@@ -1237,7 +1237,9 @@ mod tests {
             .expect_err("limit above the published maximum");
             assert_eq!(
                 error.message,
-                "arguments do not match the tool schema at /limit: violates `maximum`"
+                format!(
+                    "arguments do not match the tool schema at /limit: {limit} is greater than the maximum of {MAX_SEARCH_COUNT}"
+                )
             );
         }
     }

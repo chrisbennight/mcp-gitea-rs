@@ -37,6 +37,7 @@ fn limits() -> ApprovalLimits {
     ApprovalLimits {
         pending_ttl: Duration::from_mins(15),
         once_ttl: Duration::from_mins(5),
+        max_held_bytes: 1024 * 1024,
     }
 }
 
@@ -66,7 +67,7 @@ fn request(service: &ApprovalService) -> (String, String) {
         TOOL,
         &binding(),
         &heading(),
-        vec![SummaryLine::new("repo", "demo")],
+        &[SummaryLine::new("repo", "demo")],
     );
     let payload = payload(&result);
     assert_eq!(payload["error"]["code"], "approval_required");
@@ -284,20 +285,6 @@ fn used_approvals_are_kept_only_for_the_retention_window() {
 }
 
 #[test]
-fn capacity_is_bounded_and_refuses_new_requests() {
-    let clock = TestClock::new();
-    let service = service(&clock);
-    for _ in 0..MAX_SESSIONS {
-        request(&service);
-    }
-    let result = service.request(TOOL, &binding(), &heading(), Vec::new());
-    let payload = payload(&result);
-    assert_eq!(payload["approval"]["reason"], "capacity");
-    assert!(payload["approval"].get("approvalToken").is_none());
-    assert_eq!(service.store().views().len(), MAX_SESSIONS);
-}
-
-#[test]
 fn decisions_for_unknown_requests_are_refused() {
     let clock = TestClock::new();
     let service = service(&clock);
@@ -310,7 +297,7 @@ fn decisions_for_unknown_requests_are_refused() {
 }
 
 /// Request approval for `lines`: what the page would show, or the refusal.
-fn show(service: &ApprovalService, lines: Vec<SummaryLine>) -> Result<Vec<SummaryLine>, Value> {
+fn show(service: &ApprovalService, lines: &[SummaryLine]) -> Result<Vec<SummaryLine>, Value> {
     let before = service.store().views().len();
     let payload = payload(&service.request(TOOL, &binding(), &heading(), lines));
     if payload["error"]["code"] != "approval_required"
@@ -331,86 +318,21 @@ fn show(service: &ApprovalService, lines: Vec<SummaryLine>) -> Result<Vec<Summar
         .summary)
 }
 
-fn assert_not_showable(result: Result<Vec<SummaryLine>, Value>, limit: &str) {
-    let payload = result.unwrap_err();
-    assert_eq!(payload["error"]["code"], "approval_not_showable");
-    assert_eq!(payload["error"]["tool"], TOOL);
-    let message = payload["error"]["message"].as_str().unwrap();
-    assert!(message.contains(limit), "{message}");
-    assert!(message.contains("nothing was sent to Gitea"), "{message}");
-    assert!(payload.get("approval").is_none());
-}
-
 #[test]
-fn values_and_lines_at_the_limit_are_shown_in_full_and_one_over_is_refused() {
+fn a_request_of_any_length_is_shown_in_full_and_held_text_is_bounded() {
     let clock = TestClock::new();
     let service = service(&clock);
-    let value = "a".repeat(2048);
-    let label = "l".repeat(64);
-    let shown = show(&service, vec![SummaryLine::new(&label, &value)]).unwrap();
-    assert_eq!(shown, vec![SummaryLine::new(&label, &value)]);
-    assert_not_showable(
-        show(&service, vec![SummaryLine::new("v", format!("{value}a"))]),
-        "a value is longer than 2048 bytes",
-    );
-    assert_not_showable(
-        show(&service, vec![SummaryLine::new(format!("{label}l"), "x")]),
-        "a label is longer than 64 bytes",
-    );
-    // The value limit counts bytes, not characters.
-    assert_not_showable(
-        show(&service, vec![SummaryLine::new("name", "é".repeat(1025))]),
-        "a value is longer than 2048 bytes",
-    );
-    let lines = |count: usize| {
-        (0..count)
-            .map(|index| SummaryLine::new("line", index.to_string()))
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(show(&service, lines(64)).unwrap(), lines(64));
-    assert_not_showable(show(&service, lines(65)), "more than 64 lines");
-}
-
-#[test]
-fn the_whole_summary_is_bounded_as_shown() {
-    let clock = TestClock::new();
-    let service = service(&clock);
-    // 64 full lines less their labels exactly fill the request limit.
-    let full = |last: usize| {
-        let mut lines = vec![SummaryLine::new("x", "a".repeat(2047)); 63];
-        lines.push(SummaryLine::new("x", "a".repeat(last)));
-        lines
-    };
-    assert_eq!(show(&service, full(2047)).unwrap().len(), 64);
-    assert_not_showable(
-        show(&service, full(2048)),
-        "the whole summary is longer than 131072 bytes",
-    );
-    // Escapes are counted: these 30 KB of input are shown as 180 KB.
-    assert_not_showable(
-        show(
-            &service,
-            vec![SummaryLine::new("x", "\u{7f}".repeat(2048)); 15],
-        ),
-        "the whole summary is longer than 131072 bytes",
-    );
-}
-
-#[test]
-fn held_summaries_are_bounded_across_requests() {
-    let clock = TestClock::new();
-    let service = service(&clock);
-    // Each request shows exactly 128 KiB, so 32 fill the 4 MiB held.
-    let largest = || vec![SummaryLine::new("x", "a".repeat(2047)); 64];
-    for _ in 0..32 {
-        show(&service, largest()).unwrap();
-    }
-    let refused = show(&service, vec![SummaryLine::new("x", "a")]).unwrap_err();
+    // More than the whole memory limit, in more than 64 lines.
+    let long: Vec<_> = (0..100)
+        .map(|index| SummaryLine::new("l".repeat(100), index.to_string().repeat(20_000)))
+        .collect();
+    assert_eq!(show(&service, &long).unwrap(), long);
+    let refused = show(&service, &[SummaryLine::new("x", "a")]).unwrap_err();
     assert_eq!(refused["approval"]["reason"], "capacity");
     assert!(refused["approval"].get("approvalToken").is_none());
     // Text is released when its request is dropped.
     clock.advance(Duration::from_mins(30));
-    show(&service, largest()).unwrap();
+    show(&service, &long).unwrap();
 }
 
 #[test]
@@ -499,7 +421,7 @@ fn unavailable_approval_refuses_the_gated_tool() {
 /// Approve a request by alice for `period`; returns the token and request ID.
 fn timed_approval(service: &ApprovalService, period: Duration) -> (String, String) {
     let first = json!({"call": {"repo": "demo"}, "caller": "alice"});
-    let asked = payload(&service.request(TOOL, &first, &heading(), Vec::new()));
+    let asked = payload(&service.request(TOOL, &first, &heading(), &[]));
     let token = asked["approval"]["approvalToken"].as_str().unwrap();
     let id = request_id(service, token);
     let view = service

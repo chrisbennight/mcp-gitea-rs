@@ -9,10 +9,8 @@ use super::{
     repository_arguments, repository_body_arguments, validate_operation, validate_path,
 };
 
-const MAX_ITEMS: usize = 100;
-const MAX_MAP_PROPERTIES: usize = 32;
-const LABEL_STRING_MAX: usize = 1_024;
-const RESOURCE_STRING_MAX: usize = 16_384;
+/// Entries asked for per page of an inventory. Gitea may return fewer.
+const PAGE_SIZE: usize = 100;
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -51,10 +49,7 @@ pub(super) fn schema_properties() -> Map<String, Value> {
         ("hooks".to_string(), array_schema(hook_schema())),
         (
             "deploy_keys".to_string(),
-            array_schema(bounded_operation_schema(
-                "repoCreateKey",
-                RESOURCE_STRING_MAX,
-            )),
+            array_schema(operation_property_schema("repoCreateKey", "body")),
         ),
         (
             "actions_variables".to_string(),
@@ -63,7 +58,7 @@ pub(super) fn schema_properties() -> Map<String, Value> {
                 "properties": {
                     "name": target_name_schema(),
                     "value": {"type": "string", "maxLength": 65536},
-                    "description": {"type": "string", "maxLength": 1024}
+                    "description": {"type": "string"}
                 },
                 "required": ["name", "value"],
                 "additionalProperties": false
@@ -76,7 +71,7 @@ pub(super) fn schema_properties() -> Map<String, Value> {
                 "properties": {
                     "name": target_name_schema(),
                     "data": {"type": "string", "minLength": 1, "maxLength": 65536},
-                    "description": {"type": "string", "maxLength": 1024}
+                    "description": {"type": "string"}
                 },
                 "required": ["name", "data"],
                 "additionalProperties": false
@@ -88,7 +83,6 @@ pub(super) fn schema_properties() -> Map<String, Value> {
 fn array_schema(items: Value) -> Value {
     Value::Object(Map::from_iter([
         ("type".to_string(), json!("array")),
-        ("maxItems".to_string(), json!(MAX_ITEMS)),
         ("items".to_string(), items),
     ]))
 }
@@ -98,11 +92,11 @@ fn target_name_schema() -> Value {
 }
 
 fn label_schema() -> Value {
-    bounded_operation_schema("issueCreateLabel", LABEL_STRING_MAX)
+    operation_property_schema("issueCreateLabel", "body")
 }
 
 fn hook_schema() -> Value {
-    let mut schema = bounded_operation_schema("repoCreateHook", RESOURCE_STRING_MAX);
+    let mut schema = operation_property_schema("repoCreateHook", "body");
     let config = schema
         .pointer_mut("/properties/config")
         .and_then(Value::as_object_mut)
@@ -112,13 +106,11 @@ fn hook_schema() -> Value {
         json!({
             "content_type": {
                 "type": "string",
-                "minLength": 1,
-                "maxLength": RESOURCE_STRING_MAX
+                "minLength": 1
             },
             "url": {
                 "type": "string",
-                "minLength": 1,
-                "maxLength": RESOURCE_STRING_MAX
+                "minLength": 1
             }
         }),
     );
@@ -126,82 +118,7 @@ fn hook_schema() -> Value {
     schema
 }
 
-fn bounded_operation_schema(operation_id: &str, max_string_length: usize) -> Value {
-    let mut schema = operation_property_schema(operation_id, "body");
-    apply_schema_bounds(&mut schema, max_string_length);
-    schema
-}
-
-fn apply_schema_bounds(schema: &mut Value, max_string_length: usize) {
-    let Some(object) = schema.as_object_mut() else {
-        return;
-    };
-    match object.get("type").and_then(Value::as_str) {
-        Some("string") => apply_numeric_limit(object, "maxLength", max_string_length),
-        Some("array") => {
-            apply_numeric_limit(object, "maxItems", MAX_ITEMS);
-            if let Some(items) = object.get_mut("items") {
-                apply_schema_bounds(items, max_string_length);
-            }
-        }
-        Some("object") => {
-            apply_numeric_limit(object, "maxProperties", MAX_MAP_PROPERTIES);
-            if let Some(properties) = object.get_mut("properties").and_then(Value::as_object_mut) {
-                for property in properties.values_mut() {
-                    apply_schema_bounds(property, max_string_length);
-                }
-            }
-            if let Some(additional) = object.get_mut("additionalProperties")
-                && additional.is_object()
-            {
-                apply_schema_bounds(additional, max_string_length);
-            }
-        }
-        _ => {}
-    }
-    if let Some(definitions) = object.get_mut("definitions").and_then(Value::as_object_mut) {
-        for definition in definitions.values_mut() {
-            apply_schema_bounds(definition, max_string_length);
-        }
-    }
-    for keyword in ["allOf", "anyOf", "oneOf"] {
-        if let Some(alternatives) = object.get_mut(keyword).and_then(Value::as_array_mut) {
-            for alternative in alternatives {
-                apply_schema_bounds(alternative, max_string_length);
-            }
-        }
-    }
-}
-
-fn apply_numeric_limit(object: &mut Map<String, Value>, keyword: &str, limit: usize) {
-    let effective = object
-        .get(keyword)
-        .and_then(Value::as_u64)
-        .and_then(|current| usize::try_from(current).ok())
-        .map_or(limit, |current| current.min(limit));
-    object.insert(keyword.to_string(), json!(effective));
-}
-
-impl Arguments {
-    pub(super) fn max_collection_len(&self) -> usize {
-        [
-            self.labels.len(),
-            self.hooks.len(),
-            self.deploy_keys.len(),
-            self.actions_variables.len(),
-            self.actions_secrets.len(),
-        ]
-        .into_iter()
-        .max()
-        .unwrap_or(0)
-    }
-}
-
-pub(super) fn validate(
-    arguments: &Arguments,
-    owner: &str,
-    repository: &str,
-) -> Result<(), &'static str> {
+pub(super) fn validate(arguments: &Arguments, owner: &str, repository: &str) -> Result<(), String> {
     validate_inventory_operation("issueListLabels", owner, repository)?;
     validate_inventory_operation("repoListHooks", owner, repository)?;
     validate_inventory_operation("repoListKeys", owner, repository)?;
@@ -296,7 +213,7 @@ fn validate_inventory_operation(
     operation_id: &str,
     owner: &str,
     repository: &str,
-) -> Result<(), &'static str> {
+) -> Result<(), String> {
     validate_operation(operation_id, inventory_arguments(owner, repository))
 }
 
@@ -345,6 +262,11 @@ async fn apply_labels(
         "issueListLabels",
         owner,
         repository,
+        |item| {
+            declared
+                .iter()
+                .any(|body| body.get("name") == item.get("name"))
+        },
     )
     .await
     else {
@@ -401,6 +323,10 @@ async fn apply_hooks(
     if declared.is_empty() {
         return true;
     }
+    let identities: Vec<_> = declared
+        .iter()
+        .map(|body| hook_identity(body).ok())
+        .collect();
     let Some(existing) = load_inventory(
         client,
         result,
@@ -408,6 +334,7 @@ async fn apply_hooks(
         "repoListHooks",
         owner,
         repository,
+        |item| identities.contains(&hook_identity_value(item)),
     )
     .await
     else {
@@ -474,6 +401,11 @@ async fn apply_deploy_keys(
         "repoListKeys",
         owner,
         repository,
+        |item| {
+            declared
+                .iter()
+                .any(|body| body.get("title") == item.get("title"))
+        },
     )
     .await
     else {
@@ -643,6 +575,8 @@ async fn apply_secrets(
     true
 }
 
+/// Read every page of a repository's list and keep only the `wanted` items, so
+/// that a long list does not fill the memory.
 async fn load_inventory(
     client: &GiteaClient,
     result: &mut BootstrapResult,
@@ -650,9 +584,12 @@ async fn load_inventory(
     operation_id: &'static str,
     owner: &str,
     repository: &str,
+    wanted: impl Fn(&Value) -> bool,
 ) -> Option<Vec<Value>> {
     let mut inventory = Vec::new();
-    for page in 1..=MAX_ITEMS + 1 {
+    let mut earlier_pages = Vec::new();
+    let mut page = 1;
+    loop {
         match invoke(
             client,
             operation_id,
@@ -673,16 +610,18 @@ async fn load_inventory(
                 if items.is_empty() {
                     return Some(inventory);
                 }
-                if inventory.len() + items.len() > MAX_ITEMS {
+                let ids = items.iter().map(|item| item["id"].as_i64()).collect();
+                if let Err(error) = super::record_page(&mut earlier_pages, ids) {
                     result.failed_step(
                         step,
                         operation_id,
                         Some(response.status),
-                        "inventory exceeds bootstrap search bound",
+                        error.to_string(),
                     );
                     return None;
                 }
-                inventory.extend(items.iter().cloned());
+                inventory.extend(items.iter().filter(|item| wanted(item)).cloned());
+                page += 1;
             }
             Ok(response) => {
                 result.failed_step(
@@ -700,13 +639,6 @@ async fn load_inventory(
             }
         }
     }
-    result.failed_step(
-        step,
-        operation_id,
-        None,
-        "inventory pagination exceeds bootstrap search bound",
-    );
-    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -850,7 +782,7 @@ fn inventory_arguments(owner: &str, repository: &str) -> Map<String, Value> {
 fn inventory_arguments_page(owner: &str, repository: &str, page: usize) -> Map<String, Value> {
     let mut arguments = repository_arguments(owner, repository);
     arguments.insert("page".to_string(), json!(page));
-    arguments.insert("limit".to_string(), json!(MAX_ITEMS));
+    arguments.insert("limit".to_string(), json!(PAGE_SIZE));
     arguments
 }
 
@@ -882,8 +814,8 @@ fn with_body(mut arguments: Map<String, Value>, body: Map<String, Value>) -> Map
     arguments
 }
 
-fn required_text<'a>(body: &'a Map<String, Value>, name: &str) -> Result<&'a str, &'static str> {
-    text(body, name).ok_or("bootstrap extension target is required")
+fn required_text<'a>(body: &'a Map<String, Value>, name: &str) -> Result<&'a str, String> {
+    text(body, name).ok_or_else(|| format!("bootstrap extension target {name} is required"))
 }
 
 fn text<'a>(body: &'a Map<String, Value>, name: &str) -> Option<&'a str> {
@@ -892,7 +824,7 @@ fn text<'a>(body: &'a Map<String, Value>, name: &str) -> Option<&'a str> {
         .filter(|value| !value.is_empty())
 }
 
-fn hook_identity(body: &Map<String, Value>) -> Result<String, &'static str> {
+fn hook_identity(body: &Map<String, Value>) -> Result<String, String> {
     let kind = required_text(body, "type")?;
     let config = body
         .get("config")
@@ -913,7 +845,7 @@ fn find_by_text<'a>(items: &'a [Value], name: &str, value: &str) -> Option<&'a V
         .find(|item| item.get(name).and_then(Value::as_str) == Some(value))
 }
 
-fn validate_unique<T>(targets: impl IntoIterator<Item = T>) -> Result<(), &'static str>
+fn validate_unique<T>(targets: impl IntoIterator<Item = T>) -> Result<(), String>
 where
     T: AsRef<str>,
 {
@@ -922,5 +854,5 @@ where
         .into_iter()
         .all(|target| seen.insert(target.as_ref().to_string()))
         .then_some(())
-        .ok_or("bootstrap extension targets must be unique")
+        .ok_or_else(|| "bootstrap extension targets must be unique".into())
 }

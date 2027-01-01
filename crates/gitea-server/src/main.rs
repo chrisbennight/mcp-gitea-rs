@@ -44,7 +44,7 @@ fn main() -> ExitCode {
     match runtime.block_on(run(cli, settings)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            tracing::error!(target: "gitea_server::diagnostics", error = %error, "server failed");
+            tracing::error!(target: "gitea_server::diagnostics", error = format!("{error:#}"), "server failed");
             ExitCode::FAILURE
         }
     }
@@ -54,11 +54,14 @@ async fn run(cli: Cli, settings: Settings) -> anyhow::Result<()> {
     if cli.healthcheck {
         return server::healthcheck(&settings.host, settings.port).await;
     }
-    let client = Arc::new(GiteaClient::new(
-        &settings.upstream_url,
-        &settings.service_token,
-        settings.timeout,
-    )?);
+    let client = Arc::new(
+        GiteaClient::new(
+            &settings.upstream_url,
+            &settings.service_token,
+            settings.timeout,
+        )?
+        .with_max_response_bytes(settings.max_response_bytes),
+    );
     let token_client = settings
         .token_credentials
         .as_ref()
@@ -82,6 +85,7 @@ async fn run(cli: Cli, settings: Settings) -> anyhow::Result<()> {
             gitea_mcp::files::FilePlane::with_package_staging(
                 origin,
                 std::time::Duration::from_mins(1),
+                settings.max_stored_bytes,
                 settings.package_uploads.staging(),
             )
             .map_err(|message| anyhow::anyhow!("file transfers could not start: {message}"))

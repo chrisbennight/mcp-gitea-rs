@@ -32,7 +32,7 @@ impl FilePlane {
     ///
     /// # Errors
     ///
-    /// Refuses missing results, oversized metadata, or exhausted ticket capacity.
+    /// Refuses missing results, or an oversized URI.
     pub fn authorize_download(
         &self,
         store: &Arc<ResourceStore>,
@@ -47,9 +47,6 @@ impl FilePlane {
         let id = random_token()?;
         let credential = random_token()?;
         let mut tickets = lock(&self.downloads);
-        if tickets.len() >= MAX_OUTSTANDING {
-            return Err(FileError::TooManyOutstanding);
-        }
         tickets.insert(
             id.clone(),
             DownloadTicket {
@@ -194,35 +191,20 @@ mod tests {
     }
 
     #[test]
-    fn grant_expiry_and_outstanding_capacity_are_enforced() {
+    fn grant_expiry_is_enforced() {
         let owner = store();
         let resource = owner
             .insert("logs", "text/plain", false, b"fixture".to_vec())
             .unwrap();
         let plane = FilePlane::new("https://example.test", Duration::from_secs(30)).unwrap();
-        let mut last = None;
-        for _ in 0..MAX_OUTSTANDING {
-            last = Some(
-                plane
-                    .authorize_download(
-                        &owner,
-                        AuthorizeDownloadParams {
-                            uri: resource.uri.clone(),
-                        },
-                    )
-                    .unwrap(),
-            );
-        }
-        assert!(matches!(
-            plane.authorize_download(
+        let grant = plane
+            .authorize_download(
                 &owner,
                 AuthorizeDownloadParams {
-                    uri: resource.uri.clone()
-                }
-            ),
-            Err(FileError::TooManyOutstanding)
-        ));
-        let grant = last.unwrap();
+                    uri: resource.uri.clone(),
+                },
+            )
+            .unwrap();
         let id = grant.download.url.rsplit('/').next().unwrap();
         lock(&plane.downloads).get_mut(id).unwrap().expires_at =
             Instant::now().checked_sub(Duration::from_secs(1)).unwrap();

@@ -26,14 +26,11 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use gitea_mcp::approval::{ApprovalService, ApprovalView, Decision, MAX_PERIOD};
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
-use tokio::sync::Semaphore;
 use zeroize::Zeroizing;
 
 use crate::config::ApprovalSettings;
 
 const MAX_DECISION_BODY_BYTES: usize = 1024;
-/// Concurrent approval-page requests; the page is for a few people at a time.
-const MAX_IN_FLIGHT: usize = 16;
 /// Deadline for one approval-page request, including reading its body.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const CSRF_HEADER: &str = "x-csrf-token";
@@ -52,7 +49,6 @@ pub struct ApprovalSite {
     /// One random anti-forgery token per approver, made at startup. The list
     /// of approvers is bounded by configuration, so this map is too.
     csrf_tokens: HashMap<String, Zeroizing<String>>,
-    permits: Arc<Semaphore>,
 }
 
 #[derive(Clone)]
@@ -96,7 +92,6 @@ impl ApprovalSite {
             origin: settings.public_url.origin().ascii_serialization(),
             host,
             csrf_tokens,
-            permits: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
         }))
     }
 
@@ -178,20 +173,14 @@ async fn authenticate(
     next: Next,
 ) -> Response {
     let mut response = match site.approver(&request) {
-        Some(approver) => match Arc::clone(&site.permits).try_acquire_owned() {
-            Ok(_permit) => {
-                request.extensions_mut().insert(approver);
-                tokio::time::timeout(REQUEST_TIMEOUT, next.run(request))
-                    .await
-                    .unwrap_or_else(|_| {
-                        refusal(StatusCode::REQUEST_TIMEOUT, "The request took too long")
-                    })
-            }
-            Err(_) => refusal(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "The approval page is busy; refresh in a moment",
-            ),
-        },
+        Some(approver) => {
+            request.extensions_mut().insert(approver);
+            tokio::time::timeout(REQUEST_TIMEOUT, next.run(request))
+                .await
+                .unwrap_or_else(|_| {
+                    refusal(StatusCode::REQUEST_TIMEOUT, "The request took too long")
+                })
+        }
         None => refusal(
             StatusCode::FORBIDDEN,
             "Human approval requires the configured sign-in proxy and an approver account",
@@ -292,11 +281,17 @@ async fn decide(
             "Refresh the approval page before deciding",
         );
     }
-    let Ok(Json(body)) = body else {
-        return refusal(
-            StatusCode::BAD_REQUEST,
-            "Choose approve, timed, deny or revoke",
-        );
+    let body = match body {
+        Ok(Json(body)) => body,
+        Err(error) => {
+            return refusal(
+                StatusCode::BAD_REQUEST,
+                &format!(
+                    "Choose approve, timed, deny or revoke: {}",
+                    error.body_text()
+                ),
+            );
+        }
     };
     let store = site.service.store();
     let decide = |decision| store.decide(&request_id, &approver.0, decision);

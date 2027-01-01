@@ -162,7 +162,7 @@ fn remove_staged_file(path: &Path) -> bool {
         Err(error) => {
             tracing::warn!(
                 target: "gitea_server::diagnostics",
-                kind = %error.kind(),
+                %error,
                 "could not delete a staged package file"
             );
             false
@@ -430,9 +430,9 @@ impl Packages {
         });
         let (body, length) = tokio::time::timeout(self.config.send_timeout, opening)
             .await
-            .map_err(|_| FileError::StorageFailed)?
-            .map_err(|_| FileError::StorageFailed)?
-            .map_err(|_| FileError::StorageFailed)?;
+            .map_err(|error| FileError::StorageFailed(error.to_string()))?
+            .map_err(|error| FileError::StorageFailed(error.to_string()))?
+            .map_err(|error| FileError::StorageFailed(error.to_string()))?;
         if length != size {
             return Err(FileError::SizeMismatch);
         }
@@ -470,7 +470,10 @@ pub struct PackageReceiver {
 
 impl PackageReceiver {
     async fn create_file(&mut self) -> Result<tokio::fs::File, FileError> {
-        let mut reservation = self.reservation.take().ok_or(FileError::StorageFailed)?;
+        let mut reservation = self
+            .reservation
+            .take()
+            .ok_or_else(|| FileError::StorageFailed("the upload already ended".to_owned()))?;
         let created = tokio::task::spawn_blocking(move || {
             let created = create_private_file(&reservation.path);
             // Only a file that exists needs deleting; a failed create must not
@@ -479,15 +482,16 @@ impl PackageReceiver {
             (reservation, created)
         })
         .await;
-        let (reservation, created) = created.map_err(|_| FileError::StorageFailed)?;
+        let (reservation, created) =
+            created.map_err(|error| FileError::StorageFailed(error.to_string()))?;
         self.reservation = Some(reservation);
         let file = created.map_err(|error| {
             tracing::warn!(
                 target: "gitea_server::diagnostics",
-                kind = %error.kind(),
+                %error,
                 "could not create a staged package file"
             );
-            FileError::StorageFailed
+            FileError::StorageFailed(error.to_string())
         })?;
         Ok(tokio::fs::File::from_std(file))
     }
@@ -507,14 +511,17 @@ impl PackageReceiver {
             let file = self.create_file().await?;
             self.file = Some(file);
         }
-        let file = self.file.as_mut().ok_or(FileError::StorageFailed)?;
+        let file = self
+            .file
+            .as_mut()
+            .ok_or_else(|| FileError::StorageFailed("the upload already ended".to_owned()))?;
         file.write_all(chunk).await.map_err(|error| {
             tracing::warn!(
                 target: "gitea_server::diagnostics",
-                kind = %error.kind(),
+                %error,
                 "could not write a staged package file"
             );
-            FileError::StorageFailed
+            FileError::StorageFailed(error.to_string())
         })?;
         self.written += length;
         Ok(())
@@ -534,17 +541,23 @@ impl PackageReceiver {
             .ok_or(FileError::SizeMismatch)?
             .flush()
             .await
-            .map_err(|_| FileError::StorageFailed)?;
+            .map_err(|error| FileError::StorageFailed(error.to_string()))?;
         let digest: [u8; 32] = std::mem::take(&mut self.hasher).finalize().into();
         if digest != self.digest {
             return Err(FileError::DigestMismatch);
         }
-        let file = self.file.take().ok_or(FileError::StorageFailed)?;
-        let reservation = self.reservation.take().ok_or(FileError::StorageFailed)?;
+        let file = self
+            .file
+            .take()
+            .ok_or_else(|| FileError::StorageFailed("the upload already ended".to_owned()))?;
+        let reservation = self
+            .reservation
+            .take()
+            .ok_or_else(|| FileError::StorageFailed("the upload already ended".to_owned()))?;
         let reservation = close_then_return(file, reservation)
             .await
-            .map_err(|_| FileError::StorageFailed)?
-            .map_err(|_| FileError::StorageFailed)?;
+            .map_err(|error| FileError::StorageFailed(error.to_string()))?
+            .map_err(|error| FileError::StorageFailed(error.to_string()))?;
         lock(&self.staged).insert(
             std::mem::take(&mut self.staged_id),
             StagedPackageFile {
@@ -736,6 +749,7 @@ mod tests {
         FilePlane::with_package_staging(
             "https://gitea.example.test",
             Duration::from_mins(1),
+            crate::DEFAULT_MAX_STORED_BYTES,
             Some(staging(directory.to_path_buf())),
         )
         .expect("file plane")
@@ -1034,6 +1048,7 @@ mod tests {
         let plane = FilePlane::with_package_staging(
             "https://gitea.example.test",
             Duration::from_millis(50),
+            crate::DEFAULT_MAX_STORED_BYTES,
             Some(staging(directory.clone())),
         )
         .unwrap();
@@ -1067,6 +1082,7 @@ mod tests {
         let plane = FilePlane::with_package_staging(
             "https://gitea.example.test",
             Duration::from_millis(20),
+            crate::DEFAULT_MAX_STORED_BYTES,
             Some(staging(directory.clone())),
         )
         .unwrap();

@@ -24,6 +24,7 @@ fn settings() -> ApprovalSettings {
         denied_users: vec!["mallory".into()],
         pending_ttl: Duration::from_mins(15),
         once_ttl: Duration::from_mins(5),
+        max_held_bytes: 1024 * 1024,
     }
 }
 
@@ -34,6 +35,7 @@ fn service() -> Arc<ApprovalService> {
         ApprovalLimits {
             pending_ttl: settings.pending_ttl,
             once_ttl: settings.once_ttl,
+            max_held_bytes: settings.max_held_bytes,
         },
     ))
 }
@@ -315,22 +317,6 @@ async fn every_identity_check_refuses_when_broken() {
     request.extensions_mut().remove::<ConnectInfo<SocketAddr>>();
     let response = router.clone().oneshot(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
-}
-
-#[tokio::test]
-async fn concurrent_page_requests_are_bounded() {
-    let site = ApprovalSite::new(service(), &settings()).unwrap();
-    let held = Arc::clone(&site.permits)
-        .acquire_many_owned(u32::try_from(MAX_IN_FLIGHT).unwrap())
-        .await
-        .unwrap();
-    let router = site.router();
-    let (status, headers, _) = send(&router, Call::get("/approval/api")).await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(headers.get("cache-control").unwrap(), "no-store");
-    drop(held);
-    let (status, _, _) = send(&router, Call::get("/approval/api")).await;
-    assert_eq!(status, StatusCode::OK);
 }
 
 #[tokio::test]

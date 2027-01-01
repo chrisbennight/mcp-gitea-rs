@@ -14,10 +14,6 @@ use serde_json::{Map, Value, json};
 
 pub const TOOL_NAME: &str = "access_token_to_secrets";
 
-/// Most repository secrets one call may write. A token meant for more places
-/// than this is probably too broad for one identity.
-pub(crate) const MAX_SECRETS: usize = 10;
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Arguments {
@@ -47,8 +43,8 @@ impl Arguments {
                 "admin scopes cannot be given to another account"
             });
         }
-        if self.secrets.is_empty() || self.secrets.len() > MAX_SECRETS {
-            return Err("secrets must name 1 to 10 repository secrets");
+        if self.secrets.is_empty() {
+            return Err("secrets must name at least one repository secret");
         }
         // Gitea compares owners and repositories without regard to case and
         // stores secret names in upper case, so targets that differ only in
@@ -112,8 +108,19 @@ fn definitely_refused(status: u16) -> bool {
 }
 
 /// Classify one secret write as `stored`, `refused`, or `unknown`, with the
-/// HTTP status when one arrived.
+/// HTTP status when one arrived and the reason for a failure.
 pub(crate) fn write_outcome(
+    result: Result<gitea_api::OperationResponse, gitea_api::ApiError>,
+) -> (&'static str, Option<u16>, Option<String>) {
+    let reason = match &result {
+        Ok(response) => response.data["message"].as_str().map(str::to_owned),
+        Err(error) => Some(error.to_string()),
+    };
+    let (outcome, status) = classify_write(result);
+    (outcome, status, reason)
+}
+
+fn classify_write(
     result: Result<gitea_api::OperationResponse, gitea_api::ApiError>,
 ) -> (&'static str, Option<u16>) {
     match result {
@@ -143,17 +150,22 @@ pub(crate) fn token_may_exist(error: &gitea_api::ApiError) -> bool {
 }
 
 /// Classify the cleanup of an unused token: `revoked`, `failed` (it
-/// definitely still exists), or `unknown`.
-pub(crate) fn revocation_outcome(result: Result<(), gitea_api::ApiError>) -> &'static str {
+/// definitely still exists), or `unknown`, with the reason for a failure.
+pub(crate) fn revocation_outcome(
+    result: Result<(), gitea_api::ApiError>,
+) -> (&'static str, Option<String>) {
     match result {
         // A 404 means the token is already gone, which is what revocation
         // was for.
-        Ok(()) | Err(gitea_api::ApiError::Upstream { status: 404, .. }) => "revoked",
-        Err(error) => match error.call_outcome() {
-            gitea_api::CallOutcome::NotSent => "failed",
-            gitea_api::CallOutcome::Completed { status } if definitely_refused(status) => "failed",
-            gitea_api::CallOutcome::Completed { .. } | gitea_api::CallOutcome::Unknown => "unknown",
-        },
+        Ok(()) | Err(gitea_api::ApiError::Upstream { status: 404, .. }) => ("revoked", None),
+        Err(error) => {
+            let outcome = if token_may_exist(&error) {
+                "unknown"
+            } else {
+                "failed"
+            };
+            (outcome, Some(error.to_string()))
+        }
     }
 }
 
@@ -168,6 +180,8 @@ pub(crate) struct SecretOutcome {
     /// not have been written).
     pub(crate) outcome: &'static str,
     pub(crate) status: Option<u16>,
+    /// Gitea's own message, or what went wrong before one arrived.
+    pub(crate) reason: Option<String>,
 }
 
 pub fn tool() -> Tool {
@@ -205,7 +219,6 @@ pub fn tool() -> Tool {
                 "secrets": {
                     "type": "array",
                     "minItems": 1,
-                    "maxItems": MAX_SECRETS,
                     "description": "Repository Actions secrets that receive the token.",
                     "items": {
                         "type": "object",
@@ -269,9 +282,10 @@ fn output_schema() -> Map<String, Value> {
                         "repo": {"type": "string"},
                         "name": {"type": "string"},
                         "outcome": {"type": "string", "enum": ["stored", "refused", "unknown"]},
-                        "status": {"type": ["integer", "null"]}
+                        "status": {"type": ["integer", "null"]},
+                        "reason": {"type": ["string", "null"], "description": "Why the write failed."}
                     },
-                    "required": ["owner", "repo", "name", "outcome", "status"],
+                    "required": ["owner", "repo", "name", "outcome", "status", "reason"],
                     "additionalProperties": false
                 }
             },
@@ -279,9 +293,16 @@ fn output_schema() -> Map<String, Value> {
                 "type": "string",
                 "enum": ["not_needed", "revoked", "failed", "unknown"],
                 "description": "Cleanup of a token no secret received: not_needed when any secret may hold it, otherwise revoked, failed (the token still exists), or unknown."
-            }
+            },
+            "revocation_reason": {"type": ["string", "null"], "description": "Why the cleanup failed."}
         }),
-        &["username", "token", "secrets", "revocation"],
+        &[
+            "username",
+            "token",
+            "secrets",
+            "revocation",
+            "revocation_reason",
+        ],
     )
 }
 
@@ -349,11 +370,11 @@ mod tests {
                 data: Value::Null,
             })
         };
-        assert_eq!(write_outcome(response(201, true)), ("stored", Some(201)));
-        assert_eq!(write_outcome(response(204, true)), ("stored", Some(204)));
-        assert_eq!(write_outcome(response(202, true)), ("unknown", Some(202)));
-        assert_eq!(write_outcome(response(404, false)), ("refused", Some(404)));
-        assert_eq!(write_outcome(response(502, false)), ("unknown", Some(502)));
+        assert_eq!(classify_write(response(201, true)), ("stored", Some(201)));
+        assert_eq!(classify_write(response(204, true)), ("stored", Some(204)));
+        assert_eq!(classify_write(response(202, true)), ("unknown", Some(202)));
+        assert_eq!(classify_write(response(404, false)), ("refused", Some(404)));
+        assert_eq!(classify_write(response(502, false)), ("unknown", Some(502)));
     }
 
     #[test]
@@ -365,7 +386,7 @@ mod tests {
         assert!(!token_may_exist(&upstream(409)));
         assert!(token_may_exist(&upstream(502)));
         assert!(token_may_exist(
-            &gitea_api::ApiError::ResponseTooLarge.delivered_with(201)
+            &gitea_api::ApiError::ResponseTooLarge(1).delivered_with(201)
         ));
     }
 
@@ -377,24 +398,20 @@ mod tests {
                 message: String::new(),
             })
         };
-        assert_eq!(revocation_outcome(Ok(())), "revoked");
-        assert_eq!(revocation_outcome(refusal(404)), "revoked");
-        assert_eq!(revocation_outcome(refusal(403)), "failed");
-        assert_eq!(revocation_outcome(refusal(502)), "unknown");
+        assert_eq!(revocation_outcome(Ok(())).0, "revoked");
+        assert_eq!(revocation_outcome(refusal(404)).0, "revoked");
+        assert_eq!(revocation_outcome(refusal(403)).0, "failed");
+        assert_eq!(revocation_outcome(refusal(502)).0, "unknown");
     }
 
     #[test]
-    fn secret_targets_are_bounded_and_distinct() {
+    fn secret_targets_are_present_and_distinct() {
         let scopes = ["write:repository"];
         assert!(arguments(&scopes, &[]).validate().is_err());
-        let repos: Vec<String> = (0..=MAX_SECRETS).map(|index| format!("r{index}")).collect();
+        let repos: Vec<String> = (0..50).map(|index| format!("r{index}")).collect();
         let many: Vec<(&str, &str, &str)> =
             repos.iter().map(|repo| ("o", repo.as_str(), "N")).collect();
-        assert!(arguments(&scopes, &many).validate().is_err());
-        assert!(
-            arguments(&scopes, &many[..MAX_SECRETS]).validate().is_ok(),
-            "the limit itself is allowed"
-        );
+        assert!(arguments(&scopes, &many).validate().is_ok());
         assert!(
             arguments(
                 &scopes,

@@ -3,18 +3,16 @@
 ## Concurrency
 
 At debug level, the server records the published tool name, elapsed milliseconds
-and free execution slots at admission. It also records capacity refusals.
-These events omit arguments and results.
+and free execution slots at admission. These events omit arguments and results.
 
 - HTTP requests and MCP tool calls have separate process-wide limits, because a
-  streamed HTTP response can start before its tool call finishes. Listing,
-  reading and calling all use the tool-call limit, with or without an MCP
+  streamed HTTP response can start before its tool call finishes. Tool
+  calls and resource reads use the tool-call limit, with or without an MCP
   session.
 - A tool call keeps its slot until the Gitea call and its result are complete,
   even if the client cancels.
-- When a limit is full, new MCP work is refused at once and reports that
-  nothing was sent. File uploads are the exception: they wait for a slot up to
-  their timeout, then are refused.
+- When a limit is full, new requests, calls, and file transfers wait for a
+  slot. Waiting calls the client cancels are never sent to Gitea.
 - Reading a request body has its own time limit. Connection counts and slow
   clients are left to a reverse proxy.
 - The MCP transport uses the operator's configured request size limit.
@@ -23,23 +21,29 @@ These events omit arguments and results.
 
 There are two limits:
 
-- A transport limit on every Gitea response, sized to protect the process.
-- A smaller reply limit, sized for what a model can read. A successful result
+- `GITEA_MCP_MAX_RESPONSE_BYTES` limits API operation responses to protect
+  process memory. Fixed limits apply to token and account calls (16 MiB) and
+  version responses (64 KiB). An error response that is longer than its limit is
+  reported up to the limit, and the message says so.
+- `GITEA_MCP_MAX_REPLY_BYTES` is smaller, sized for what a model can read. A successful result
   above it is stored on the server and the reply carries a reference to it. If
   the result is too large to store, or the store is full, the reply says what
   was dropped. It is still reported as a success, so a caller does not repeat a
   change that already happened.
 
-The reply limit applies to the successful results of every tool, and to the
-explanation in a rejected or failed call, which is shortened if it would not
-fit. An error response returned by Gitea is bounded only by the transport
-limit. Stored results keep
+The report of a server tool, such as `repository_bootstrap` or
+`access_token_to_secrets`, is returned whole if it cannot be stored.
+
+The reply limit applies to the successful results of every tool. The explanation
+in a rejected or failed call is returned whole, except that a report of a server
+tool above the limit is stored like a result.
+Stored results keep
 the sensitivity flag of the original result.
 
 ## Stored results
 
 - `result_select` returns part of a stored result: a byte range, a text search,
-  or JSON fields, up to the reply limit or 8 KiB, whichever is smaller.
+  or JSON fields, up to the reply limit.
 - `resources/read` still returns a whole stored result. When file transfers are
   configured, a client can instead ask `files/authorizeDownload`, or `prepare_download` when listed, for a
   short-lived download: a URL plus a credential header that must be sent with
@@ -53,8 +57,7 @@ the sensitivity flag of the original result.
   requests without that header share the operator identity. With the `GITEA_MCP_AUTHENTIK_*` settings, an Authentik
   access token sent as the bearer, without `X-MCP-Identity`, identifies the
   caller by the Authentik issuer and subject.
-- The store limits each item and the total. Per-caller bookkeeping is limited
-  separately. Refusing a new result for lack of space preserves earlier
+- The store limits each item and the total. Refusing a new result for lack of space preserves earlier
   unexpired results. Stored data is freed only after its last reader finishes. File
   transfers limit concurrency and streaming time.
 
