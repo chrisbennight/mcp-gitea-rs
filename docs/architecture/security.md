@@ -251,7 +251,8 @@ model, a transcript, or an uploaded file.
 - The server does not add its own credentials to logs or errors. Text from Gitea
   or a proxy is passed on unchanged, so a credential that it quotes, or a new
   token in a reply that could not be used, appears in the error and the log. An
-  error that quotes a successful reply to a token call is marked sensitive.
+  error that quotes a successful reply to a call that returns a credential is
+  marked sensitive.
 - `GITEA_MCP_LOG_LEVEL` applies to the whole process, including libraries. At
   `debug` and `trace` the MCP library logs complete requests and results.
 

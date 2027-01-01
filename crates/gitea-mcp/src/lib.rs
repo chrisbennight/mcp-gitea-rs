@@ -1243,6 +1243,7 @@ impl GiteaMcp {
         if error.is_server_fault() || outcome != CallOutcome::Unknown {
             return gitea_failure(error, None);
         }
+        log_failure(error);
         let fields = Map::from_iter([(OUTCOME_META.to_string(), outcome_data(outcome))]);
         Ok(failure_result(
             &error.to_string(),
@@ -1804,11 +1805,15 @@ fn gitea_failure(
         Some((operation, lane)) => lanes::identity_meta(operation, lane, Some(MetaObject(fields))),
         None => MetaObject(fields),
     };
-    Ok(failure_result(
+    let mut result = failure_result(
         &error.to_string(),
         &format!("; {}", retry_guidance(outcome)),
         Some(meta),
-    ))
+    );
+    if identity.is_some_and(|(operation, _)| operation.secret_result) && quotes_a_success(error) {
+        mark_sensitive(&mut result);
+    }
+    Ok(result)
 }
 
 /// Report a failed generated operation with what is known about its outcome.
@@ -1873,8 +1878,8 @@ fn upstream_failure(error: &ApiError) -> Result<CallToolResult, McpError> {
     Ok(result)
 }
 
-/// Whether an error can carry the reply of a token call that Gitea answered with
-/// a success status. That reply can hold a new token.
+/// Whether an error can carry a reply that Gitea sent with a success status.
+/// After a call that returns a credential, that reply can hold it.
 fn quotes_a_success(error: &ApiError) -> bool {
     matches!(error.call_outcome(), CallOutcome::Completed { status } if (200..300).contains(&status))
 }
@@ -4807,6 +4812,22 @@ mod tests {
         );
         assert_eq!(meta.0[OUTCOME_META]["safe_to_retry"], json!(false));
         assert_eq!(meta.0["org.cacahuate/risk"], json!("mutation"));
+    }
+
+    #[test]
+    fn an_unusable_reply_to_a_secret_operation_is_returned_and_marked_sensitive() {
+        let operation = exposed_operation_by_id("userCreateOAuth2Application").expect("spec");
+        let error = ApiError::UnusableResponse {
+            cause: "EOF while parsing".to_owned(),
+            reply: r#"{"client_secret":"truncated-reply""#.to_owned(),
+        }
+        .delivered_with(201);
+        let result = gitea_failure(&error, Some((operation, lanes::lane_of(operation))))
+            .expect("a failed call is a tool result");
+        let meta = result.meta.clone().expect("failure metadata");
+        assert_eq!(meta.0[SENSITIVE_RESULT_META], json!(true));
+        let text = rejection_text(Ok(result), "an unusable reply");
+        assert!(text.contains("truncated-reply"), "{text}");
     }
 
     #[test]
