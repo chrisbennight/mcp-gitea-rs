@@ -251,8 +251,10 @@ model, a transcript, or an uploaded file.
 ## Never in output
 
 - The server never writes its own credentials or a new token value to logs or
-  errors. Nothing else is removed: errors report the real cause, including
-  Gitea's response.
+  errors. If an error from Gitea or a proxy quotes the service token, the
+  token-administration password, or its Basic value, the exact copy is replaced
+  by `[this server's own credential]`. Nothing else is removed: errors report the
+  real cause, including Gitea's response.
 - Production logs contain only this service's own diagnostics. Logging from
   dependencies cannot be turned on, because the MCP library can log complete
   requests and results. Tests check this after dependency updates.

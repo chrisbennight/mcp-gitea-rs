@@ -1,4 +1,4 @@
-use std::{fmt, time::Duration};
+use std::{fmt, sync::Arc, time::Duration};
 
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
@@ -27,17 +27,29 @@ pub(crate) const MAX_ERROR_RESPONSE_BYTES: usize = 64 * 1024;
 /// Default of [`GiteaClient::with_max_response_bytes`].
 pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
+/// Shown in an error where the upstream quoted this server's own credential.
+const OWN_CREDENTIAL: &str = "[this server's own credential]";
+
 /// Read the reason out of a refusal and log it: the `message` of Gitea's JSON
 /// error when that is all it says, or else the body as it is.
 ///
 /// At most [`MAX_ERROR_RESPONSE_BYTES`] are read, because the process holds the
 /// body in memory. A body that ends early is reported as far as it arrived.
-pub(crate) async fn read_error_message(mut response: reqwest::Response) -> String {
+///
+/// Exact copies of `credentials`, which this server sent with the request, are
+/// replaced by [`OWN_CREDENTIAL`]. The rest of the text stays as it is.
+pub(crate) async fn read_error_message(
+    mut response: reqwest::Response,
+    credentials: &[&str],
+) -> String {
+    // Read far enough to recognize a credential that starts before the limit.
+    let longest = credentials.iter().map(|value| value.len()).max();
+    let read_limit = MAX_ERROR_RESPONSE_BYTES + longest.unwrap_or(0);
     let status = response.status().as_u16();
     let path = response.url().path().to_owned();
     let mut body = Vec::new();
     let mut interrupted = String::new();
-    while body.len() < MAX_ERROR_RESPONSE_BYTES {
+    while body.len() < read_limit {
         match response.chunk().await {
             Ok(Some(chunk)) => body.extend_from_slice(&chunk),
             Ok(None) => break,
@@ -47,13 +59,21 @@ pub(crate) async fn read_error_message(mut response: reqwest::Response) -> Strin
             }
         }
     }
-    body.truncate(MAX_ERROR_RESPONSE_BYTES);
+    body.truncate(read_limit);
     // Gitea's usual error is a `message` and the `url` of its API description.
-    let message = serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&body)
+    let mut message = serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&body)
         .ok()
         .filter(|error| error.keys().all(|key| key == "message" || key == "url"))
         .and_then(|error| error.get("message")?.as_str().map(str::to_owned))
         .unwrap_or_else(|| String::from_utf8_lossy(&body).into_owned());
+    for credential in credentials.iter().filter(|value| !value.is_empty()) {
+        message = message.replace(credential, OWN_CREDENTIAL);
+    }
+    let mut end = message.len().min(MAX_ERROR_RESPONSE_BYTES);
+    while !message.is_char_boundary(end) {
+        end -= 1;
+    }
+    message.truncate(end);
     let message = if message.trim().is_empty() {
         format!("the response has no message{interrupted}")
     } else {
@@ -78,6 +98,8 @@ fn with_causes(error: &dyn std::error::Error) -> String {
 pub struct GiteaClient {
     base_url: Url,
     http: reqwest::Client,
+    /// Kept to recognize it in an upstream error.
+    service_token: Arc<str>,
     max_response_bytes: usize,
 }
 
@@ -298,6 +320,7 @@ impl GiteaClient {
         Ok(Self {
             base_url,
             http,
+            service_token: Arc::from(service_token),
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
         })
     }
@@ -332,7 +355,7 @@ impl GiteaClient {
         if !status.is_success() {
             return Err(ApiError::Upstream {
                 status: status.as_u16(),
-                message: read_error_message(response).await,
+                message: read_error_message(response, &[&self.service_token]).await,
             });
         }
         // The status arrived, so everything below is a completed call. Left bare

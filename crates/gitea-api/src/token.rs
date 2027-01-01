@@ -1,5 +1,6 @@
 use std::{fmt, sync::Arc, time::Duration};
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use url::Url;
@@ -371,7 +372,8 @@ impl TokenLifecycleClient {
             tracing::warn!(target: "gitea_server::diagnostics", status, "Gitea answered a token call with an unexpected success status");
             "Gitea answered with an unexpected success status".to_owned()
         } else {
-            crate::read_error_message(response).await
+            let basic = STANDARD.encode(format!("{}:{}", self.username, self.password));
+            crate::read_error_message(response, &[&basic, &self.password]).await
         };
         ApiError::Upstream { status, message }
     }
@@ -541,7 +543,6 @@ async fn read_json<T: DeserializeOwned>(mut response: reqwest::Response) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
-    use base64::Engine as _;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
@@ -691,7 +692,7 @@ mod tests {
         let address = listener.local_addr().expect("listener address");
         let expected_auth = format!(
             "authorization: Basic {}",
-            base64::engine::general_purpose::STANDARD.encode("bot user:password")
+            STANDARD.encode("bot user:password")
         );
         let upstream = tokio::spawn(async move {
             for (request_line, status, body) in [
@@ -914,6 +915,32 @@ mod tests {
                 .expect("write response");
         });
         (format!("http://{address}"), upstream)
+    }
+
+    #[tokio::test]
+    async fn a_refusal_that_quotes_our_credentials_keeps_everything_else() {
+        // base64 of "token-user:token-password"
+        let (base_url, upstream) = refusing_upstream(
+            "401 Unauthorized",
+            r#"{"message":"token-user sent Basic dG9rZW4tdXNlcjp0b2tlbi1wYXNzd29yZA== (token-password), other-secret"}"#,
+        )
+        .await;
+        let client = TokenLifecycleClient::new(
+            &base_url,
+            "token-user",
+            "token-password",
+            Duration::from_secs(1),
+        )
+        .expect("client");
+
+        let error = client.list(None, None).await.expect_err("a refusal");
+        let ours = crate::OWN_CREDENTIAL;
+        assert!(
+            matches!(&error, ApiError::Upstream { status: 401, message }
+                if *message == format!("token-user sent Basic {ours} ({ours}), other-secret")),
+            "{error:?}"
+        );
+        upstream.await.expect("upstream task");
     }
 
     #[tokio::test]

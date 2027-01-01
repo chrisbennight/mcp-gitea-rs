@@ -164,7 +164,7 @@ impl GiteaClient {
             // refusal, so neither turns it into an error.
             let headers =
                 declared_response_headers(operation, response.headers()).unwrap_or_default();
-            let message = crate::read_error_message(response).await;
+            let message = crate::read_error_message(response, &[&self.service_token]).await;
             let response = OperationResponse {
                 operation_id: operation.operation_id.clone(),
                 status: status.as_u16(),
