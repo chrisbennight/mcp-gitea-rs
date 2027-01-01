@@ -1132,6 +1132,8 @@ impl GiteaMcp {
         if !token_to_secrets::token_may_exist(error) {
             return upstream_failure(self, error);
         }
+        tracing::warn!(target: "gitea_server::diagnostics", %error, token_name = arguments.name,
+            username = arguments.username, "a token may have been created");
         // Whatever the status says, whether a token exists is unknown, so the
         // outcome is reported as unknown rather than settled. The recovery
         // advice goes in the guidance, which the reply limit never shortens.

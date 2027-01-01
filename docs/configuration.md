@@ -25,11 +25,11 @@ provider. No particular secret manager or gateway is required.
 | `GITEA_MCP_ALLOWED_ORIGINS` | Optional comma-separated HTTP(S) browser origins; unset rejects every present Origin header while allowing native clients without one |
 | `GITEA_MCP_HTTP_TIMEOUT_SECONDS` | Upstream and secret-upload timeout; default 30. Package uploads use their own limits below |
 | `GITEA_MCP_BODY_TIMEOUT_SECONDS` | MCP request-body deadline; default 30 |
-| `GITEA_MCP_MAX_REQUEST_BYTES` | MCP request body limit; default 8 MiB |
-| `GITEA_MCP_MAX_RESPONSE_BYTES` | Largest Gitea response read into memory, and so the largest stored result; default 16 MiB |
+| `GITEA_MCP_MAX_REQUEST_BYTES` | MCP request body limit; default 8 MiB. An approval token does not count toward it |
+| `GITEA_MCP_MAX_RESPONSE_BYTES` | Largest Gitea response to an API operation read into memory, and so the largest stored result; default 16 MiB |
 | `GITEA_MCP_MAX_STORED_BYTES` | Memory for all stored results; default 64 MiB |
 | `GITEA_MCP_MAX_REPLY_BYTES` | Longest result returned inline; a longer one is stored and the reply refers to it; default 64 KiB, at least 4 KiB |
-| `GITEA_MCP_MAX_CONCURRENT_REQUESTS` | Tool calls that run at once and, counted separately, HTTP requests handled at once; further ones wait; default 8 |
+| `GITEA_MCP_MAX_CONCURRENT_REQUESTS` | Tool calls that run at once and, counted separately, HTTP requests handled at once; further ones wait; default 8. Waiting calls keep their arguments in memory |
 | `GITEA_MCP_FILE_PUBLIC_ORIGIN` | Optional bare HTTP(S) origin reachable by file-transfer clients; unset disables uploads and downloads |
 | `GITEA_MCP_FILE_CLIENT_ORIGIN` | Optional client-reachable HTTPS origin. Lists `prepare_upload` and `prepare_download` (links use this origin). Needs `GITEA_MCP_FILE_PUBLIC_ORIGIN` |
 | `GITEA_MCP_PACKAGE_STAGING_DIR` | Optional absolute directory for staged package files; unset turns `package_upload` off. Needs `GITEA_MCP_FILE_PUBLIC_ORIGIN` |

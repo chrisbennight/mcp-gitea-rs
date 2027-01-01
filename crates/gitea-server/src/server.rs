@@ -129,7 +129,11 @@ pub fn router(
             .with_allowed_hosts(settings.allowed_hosts.clone())
             // The ingress layer already enforces the operator's limit; the
             // transport's own default must not impose a smaller one.
-            .with_max_request_body_bytes(settings.max_request_bytes),
+            .with_max_request_body_bytes(
+                settings
+                    .max_request_bytes
+                    .saturating_add(APPROVAL_TOKEN_ALLOWANCE),
+            ),
     );
     let health = Health {
         status: "ok",
@@ -445,15 +449,21 @@ async fn enforce_body_limit(
         _ => "other",
     };
     let (parts, body) = request.into_parts();
-    let response =
-        match tokio::time::timeout(state.body_timeout, to_bytes(body, state.max_bytes)).await {
-            Ok(Ok(bytes)) => {
-                next.run(Request::from_parts(parts, Body::from(bytes)))
-                    .await
-            }
-            Ok(Err(error)) => body_failure("gitea", &error),
-            Err(_) => file_refusal(StatusCode::REQUEST_TIMEOUT, "gitea_body_timeout"),
-        };
+    let max_bytes = state.max_bytes.saturating_add(APPROVAL_TOKEN_ALLOWANCE);
+    let response = match tokio::time::timeout(state.body_timeout, to_bytes(body, max_bytes)).await {
+        Ok(Ok(bytes))
+            if bytes.len() > state.max_bytes
+                && !bytes.windows(14).any(|part| part == b"approval_token") =>
+        {
+            body_failure("gitea", &axum::Error::new("length limit exceeded"))
+        }
+        Ok(Ok(bytes)) => {
+            next.run(Request::from_parts(parts, Body::from(bytes)))
+                .await
+        }
+        Ok(Err(error)) => body_failure("gitea", &error),
+        Err(_) => file_refusal(StatusCode::REQUEST_TIMEOUT, "gitea_body_timeout"),
+    };
     tracing::debug!(target: "gitea_server::diagnostics", %method,
         status = response.status().as_u16(), "MCP HTTP request completed");
     response
@@ -478,6 +488,10 @@ pub async fn healthcheck(host: &str, port: u16) -> anyhow::Result<()> {
         anyhow::bail!("health endpoint returned {}", response.status())
     }
 }
+
+/// Room for the `approval_token` argument above the request size limit, so that
+/// a request that was approved also fits when it is repeated with its token.
+const APPROVAL_TOKEN_ALLOWANCE: usize = 128;
 
 #[cfg(test)]
 mod tests {
@@ -1338,6 +1352,26 @@ mod tests {
         entered: AtomicUsize,
         entered_notify: Notify,
         release: Semaphore,
+    }
+
+    #[tokio::test]
+    async fn an_approval_token_does_not_count_against_the_request_limit() {
+        let settings = test_settings(None);
+        let app = apply_ingress_controls(
+            Router::new().route("/mcp", post(|| async { StatusCode::OK })),
+            &settings,
+        );
+        let token = r#","approval_token":"0123456789012345678901234567890123456789012""#;
+        for (extra, expected) in [
+            (token.to_owned(), StatusCode::OK),
+            ("x".repeat(token.len()), StatusCode::PAYLOAD_TOO_LARGE),
+        ] {
+            let mut request = authenticated_request();
+            *request.body_mut() =
+                Body::from("x".repeat(settings.max_request_bytes) + extra.as_str());
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), expected);
+        }
     }
 
     async fn blocking_handler(State(probe): State<Arc<ConcurrencyProbe>>) -> StatusCode {

@@ -267,10 +267,12 @@ fn json_selection(
         .pointer_mut(args.pointer.as_deref().unwrap_or(""))
         .ok_or_else(|| invalid("JSON pointer does not identify a value"))?;
     let mut remaining = ceiling;
+    let fields: Option<std::collections::HashSet<_>> =
+        args.fields.as_ref().map(|fields| fields.iter().collect());
     // Project in this request's private parse tree. Only clone what could
     // fit in the reply, even if the first row contains a very large field.
     let mut project = |value: &mut Value| -> Result<Option<Value>, McpError> {
-        if let Some(fields) = &args.fields {
+        if let Some(fields) = &fields {
             value
                 .as_object_mut()
                 .ok_or_else(|| invalid("field selection requires JSON objects"))?

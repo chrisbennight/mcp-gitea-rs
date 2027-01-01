@@ -368,6 +368,7 @@ impl TokenLifecycleClient {
         let status = response.status().as_u16();
         // The body of an unexpected success can hold a new token.
         let message = if response.status().is_success() {
+            tracing::warn!(target: "gitea_server::diagnostics", status, "Gitea answered a token call with an unexpected success status");
             "Gitea answered with an unexpected success status".to_owned()
         } else {
             crate::read_error_message(response).await

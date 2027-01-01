@@ -21,8 +21,9 @@ and free execution slots at admission. These events omit arguments and results.
 
 There are two limits:
 
-- `GITEA_MCP_MAX_RESPONSE_BYTES` limits every Gitea response, to protect the
-  process's memory.
+- `GITEA_MCP_MAX_RESPONSE_BYTES` limits API operation responses to protect
+  process memory. Fixed limits apply to token and account calls (16 MiB) and
+  error and version responses (64 KiB).
 - `GITEA_MCP_MAX_REPLY_BYTES` is smaller, sized for what a model can read. A successful result
   above it is stored on the server and the reply carries a reference to it. If
   the result is too large to store, or the store is full, the reply says what
