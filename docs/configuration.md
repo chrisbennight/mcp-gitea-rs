@@ -54,10 +54,11 @@ Gitea credential as the ingress bearer.
 Without identity verification settings, both rotation bearers authenticate the
 same operator and share retained results across MCP sessions. An unverified
 `X-MCP-Identity` header cannot select a different owner. For gateway deployments,
-configure all three identity variables. Every MCP request with the ingress bearer then also requires a
+configure all three identity variables. An MCP request with the ingress bearer can then carry a
 signed `X-MCP-Identity` assertion: Ed25519, audience `gitea`, the configured issuer
-and actor, and a recent issuance with at most a five-minute lifetime. Missing or
-invalid assertions are rejected, without falling back to the operator identity.
+and actor, and a recent issuance with at most a five-minute lifetime. Invalid
+assertions are rejected. A request with the ingress bearer and no assertion is
+accepted, and all such requests count as the same operator.
 The signed original issuer (or gateway issuer when omitted) and subject identify
 the retained-result owner; session IDs,
 bearer rotation, and assertion renewal do not change ownership. The gateway
@@ -74,7 +75,9 @@ audience containing the configured value, an `exp` that has not passed and an
 `nbf` (when present) that has passed, each with 30 seconds of clock allowance,
 a non-empty `sub`, and an
 outermost `act.sub` equal to the configured actor. A request that sends such a
-token together with `X-MCP-Identity` is refused. The Authentik issuer and `sub`
+token together with `X-MCP-Identity` is refused. Each accepted token is logged
+at `info` level with its `sub` as `user` and, when present, its `act.act.sub` as
+`program`. The Authentik issuer and `sub`
 identify the retained-result owner, so results created through a gateway
 assertion are not visible through an Authentik token unless the assertion names
 the same issuer and subject.
