@@ -569,6 +569,7 @@ async fn load_inventory(
     repository: &str,
 ) -> Option<Vec<Value>> {
     let mut inventory = Vec::new();
+    let mut earlier_pages = Vec::new();
     let mut page = 1;
     loop {
         match invoke(
@@ -588,10 +589,18 @@ async fn load_inventory(
                     );
                     return None;
                 };
-                // A page equal to the last one means that Gitea ignored the
-                // page number, so there is nothing more to read.
-                if items.is_empty() || inventory.ends_with(items) {
+                if items.is_empty() {
                     return Some(inventory);
+                }
+                let ids = items.iter().map(|item| item["id"].as_i64()).collect();
+                if let Err(error) = super::record_page(&mut earlier_pages, ids) {
+                    result.failed_step(
+                        step,
+                        operation_id,
+                        Some(response.status),
+                        error.to_string(),
+                    );
+                    return None;
                 }
                 inventory.extend(items.iter().cloned());
                 page += 1;

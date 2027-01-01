@@ -997,7 +997,7 @@ async fn find_access_token(
     name: &str,
 ) -> Result<Option<AccessTokenMetadata>, ApiError> {
     let mut page = 1;
-    let mut earlier_pages: Vec<Vec<i64>> = Vec::new();
+    let mut earlier_pages = Vec::new();
     loop {
         let tokens = token_client.list(Some(page), Some(100)).await?;
         // A server may cap a requested page below its requested limit. Only an
@@ -1005,21 +1005,30 @@ async fn find_access_token(
         if tokens.is_empty() {
             return Ok(None);
         }
-        // A server that ignores the page number would keep this loop running.
-        let ids: Vec<i64> = tokens.iter().map(|token| token.id).collect();
-        if let Some(index) = earlier_pages.iter().position(|earlier| *earlier == ids) {
-            return Err(ApiError::RepeatedTokenPage {
-                first: index + 1,
-                repeated: earlier_pages.len() + 1,
-            }
-            .delivered_with(200));
-        }
+        let ids = tokens.iter().map(|token| Some(token.id)).collect();
+        record_page(&mut earlier_pages, ids).map_err(|error| error.delivered_with(200))?;
         if let Some(token) = tokens.into_iter().find(|candidate| candidate.name == name) {
             return Ok(Some(token));
         }
-        earlier_pages.push(ids);
         page += 1;
     }
+}
+
+/// Remember the entry IDs of one page of a list, or fail if an earlier page had
+/// the same ones. A server that repeats pages never sends the empty page that
+/// ends a list, and the entries read so far may not be all of them.
+fn record_page(
+    earlier_pages: &mut Vec<Vec<Option<i64>>>,
+    ids: Vec<Option<i64>>,
+) -> Result<(), ApiError> {
+    if let Some(index) = earlier_pages.iter().position(|earlier| *earlier == ids) {
+        return Err(ApiError::RepeatedPage {
+            first: index + 1,
+            repeated: earlier_pages.len() + 1,
+        });
+    }
+    earlier_pages.push(ids);
+    Ok(())
 }
 
 fn scopes_match(existing: &[String], requested: &[String]) -> bool {
@@ -2201,6 +2210,21 @@ mod tests {
         assert!(result.access_token.is_none());
         let step = serde_json::to_string(result.steps.last().unwrap()).unwrap();
         assert!(step.contains("for page 2 as for page 1"), "{step}");
+    }
+
+    #[tokio::test]
+    async fn repeated_inventory_page_stops_the_lookup_without_creating() {
+        let first = r#"[{"id":1,"type":"gitea","config":{"url":"https://one.test"}}]"#;
+        let second = r#"[{"id":2,"type":"gitea","config":{"url":"https://two.test"}}]"#;
+        let result = run_bootstrap(vec![
+            (REPO_GET, "200 OK", "{}"),
+            ("GET /api/v1/repos/acme/widget/hooks?page=1&limit=100 HTTP/1.1", "200 OK", first),
+            ("GET /api/v1/repos/acme/widget/hooks?page=2&limit=100 HTTP/1.1", "200 OK", second),
+            ("GET /api/v1/repos/acme/widget/hooks?page=3&limit=100 HTTP/1.1", "200 OK", first),
+        ], json!({"owner":"acme","owner_kind":"organization","repository":{"name":"widget"},"if_exists":"adopt","hooks":[{"type":"gitea","config":{"url":"https://three.test","content_type":"json"}}]})).await;
+        assert!(!result.complete);
+        let step = serde_json::to_string(result.steps.last().unwrap()).unwrap();
+        assert!(step.contains("for page 3 as for page 1"), "{step}");
     }
 
     #[tokio::test]

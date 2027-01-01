@@ -83,8 +83,10 @@ Bootstrap looks for an existing named access token through successive pages,
 including when Gitea caps pages below the requested size. It creates a token
 only after an empty page establishes absence. If a page fails
 or repeats an earlier page, bootstrap reports an incomplete workflow and never
-authorizes token creation. Previously completed workflow steps remain in the
-report.
+authorizes token creation. The same rule applies when bootstrap reads the
+existing labels, hooks, and deploy keys: it does not create or change any of
+them after a page fails or repeats an earlier page. Previously completed
+workflow steps remain in the report.
 
 A successful payload above the context-scale ceiling is not inlined. Job logs,
 artifacts, and repository archives routinely run to megabytes, and placing one
