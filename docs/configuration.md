@@ -27,7 +27,7 @@ provider. No particular secret manager or gateway is required.
 | `GITEA_MCP_BODY_TIMEOUT_SECONDS` | MCP request-body deadline; default 30 |
 | `GITEA_MCP_MAX_REQUEST_BYTES` | MCP request body limit; default 8 MiB. An approval token does not count toward it |
 | `GITEA_MCP_MAX_RESPONSE_BYTES` | Largest Gitea response to an API operation read into memory, and so the largest stored result; default 16 MiB |
-| `GITEA_MCP_MAX_STORED_BYTES` | Memory for all stored results; default 64 MiB |
+| `GITEA_MCP_MAX_STORED_BYTES` | Memory limit for stored results, plus a separate equal limit for uploaded secrets not yet used by a tool; default 64 MiB, a quarter of a 256 MiB container |
 | `GITEA_MCP_MAX_REPLY_BYTES` | Longest result returned inline; a longer one is stored and the reply refers to it; default 64 KiB, at least 4 KiB |
 | `GITEA_MCP_MAX_CONCURRENT_REQUESTS` | Tool calls that run at once and, counted separately, HTTP requests handled at once; further ones wait; default 8. Waiting calls keep their arguments in memory |
 | `GITEA_MCP_FILE_PUBLIC_ORIGIN` | Optional bare HTTP(S) origin reachable by file-transfer clients; unset disables uploads and downloads |
@@ -93,7 +93,9 @@ Redirects and proxy environment settings are disabled for key retrieval. A succe
 Publish overlapping keys before rotating signing keys. Keys removed from the published set stop verifying on the next successful
 fetch. Refused callers get HTTP 401 with the reason, which is also logged.
 Stored results of all identities share `GITEA_MCP_MAX_STORED_BYTES` and expire
-after 15 minutes.
+after 15 minutes. Uploaded secrets not yet used by a tool can use up to the same
+amount in total, in addition to stored results. An upload that does not fit is
+rejected with HTTP 507 and an error naming this setting.
 
 ## Human approval
 

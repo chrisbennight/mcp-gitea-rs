@@ -278,7 +278,7 @@ fn refused_upload(error: &FileError) -> Response {
         | FileError::MissingResult
         | FileError::WrongTool => StatusCode::FORBIDDEN,
         FileError::TooManyOutstanding => StatusCode::SERVICE_UNAVAILABLE,
-        FileError::StorageFull => StatusCode::INSUFFICIENT_STORAGE,
+        FileError::StorageFull | FileError::MemoryFull(_) => StatusCode::INSUFFICIENT_STORAGE,
         FileError::EntropyUnavailable | FileError::StorageFailed(_) => {
             StatusCode::INTERNAL_SERVER_ERROR
         }
@@ -768,6 +768,7 @@ mod tests {
             let files = FilePlane::with_package_staging(
                 "https://gitea.example.test",
                 Duration::from_mins(1),
+                gitea_mcp::DEFAULT_MAX_STORED_BYTES,
                 Some(gitea_mcp::files::PackageStaging {
                     directory: directory.clone(),
                     max_file_bytes: 512 * 1024 * 1024,

@@ -3192,6 +3192,7 @@ fn file_authorization_error(error: &files::FileError) -> McpError {
     match error {
         files::FileError::TooManyOutstanding
         | files::FileError::StorageFull
+        | files::FileError::MemoryFull(_)
         | files::FileError::EntropyUnavailable => McpError::internal_error(error.to_string(), data),
         _ => McpError::invalid_params(error.to_string(), data),
     }

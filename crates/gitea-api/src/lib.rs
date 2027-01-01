@@ -122,6 +122,10 @@ pub enum ApiError {
     ResponseTooLarge(usize),
     #[error("Gitea returned an invalid version")]
     InvalidVersion,
+    #[error(
+        "Gitea returned the same access tokens for page {repeated} as for page {first}, so the search for the token stopped"
+    )]
+    RepeatedTokenPage { first: usize, repeated: usize },
     #[error("generated Gitea operation is invalid")]
     InvalidOperation,
     #[error("Gitea operation is not available through this authentication lane")]
@@ -188,6 +192,7 @@ impl ApiError {
             | Self::InvalidResponseHeader(_)
             | Self::ResponseTooLarge(_)
             | Self::InvalidVersion
+            | Self::RepeatedTokenPage { .. }
             | Self::ResponseNotDelivered { .. } => false,
         }
     }
@@ -223,7 +228,8 @@ impl ApiError {
             | Self::InvalidResponse(_)
             | Self::InvalidJson(_)
             | Self::InvalidResponseHeader(_)
-            | Self::InvalidVersion => CallOutcome::Unknown,
+            | Self::InvalidVersion
+            | Self::RepeatedTokenPage { .. } => CallOutcome::Unknown,
             // Configuration, validation, and construction failures all precede
             // the send.
             Self::InvalidBaseUrl(_)

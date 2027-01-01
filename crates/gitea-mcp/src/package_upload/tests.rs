@@ -126,6 +126,7 @@ impl Staging {
         let files = FilePlane::with_package_staging(
             "https://gitea.example.test",
             Duration::from_mins(1),
+            crate::DEFAULT_MAX_STORED_BYTES,
             Some(files::PackageStaging {
                 directory: directory.clone(),
                 max_file_bytes: 256 * 1024 * 1024,

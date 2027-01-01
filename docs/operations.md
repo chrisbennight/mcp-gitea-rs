@@ -81,8 +81,9 @@ pagination does not provide a snapshot of the repository.
 
 Bootstrap looks for an existing named access token through successive pages,
 including when Gitea caps pages below the requested size. It creates a token
-only after an empty page establishes absence. A failed page
-reports an incomplete workflow and never authorizes token creation. Previously completed workflow steps remain in the
+only after an empty page establishes absence. If a page fails
+or repeats an earlier page, bootstrap reports an incomplete workflow and never
+authorizes token creation. Previously completed workflow steps remain in the
 report.
 
 A successful payload above the context-scale ceiling is not inlined. Job logs,

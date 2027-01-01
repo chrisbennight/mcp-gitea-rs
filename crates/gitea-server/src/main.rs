@@ -85,6 +85,7 @@ async fn run(cli: Cli, settings: Settings) -> anyhow::Result<()> {
             gitea_mcp::files::FilePlane::with_package_staging(
                 origin,
                 std::time::Duration::from_mins(1),
+                settings.max_stored_bytes,
                 settings.package_uploads.staging(),
             )
             .map_err(|message| anyhow::anyhow!("file transfers could not start: {message}"))

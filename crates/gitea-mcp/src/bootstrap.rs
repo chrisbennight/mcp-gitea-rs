@@ -997,6 +997,7 @@ async fn find_access_token(
     name: &str,
 ) -> Result<Option<AccessTokenMetadata>, ApiError> {
     let mut page = 1;
+    let mut earlier_pages: Vec<Vec<i64>> = Vec::new();
     loop {
         let tokens = token_client.list(Some(page), Some(100)).await?;
         // A server may cap a requested page below its requested limit. Only an
@@ -1004,9 +1005,19 @@ async fn find_access_token(
         if tokens.is_empty() {
             return Ok(None);
         }
+        // A server that ignores the page number would keep this loop running.
+        let ids: Vec<i64> = tokens.iter().map(|token| token.id).collect();
+        if let Some(index) = earlier_pages.iter().position(|earlier| *earlier == ids) {
+            return Err(ApiError::RepeatedTokenPage {
+                first: index + 1,
+                repeated: earlier_pages.len() + 1,
+            }
+            .delivered_with(200));
+        }
         if let Some(token) = tokens.into_iter().find(|candidate| candidate.name == name) {
             return Ok(Some(token));
         }
+        earlier_pages.push(ids);
         page += 1;
     }
 }
@@ -2176,6 +2187,20 @@ mod tests {
                 assert_eq!(result.steps.last().unwrap().status, Some(503));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn repeated_token_page_stops_the_search_without_creating() {
+        let page = r#"[{"id":1,"name":"other","scopes":[]}]"#;
+        let result = run_bootstrap(vec![
+            (REPO_GET, "200 OK", "{}"),
+            (TOKEN_GET, "200 OK", page),
+            ("GET /api/v1/users/token-user/tokens?page=2&limit=100 HTTP/1.1", "200 OK", page),
+        ], json!({"owner":"acme","owner_kind":"organization","repository":{"name":"widget"},"if_exists":"adopt","access_token":{"name":"agent","scopes":["read:user"]}})).await;
+        assert!(!result.complete);
+        assert!(result.access_token.is_none());
+        let step = serde_json::to_string(result.steps.last().unwrap()).unwrap();
+        assert!(step.contains("for page 2 as for page 1"), "{step}");
     }
 
     #[tokio::test]

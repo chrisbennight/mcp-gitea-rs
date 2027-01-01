@@ -749,6 +749,7 @@ mod tests {
         FilePlane::with_package_staging(
             "https://gitea.example.test",
             Duration::from_mins(1),
+            crate::DEFAULT_MAX_STORED_BYTES,
             Some(staging(directory.to_path_buf())),
         )
         .expect("file plane")
@@ -1047,6 +1048,7 @@ mod tests {
         let plane = FilePlane::with_package_staging(
             "https://gitea.example.test",
             Duration::from_millis(50),
+            crate::DEFAULT_MAX_STORED_BYTES,
             Some(staging(directory.clone())),
         )
         .unwrap();
@@ -1080,6 +1082,7 @@ mod tests {
         let plane = FilePlane::with_package_staging(
             "https://gitea.example.test",
             Duration::from_millis(20),
+            crate::DEFAULT_MAX_STORED_BYTES,
             Some(staging(directory.clone())),
         )
         .unwrap();

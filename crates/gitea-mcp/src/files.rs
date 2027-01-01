@@ -129,6 +129,10 @@ pub enum FileError {
     MissingResult,
     #[error("package file staging is full; retry after pending uploads finish or expire")]
     StorageFull,
+    #[error(
+        "secret uploads that wait for use would need more than the {0} bytes of memory allowed by GITEA_MCP_MAX_STORED_BYTES; authorize a new upload after pending ones are used or expire"
+    )]
+    MemoryFull(usize),
     #[error("the staged package file could not be stored or read: {0}")]
     StorageFailed(String),
     #[error(
@@ -156,7 +160,7 @@ impl FileError {
             Self::Unavailable => "gitea_file_unavailable",
             Self::InvalidSecret => "gitea_file_invalid_secret",
             Self::MissingResult => "gitea_result_unavailable",
-            Self::StorageFull => "gitea_file_storage_full",
+            Self::StorageFull | Self::MemoryFull(_) => "gitea_file_storage_full",
             Self::StorageFailed(_) => "gitea_file_storage_failed",
             Self::WrongTool => "gitea_file_wrong_tool",
             Self::PackagesDisabled => "gitea_file_packages_disabled",
@@ -168,6 +172,7 @@ impl FileError {
 pub struct FilePlane {
     public_origin: String,
     ttl: Duration,
+    max_stored_bytes: usize,
     tickets: Mutex<HashMap<String, Ticket>>,
     staged: Mutex<HashMap<String, Staged>>,
     downloads: Mutex<HashMap<String, downloads::DownloadTicket>>,
@@ -190,13 +195,15 @@ impl FilePlane {
     ///
     /// Returns an error unless `public_origin` is a bare HTTP(S) origin.
     pub fn new(public_origin: &str, ttl: Duration) -> Result<Arc<Self>, String> {
-        Self::with_package_staging(public_origin, ttl, None)
+        Self::with_package_staging(public_origin, ttl, crate::DEFAULT_MAX_STORED_BYTES, None)
     }
 
     /// Create an upload plane that also stages package files on disk.
     ///
     /// The staging directory is prepared first: created if missing, cleared of
     /// files an earlier process left, and checked for writing.
+    /// `max_stored_bytes` is the memory that secret uploads may use between
+    /// their arrival and their use.
     ///
     /// # Errors
     ///
@@ -204,6 +211,7 @@ impl FilePlane {
     pub fn with_package_staging(
         public_origin: &str,
         ttl: Duration,
+        max_stored_bytes: usize,
         staging: Option<PackageStaging>,
     ) -> Result<Arc<Self>, String> {
         let public_origin = validate_public_origin(public_origin)?;
@@ -213,6 +221,7 @@ impl FilePlane {
         let plane = Arc::new(Self {
             public_origin,
             ttl,
+            max_stored_bytes,
             tickets: Mutex::new(HashMap::new()),
             staged: Mutex::new(HashMap::new()),
             downloads: Mutex::new(HashMap::new()),
@@ -414,11 +423,18 @@ impl FilePlane {
         if ticket.digest.is_some_and(|digest| digest != sha256(bytes)) {
             return Err(FileError::DigestMismatch);
         }
-        lock(&self.staged).insert(
+        let now = Instant::now();
+        let mut staged = lock(&self.staged);
+        staged.retain(|_, upload| upload.expires_at > now);
+        let held: usize = staged.values().map(|upload| upload.bytes.len()).sum();
+        if held.saturating_add(bytes.len()) > self.max_stored_bytes {
+            return Err(FileError::MemoryFull(self.max_stored_bytes));
+        }
+        staged.insert(
             ticket.staged_id,
             Staged {
                 bytes: bytes.to_vec(),
-                expires_at: Instant::now() + self.ttl,
+                expires_at: now + self.ttl,
             },
         );
         Ok(())
@@ -617,6 +633,32 @@ mod tests {
             plane.take_secret(&authorized.file.uri),
             Err(FileError::Unavailable)
         ));
+    }
+
+    #[test]
+    fn unused_uploads_share_one_memory_total() {
+        let plane = FilePlane::with_package_staging(
+            "https://gitea.example",
+            Duration::from_mins(1),
+            8,
+            None,
+        )
+        .unwrap();
+        let upload = |value: &[u8]| {
+            let authorized = plane
+                .authorize_upload(AuthorizeUploadParams::default())
+                .unwrap();
+            let id = authorized.upload.url.rsplit('/').next().unwrap();
+            let credential = &authorized.upload.headers[TRANSFER_CREDENTIAL_HEADER];
+            plane
+                .receive(id, credential, value)
+                .map(|()| authorized.file.uri)
+        };
+        let first = upload(b"12345").unwrap();
+        let error = upload(b"6789").expect_err("nine bytes do not fit in eight");
+        assert!(error.to_string().contains("GITEA_MCP_MAX_STORED_BYTES"));
+        plane.take_secret(&first).unwrap();
+        upload(b"6789").expect("using an upload frees its memory");
     }
 
     #[test]
