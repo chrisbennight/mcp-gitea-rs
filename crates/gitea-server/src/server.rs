@@ -330,12 +330,13 @@ async fn send_download(
     else {
         return file_refusal(StatusCode::FORBIDDEN, "gitea_file_unauthorized");
     };
-    let Ok(permit) = state.body_slots.clone().acquire_owned().await else {
-        return file_refusal(StatusCode::SERVICE_UNAVAILABLE, "gitea_file_busy");
-    };
+    // Check the credential first, so that only valid downloads wait for a slot.
     let resource = match state.files.read_download(&id, credential) {
         Ok(resource) => resource,
         Err(error) => return file_refusal(StatusCode::FORBIDDEN, error.code()),
+    };
+    let Ok(permit) = state.body_slots.clone().acquire_owned().await else {
+        return file_refusal(StatusCode::SERVICE_UNAVAILABLE, "gitea_file_busy");
     };
     let length = resource.body.len();
     let media_type = axum::http::HeaderValue::from_str(&resource.content_type)

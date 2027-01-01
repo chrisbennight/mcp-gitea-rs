@@ -213,6 +213,8 @@ fn escape(text: &str) -> String {
             _ => shown.extend(character.escape_unicode()),
         }
     }
+    // Held requests are counted by length, so keep no spare capacity.
+    shown.shrink_to_fit();
     shown
 }
 
