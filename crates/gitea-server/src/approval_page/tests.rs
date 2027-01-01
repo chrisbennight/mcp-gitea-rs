@@ -157,8 +157,7 @@ fn payload(result: &rmcp::model::CallToolResult) -> Value {
 async fn pending_request(service: &Arc<ApprovalService>) -> (String, String) {
     let result = mcp(service).invoke_tool(repo_delete(None)).await.unwrap();
     let payload = payload(&result);
-    let url = Url::parse(payload["approval"]["approvalUrl"].as_str().unwrap()).unwrap();
-    let id = url.query_pairs().next().unwrap().1.to_string();
+    let id = service.store().views()[0].request_id.clone();
     (
         id,
         payload["approval"]["approvalToken"]
@@ -189,8 +188,8 @@ async fn approver_sees_requests_and_approval_admits_the_retry() {
     assert_eq!(body["requests"][0]["requestId"], id);
     assert_eq!(body["requests"][0]["tool"], "api_destroy");
     assert_eq!(
-        body["requests"][0]["summary"][0]["value"],
-        "Delete a repository"
+        body["requests"][0]["heading"],
+        json!({"label": "Delete a repository", "value": "acme/demo"})
     );
     assert!(!body.to_string().contains(&token));
 
@@ -232,6 +231,33 @@ async fn deny_is_recorded_and_blocks_the_retry() {
         .await
         .unwrap();
     assert_eq!(payload(&result)["approval"]["reason"], "denied");
+}
+
+#[tokio::test]
+async fn a_period_can_be_approved_and_revoked_on_the_page() {
+    let (service, router) = site();
+    let (id, token) = pending_request(&service).await;
+    let (_, _, body) = send(&router, Call::get("/approval/api")).await;
+    assert_eq!(body["maxDurationSeconds"], 86_400);
+    let csrf = body["csrf"].as_str().unwrap();
+    let decide = |body: Value| Call {
+        body: Some(body),
+        ..Call::decide(&id, csrf, "approve")
+    };
+    let timed = |seconds: u64| decide(json!({"decision": "timed", "durationSeconds": seconds}));
+    let (status, _, _) = send(&router, timed(86_401)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _, body) = send(&router, timed(1800)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["mode"], "timed");
+    assert_eq!(body["remainingSeconds"], 1800);
+    let (status, _, body) = send(&router, decide(json!({"decision": "revoke"}))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let result = mcp(&service)
+        .invoke_tool(repo_delete(Some(&token)))
+        .await
+        .unwrap();
+    assert_eq!(payload(&result)["approval"]["reason"], "revoked");
 }
 
 #[tokio::test]
@@ -357,7 +383,7 @@ async fn page_assets_are_served_with_a_strict_policy() {
         (
             "/approval/app.js",
             "text/javascript; charset=utf-8",
-            "request.requestId === selected",
+            "Approve for duration",
         ),
         // Without this a browser collapses repeated spaces in a value.
         (

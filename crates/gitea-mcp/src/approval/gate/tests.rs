@@ -14,7 +14,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use url::Url;
 
 use super::conditional_reason;
-use crate::approval::{ApprovalLimits, ApprovalService, Decision};
+use crate::approval::{ApprovalLimits, ApprovalService, ApprovalToken, Decision};
 use crate::{ACCESS_TOKEN_REVOKE_TOOL, GiteaMcp, ResourceOwner, lanes};
 
 /// A fake Gitea that answers every request and records its request line.
@@ -116,13 +116,13 @@ fn refusal(result: &CallToolResult) -> Value {
 }
 
 /// The approval token and public request ID from an approval request.
-fn approval_request(result: &CallToolResult) -> (String, String) {
+fn approval_request(approval: &ApprovalService, result: &CallToolResult) -> (String, String) {
     let payload = refusal(result);
     assert_eq!(payload["error"]["code"], "approval_required", "{payload}");
     assert_eq!(payload["approval"]["reason"], "required", "{payload}");
     let token = payload["approval"]["approvalToken"].as_str().unwrap();
-    let url = Url::parse(payload["approval"]["approvalUrl"].as_str().unwrap()).unwrap();
-    let id = url.query_pairs().next().unwrap().1.to_string();
+    let digest = ApprovalToken::parse(token).unwrap().digest();
+    let id = approval.store().lock().0[&digest].request_id.clone();
     (token.to_owned(), id)
 }
 
@@ -215,7 +215,7 @@ async fn every_gated_call_is_refused_without_approval_and_sends_nothing() {
             .invoke_tool(lane_call(operation_id, arguments, None))
             .await
             .expect("tool result");
-        approval_request(&result);
+        approval_request(&approval, &result);
         let meta = result.meta.expect("identity metadata");
         assert_eq!(meta.0["org.cacahuate/operationId"], json!(operation_id));
         assert_eq!(meta.0[crate::OUTCOME_META]["outcome"], "not_sent");
@@ -224,7 +224,7 @@ async fn every_gated_call_is_refused_without_approval_and_sends_nothing() {
         .invoke_tool(revoke_call(7, None))
         .await
         .expect("tool result");
-    approval_request(&result);
+    approval_request(&approval, &result);
     assert!(fake.requests().is_empty(), "{:?}", fake.requests());
     assert_eq!(approval.store().views().len(), calls.len() + 1);
 }
@@ -259,6 +259,7 @@ async fn an_approved_call_runs_once_and_cannot_be_replayed() {
     let mcp = server(&fake, Some(Arc::clone(&approval)));
     let arguments = json!({"owner": "acme", "repo": "demo"});
     let (token, id) = approval_request(
+        &approval,
         &mcp.invoke_tool(lane_call("repoDelete", &arguments, None))
             .await
             .unwrap(),
@@ -306,7 +307,7 @@ async fn a_conditional_call_runs_once_after_approval() {
         .invoke_tool(lane_call("repoEdit", &arguments, None))
         .await
         .unwrap();
-    let (token, id) = approval_request(&result);
+    let (token, id) = approval_request(&approval, &result);
     let summary = &approval.store().views()[0].summary;
     assert!(
         summary
@@ -336,6 +337,7 @@ async fn mismatched_denied_and_other_callers_approvals_are_refused() {
         .unwrap();
     let arguments = json!({"org": "acme"});
     let (token, id) = approval_request(
+        &approval,
         &alice
             .invoke_tool(lane_call("orgDelete", &arguments, None))
             .await
@@ -368,6 +370,7 @@ async fn mismatched_denied_and_other_callers_approvals_are_refused() {
     assert_eq!(fake.requests(), ["DELETE /api/v1/orgs/acme HTTP/1.1"]);
 
     let (token, id) = approval_request(
+        &approval,
         &alice
             .invoke_tool(lane_call("orgDelete", &arguments, None))
             .await
@@ -455,7 +458,10 @@ async fn the_token_tool_revokes_once_after_approval() {
     let fake = FakeGitea::start().await;
     let approval = service();
     let mcp = server(&fake, Some(Arc::clone(&approval)));
-    let (token, id) = approval_request(&mcp.invoke_tool(revoke_call(7, None)).await.unwrap());
+    let (token, id) = approval_request(
+        &approval,
+        &mcp.invoke_tool(revoke_call(7, None)).await.unwrap(),
+    );
     // Approval for one token does not revoke another.
     approval
         .store()
@@ -472,6 +478,34 @@ async fn the_token_tool_revokes_once_after_approval() {
     let replay = refusal(&mcp.invoke_tool(revoke_call(7, Some(&token))).await.unwrap());
     assert_eq!(replay["approval"]["reason"], "consumed");
     assert_eq!(fake.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn an_approval_for_a_period_covers_other_tools_until_it_is_revoked() {
+    let fake = FakeGitea::start().await;
+    let approval = service();
+    let mcp = server(&fake, Some(Arc::clone(&approval)));
+    let repo = json!({"owner": "acme", "repo": "demo"});
+    let asked = mcp
+        .invoke_tool(lane_call("repoDelete", &repo, None))
+        .await
+        .unwrap();
+    let (token, id) = approval_request(&approval, &asked);
+    let period = Decision::ApproveFor(Duration::from_hours(1));
+    approval.store().decide(&id, "alice", period).unwrap();
+    for call in [
+        lane_call("repoDelete", &repo, Some(&token)),
+        lane_call("orgDelete", &json!({"org": "acme"}), Some(&token)),
+        revoke_call(7, Some(&token)),
+    ] {
+        let result = mcp.invoke_tool(call).await.unwrap();
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+    }
+    assert_eq!(fake.requests().len(), 3);
+    approval.store().revoke(&id).unwrap();
+    let refused = mcp.invoke_tool(revoke_call(8, Some(&token))).await.unwrap();
+    assert_eq!(refusal(&refused)["approval"]["reason"], "revoked");
+    assert_eq!(fake.requests().len(), 3);
 }
 
 #[tokio::test]
@@ -508,6 +542,84 @@ async fn the_page_summary_says_what_happens_and_hides_credentials() {
     // The refusal does not echo arguments either.
     assert!(!format!("{result:?}").contains(password));
     assert!(fake.requests().is_empty());
+}
+
+#[tokio::test]
+async fn the_heading_says_what_is_done_and_to_what() {
+    let fake = FakeGitea::start().await;
+    for (call, action, target) in [
+        (
+            lane_call(
+                "repoDelete",
+                &json!({"owner": "acme", "repo": "demo"}),
+                None,
+            ),
+            "Delete a repository",
+            "acme/demo",
+        ),
+        (
+            lane_call("orgDelete", &json!({"org": "acme"}), None),
+            "Delete an organization",
+            "acme",
+        ),
+        (
+            lane_call(
+                "approveWorkflowRun",
+                &json!({"owner": "acme", "repo": "demo", "run": 1}),
+                None,
+            ),
+            "Approve a workflow run that requires approval",
+            "acme/demo, run 1",
+        ),
+        (
+            lane_call(
+                "repoTransfer",
+                &json!({"owner": "acme", "repo": "demo", "body": {"new_owner": "bob"}}),
+                None,
+            ),
+            "Transfer a repo ownership",
+            "acme/demo, new owner bob",
+        ),
+        (
+            lane_call(
+                "repoDeleteBranchProtection",
+                &json!({"owner": "acme", "repo": "demo", "name": "release, v*"}),
+                None,
+            ),
+            "Delete a specific branch protection for the repository",
+            r#"acme/demo, name "release, v*""#,
+        ),
+        (
+            lane_call(
+                "repoEdit",
+                &json!({"owner": "acme", "repo": "demo", "body": {"private": false}}),
+                None,
+            ),
+            "Edit repository and make it public",
+            "acme/demo",
+        ),
+        (
+            lane_call("deleteCurrentToken", &json!({}), None),
+            "Delete the currently authenticated token",
+            "",
+        ),
+        (
+            revoke_call(7, None),
+            "Revoke one access token of the token-administration account",
+            "id 7",
+        ),
+        (
+            bootstrap_call("adopt", false, None),
+            "Set up a repository, adopting it if it already exists",
+            "acme/demo",
+        ),
+    ] {
+        let approval = service();
+        let mcp = server(&fake, Some(Arc::clone(&approval)));
+        mcp.invoke_tool(call).await.unwrap();
+        let heading = &approval.store().views()[0].heading;
+        assert_eq!((&*heading.label, &*heading.value), (action, target));
+    }
 }
 
 #[test]
@@ -547,6 +659,7 @@ async fn bootstrap_that_may_make_an_existing_repository_public_needs_approval_fi
     let approval = service();
     let mcp = server(&fake, Some(Arc::clone(&approval)));
     let (token, id) = approval_request(
+        &approval,
         &mcp.invoke_tool(bootstrap_call("adopt", false, None))
             .await
             .unwrap(),
@@ -633,7 +746,7 @@ async fn the_bootstrap_page_summary_hides_secret_values() {
         "actions_secrets".to_string(),
         json!([{"name": "DEPLOY", "data": value}]),
     );
-    approval_request(&mcp.invoke_tool(call).await.unwrap());
+    approval_request(&approval, &mcp.invoke_tool(call).await.unwrap());
     let summary = &approval.store().views()[0].summary;
     assert!(
         summary
@@ -697,7 +810,7 @@ async fn a_refusal_carrying_an_approval_token_is_marked_sensitive() {
         .unwrap();
     let revoke = mcp.invoke_tool(revoke_call(7, None)).await.unwrap();
     for result in [&lane, &revoke] {
-        approval_request(result);
+        approval_request(&approval, result);
         let meta = result.meta.as_ref().expect("metadata");
         assert_eq!(meta.0[crate::SENSITIVE_RESULT_META], true, "{meta:?}");
     }
@@ -706,12 +819,12 @@ async fn a_refusal_carrying_an_approval_token_is_marked_sensitive() {
         "not_sent"
     );
     // A refusal without a token is not marked.
-    let (_, id) = approval_request(&lane);
+    let (_, id) = approval_request(&approval, &lane);
     approval
         .store()
         .decide(&id, "alice", Decision::Deny)
         .unwrap();
-    let (token, _) = approval_request(&lane);
+    let (token, _) = approval_request(&approval, &lane);
     let denied = mcp
         .invoke_tool(lane_call("repoDelete", &arguments, Some(&token)))
         .await
@@ -740,7 +853,7 @@ async fn the_page_summary_hides_mirror_credentials() {
         .invoke_tool(lane_call("repoEdit", &arguments, None))
         .await
         .unwrap();
-    approval_request(&result);
+    approval_request(&approval, &result);
     let shown = serde_json::to_string(&approval.store().views()).unwrap();
     assert!(!shown.contains(password), "{shown}");
     assert!(!shown.contains(token), "{shown}");
@@ -756,6 +869,7 @@ async fn a_pending_token_sent_with_another_call_is_a_mismatch() {
     let mcp = server(&fake, Some(Arc::clone(&approval)));
     let arguments = json!({"org": "acme"});
     let (token, _) = approval_request(
+        &approval,
         &mcp.invoke_tool(lane_call("orgDelete", &arguments, None))
             .await
             .unwrap(),
@@ -826,7 +940,7 @@ async fn the_page_summary_hides_credential_named_hook_settings() {
         .invoke_tool(lane_call("adminCreateHook", &arguments, None))
         .await
         .unwrap();
-    approval_request(&result);
+    approval_request(&approval, &result);
     let views = approval.store().views();
     let shown = serde_json::to_string(&views).unwrap();
     assert!(!shown.contains(bot_token), "{shown}");

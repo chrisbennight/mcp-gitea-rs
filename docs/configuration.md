@@ -42,7 +42,7 @@ provider. No particular secret manager or gateway is required.
 | `GITEA_MCP_APPROVAL_APPROVER_USERS` | Required when enabled: comma-separated Authentik usernames (printable ASCII) allowed to decide |
 | `GITEA_MCP_APPROVAL_DENIED_USERS` | Comma-separated usernames refused even if listed as approvers; default empty |
 | `GITEA_MCP_APPROVAL_PENDING_TTL_SECONDS` | Time to decide a request; default 900, allowed 1–86400 |
-| `GITEA_MCP_APPROVAL_ONCE_TTL_SECONDS` | Time to use an approval; default 300, allowed 1–3600 |
+| `GITEA_MCP_APPROVAL_ONCE_TTL_SECONDS` | Time to use a single approval; default 300, allowed 1–3600 |
 | `GITEA_MCP_LOG_LEVEL` | Verbosity filter for reviewed service diagnostics, default `info`; dependency payload events remain disabled |
 
 The ingress bearer variable retains its historical `GATEWAY` name for

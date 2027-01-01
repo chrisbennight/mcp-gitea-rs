@@ -16,10 +16,11 @@
 
 ## Human approval
 
-A few Gitea calls can cause severe damage that is hard to undo. Each such call
-needs a named person to approve that exact call on an approval page this server
-serves. The approval follows the same contract as authentik-mcp-rs, so agents
-see one convention across servers.
+A few Gitea calls can cause severe, hard-to-undo damage. Each of these calls
+requires a named person's approval on an approval page served by this server.
+The person can approve that exact call once, approve for a period, or deny it.
+The approval follows the same contract as authentik-mcp-rs, so agents see one
+convention across servers.
 
 ### Which calls are gated
 
@@ -70,83 +71,96 @@ server sends nothing to Gitea, records a pending request, and returns
     "code": "approval_required",
     "category": "approvalRequired",
     "tool": "api_destroy",
-    "message": "human approval is required and nothing was sent to Gitea. ..."
+    "message": "human approval is required, and nothing was sent to Gitea. ..."
   },
   "approval": {
     "reason": "required",
-    "approvalUrl": "https://approvals.example.test/approval?request=<public request ID>",
+    "approvalUrl": "https://approvals.example.test/approval",
     "approvalToken": "<opaque token for the calling host to keep>",
-    "session": { "state": "pending", "remainingSeconds": 900 }
+    "session": { "state": "pending", "mode": null, "remainingSeconds": 900 }
   }
 }
 ```
 
 The result metadata also reports `outcome: not_sent` and, for an API tool, the
-operation's identity. A refusal that carries `approvalToken` is marked
-`org.cacahuate/sensitiveResult: true`, because the token is a credential. Show the link to an approver and keep the token; the link
-carries only a public request ID, never the token. After approval, call again
-with the same arguments and `approval_token`. The API tools other than
-`api_read`, `access_token_revoke`, and `repository_bootstrap` accept
-`approval_token`; a call that does not need approval refuses it.
+operation's identity. Because the token is a credential, any refusal containing
+`approvalToken` is marked `org.cacahuate/sensitiveResult: true`. Ask an approver
+to open the page, and keep the token. `approvalUrl` is always the address of the
+whole page, never a single request. After approval, repeat the call with the
+same arguments and `approval_token`. Both `access_token_revoke` and
+`repository_bootstrap` accept `approval_token`, as does every API tool except
+`api_read`. These tools reject `approval_token` on calls that do not need
+approval.
 
-An approval is bound to the tool, the operation and its arguments (object key
-order does not matter, and an operation's name and upstream ID are the same
-operation), and the caller identity the transport verified (a gateway identity
-assertion or an Authentik token). With the shared bearer alone, every holder of
-the bearer is the same caller. The approval admits one attempt and is used up
-before the request is sent, so it is spent even if the attempt fails or its
-outcome is unknown. An unknown outcome is reported, never retried, and a new
-attempt needs a new approval. Approving never starts the work by itself.
+"Approve once" is bound to the tool, the operation and its arguments (object key
+order does not matter, and an operation's name and upstream ID count as the same
+operation), and the caller identity verified by the transport (a gateway
+identity assertion or an Authentik token). With the shared bearer alone, every
+holder of the bearer is treated as the same caller. The approval allows one
+attempt and is consumed before the request is sent, so it is spent even if the
+attempt fails or its outcome is unknown. An unknown outcome is reported and
+never retried; any new attempt requires a new approval. Approving a request
+never starts the work on its own.
+
+"Approve for duration" is bound only to the caller. Until the period ends, the
+same token allows every call by that caller on this server that needs approval,
+with any arguments and any number of times, including deleting repositories. The
+approver chooses the duration, from 1 second to 24 hours, and using the approval
+does not extend it. Any approver can revoke an active approval on the page.
+Revoking takes effect on the next call; it does not stop a call that is already
+running.
 
 Refused retries return the same error code with one of these `approval.reason`
 values, and send nothing:
 
 | Reason | Meaning |
 | --- | --- |
-| `pending` | No decision yet; the link and token are returned again |
+| `pending` | No decision yet; the page address and token are returned again |
 | `denied` | An approver denied the request |
-| `expired` | The request was not decided, or the approval was not used, in time |
+| `expired` | The request was not decided in time, the approval was not used in time, or the approved period ended |
 | `consumed` | The single attempt was already admitted |
-| `requestMismatch` | The token belongs to another tool, other arguments, or another caller; it is not used up, and no link is returned |
+| `revoked` | A person revoked the approval |
+| `requestMismatch` | The token belongs to another caller or, unless a period was approved, to another tool or different arguments; the token is not consumed, and no page address is returned |
 | `unknownSession` | The token is malformed, unknown, or was dropped after expiry or a restart. A token that is not 43 characters long is refused earlier, as an invalid argument |
 | `capacity` | Too many requests, or too much text in them, are being held; try again later |
 
 For every reason except `pending`, call again without `approval_token` to start
 over. A request waits `GITEA_MCP_APPROVAL_PENDING_TTL_SECONDS` (default 900) for
-a decision, and an approval must be used within
+a decision, and a single approval must be used within
 `GITEA_MCP_APPROVAL_ONCE_TTL_SECONDS` (default 300). Finished requests are kept
-for one more pending window so a retry can report why it was refused. State is
-in memory in one process and holds at most 256 requests and 4 MiB of shown
-text; a restart drops every pending and approved request. There is no approval
-for a duration or a scope.
+for one additional pending window so a retry can report why it was refused.
+State is kept in memory within one process and holds at most 256 requests and
+4 MiB of displayed text; a restart drops all pending and approved requests.
 
 If human approval is not enabled, every gated call returns
 `approval_unavailable` and sends nothing. This server has no stdio transport.
 
 ### What the approver sees
 
-The page shows the operation's summary, why approval is needed for a
-conditional call, the operation ID with its HTTP method and path, who asked,
-and every argument, with objects shown field by field. `deleteCurrentToken`
-carries a warning that the server stops working until it gets a new token.
-Arguments named like credentials (`password`, `secret`, `token`,
-`authorization_header`, `mirror_password`, `mirror_token` and similar), and
-text settings whose names contain `password`, `secret`, `token`, `credential`,
-`authorization` or `private_key` (such as a webhook's `bot_token`), are shown
-only as present with their length; the approval still binds their exact value. Anything other than
-printable ASCII is shown as `\u{code}`, as is a space at either end, and a
-backslash is shown twice, so hidden or look-alike characters stay visible. A
-request is limited to 64 lines, 64 bytes per label, 2,048 bytes per value, and
-131,072 bytes in all. A call over a limit returns `approval_not_showable`,
-creates no request, and sends nothing.
+The page shows each request's action and target at the top. Below that, it shows
+the tool, why approval is needed for a conditional call, the operation ID with
+its HTTP method and path, who made the request, and every argument, with objects
+shown field by field. `deleteCurrentToken` carries a warning that the server
+stops working until it gets a new token. Arguments named like credentials
+(`password`, `secret`, `token`, `authorization_header`, `mirror_password`,
+`mirror_token` and similar), and text settings whose names contain `password`,
+`secret`, `token`, `credential`, `authorization` or `private_key` (such as a
+webhook's `bot_token`), are shown only as present with their length; the
+approval still binds their exact value. Anything other than printable ASCII is
+shown as `\u{code}`, as is a space at either end, and a backslash is shown
+twice, so hidden or look-alike characters stay visible. A request is limited to
+64 lines, 64 bytes per label, 2,048 bytes per value, and 131,072 bytes in all. A
+call over a limit returns `approval_not_showable`, creates no request, and sends
+nothing.
 
 ### The approval page
 
-The page is served by the same process at `/approval`, with its data at
-`GET /approval/api` and decisions at
-`POST /approval/api/requests/{request ID}` with body `{"decision": "approve"}`
-or `{"decision": "deny"}`. Put the public approval host behind a sign-in proxy
-(for example Traefik with Authentik forward authentication) that:
+The same process serves the approval page at `/approval`, its data at
+`GET /approval/api`, and decisions at `POST /approval/api/requests/{request ID}`
+with a body of `{"decision": "approve"}`,
+`{"decision": "timed", "durationSeconds": 1800}`, `{"decision": "deny"}`, or
+`{"decision": "revoke"}`. Place the public approval host behind a sign-in proxy
+(for example, Traefik with Authentik forward authentication) that:
 
 1. protects `/approval` and everything under it, for people only;
 2. removes any client-supplied `Authorization` and `X-Authentik-Username`

@@ -122,8 +122,8 @@ async fn start_server(
     (child, address, capture)
 }
 
-/// Approve one request on the page as the proxy would forward it.
-async fn approve_on_page(client: &Client, address: &str, request_id: &str) {
+/// Approve the first request on the page as the proxy would forward it.
+async fn approve_on_page(client: &Client, address: &str) {
     // The page trusts the loopback proxy address by default, which the
     // server can only see when it records each connection's peer.
     let page = format!("http://{address}/approval/api");
@@ -138,7 +138,7 @@ async fn approve_on_page(client: &Client, address: &str, request_id: &str) {
         .json()
         .await
         .unwrap();
-    assert_eq!(snapshot["requests"][0]["requestId"], json!(request_id));
+    let request_id = snapshot["requests"][0]["requestId"].as_str().unwrap();
     let decided = client
         .post(format!(
             "http://{address}/approval/api/requests/{request_id}"
@@ -198,13 +198,13 @@ async fn an_approved_call_is_sent_once_and_approval_secrets_stay_out_of_logs() {
         .as_str()
         .unwrap()
         .to_owned();
-    let link = first["approval"]["approvalUrl"].as_str().unwrap();
-    assert!(link.starts_with("http://localhost/approval?request="));
-    assert!(!link.contains(&token));
-    let request_id = link.rsplit('=').next().unwrap().to_owned();
+    assert_eq!(
+        first["approval"]["approvalUrl"],
+        "http://localhost/approval"
+    );
     assert_eq!(deletes.load(Ordering::SeqCst), 0);
 
-    approve_on_page(&client, &address, &request_id).await;
+    approve_on_page(&client, &address).await;
 
     let (_, approved) = rpc(&client, &endpoint, session, repo_delete(3, Some(&token))).await;
     assert_ne!(approved["result"]["isError"], true, "{approved}");

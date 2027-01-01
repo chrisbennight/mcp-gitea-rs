@@ -47,6 +47,10 @@ fn service(clock: &TestClock) -> ApprovalService {
     )
 }
 
+fn heading() -> SummaryLine {
+    SummaryLine::new("", "")
+}
+
 fn binding() -> Value {
     json!({"owner": "alice", "repo": "demo"})
 }
@@ -58,7 +62,12 @@ fn payload(result: &CallToolResult) -> Value {
 }
 
 fn request(service: &ApprovalService) -> (String, String) {
-    let result = service.request(TOOL, &binding(), vec![SummaryLine::new("repo", "demo")]);
+    let result = service.request(
+        TOOL,
+        &binding(),
+        &heading(),
+        vec![SummaryLine::new("repo", "demo")],
+    );
     let payload = payload(&result);
     assert_eq!(payload["error"]["code"], "approval_required");
     assert_eq!(payload["error"]["category"], "approvalRequired");
@@ -75,20 +84,18 @@ fn request(service: &ApprovalService) -> (String, String) {
         .as_str()
         .unwrap()
         .to_owned();
-    let url = payload["approval"]["approvalUrl"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    (token, url)
+    assert_eq!(
+        payload["approval"]["approvalUrl"],
+        "https://approval.example.test/approval"
+    );
+    let id = request_id(service, &token);
+    (token, id)
 }
 
-fn request_id(url: &str) -> String {
-    let url = Url::parse(url).unwrap();
-    assert_eq!(url.path(), "/approval");
-    let pairs: Vec<_> = url.query_pairs().collect();
-    assert_eq!(pairs.len(), 1);
-    assert_eq!(pairs[0].0, "request");
-    pairs[0].1.to_string()
+/// The public ID of the request that `token` belongs to.
+fn request_id(service: &ApprovalService, token: &str) -> String {
+    let digest = ApprovalToken::parse(token).unwrap().digest();
+    service.store().lock().0[&digest].request_id.clone()
 }
 
 #[allow(clippy::needless_pass_by_value)]
@@ -97,18 +104,6 @@ fn refusal_reason(result: Box<CallToolResult>) -> String {
         .as_str()
         .unwrap()
         .to_owned()
-}
-
-#[test]
-fn approval_link_carries_only_the_public_request_id() {
-    let clock = TestClock::new();
-    let service = service(&clock);
-    let (token, url) = request(&service);
-    assert!(!url.contains(&token));
-    assert_eq!(ApprovalToken::parse(&token).unwrap().expose(), token);
-    let id = request_id(&url);
-    assert_ne!(id, token);
-    assert_eq!(service.store().views()[0].request_id, id);
 }
 
 #[test]
@@ -125,14 +120,13 @@ fn unknown_or_malformed_tokens_are_refused_without_a_new_request() {
 }
 
 #[test]
-fn pending_retry_is_refused_and_returns_the_same_link_and_token() {
+fn pending_retry_is_refused_and_returns_the_same_token() {
     let clock = TestClock::new();
     let service = service(&clock);
-    let (token, url) = request(&service);
+    let (token, _) = request(&service);
     let refusal = service.admit(TOOL, &binding(), &token).unwrap_err();
     let payload = payload(&refusal);
     assert_eq!(payload["approval"]["reason"], "pending");
-    assert_eq!(payload["approval"]["approvalUrl"], url);
     assert_eq!(payload["approval"]["approvalToken"], token);
     assert_eq!(service.store().views().len(), 1);
 }
@@ -141,10 +135,10 @@ fn pending_retry_is_refused_and_returns_the_same_link_and_token() {
 fn approval_admits_exactly_one_attempt() {
     let clock = TestClock::new();
     let service = service(&clock);
-    let (token, url) = request(&service);
+    let (token, id) = request(&service);
     let view = service
         .store()
-        .decide(&request_id(&url), "alice", Decision::Approve)
+        .decide(&id, "alice", Decision::Approve)
         .unwrap();
     assert_eq!(view.state, ApprovalState::Approved);
     assert_eq!(view.remaining_seconds, 300);
@@ -179,10 +173,10 @@ fn remaining_time_rounds_partial_seconds_up() {
 fn changed_arguments_or_tool_are_refused_without_consuming() {
     let clock = TestClock::new();
     let service = service(&clock);
-    let (token, url) = request(&service);
+    let (token, id) = request(&service);
     service
         .store()
-        .decide(&request_id(&url), "alice", Decision::Approve)
+        .decide(&id, "alice", Decision::Approve)
         .unwrap();
     let changed = json!({"owner": "alice", "repo": "other"});
     assert_eq!(
@@ -200,8 +194,7 @@ fn changed_arguments_or_tool_are_refused_without_consuming() {
 fn denied_requests_cannot_be_used_or_decided_again() {
     let clock = TestClock::new();
     let service = service(&clock);
-    let (token, url) = request(&service);
-    let id = request_id(&url);
+    let (token, id) = request(&service);
     let view = service
         .store()
         .decide(&id, "alice", Decision::Deny)
@@ -222,16 +215,14 @@ fn denied_requests_cannot_be_used_or_decided_again() {
 fn pending_requests_expire_and_cannot_then_be_approved() {
     let clock = TestClock::new();
     let service = service(&clock);
-    let (token, url) = request(&service);
+    let (token, id) = request(&service);
     clock.advance(Duration::from_mins(15));
     assert_eq!(
         refusal_reason(service.admit(TOOL, &binding(), &token).unwrap_err()),
         "expired"
     );
     assert!(matches!(
-        service
-            .store()
-            .decide(&request_id(&url), "alice", Decision::Approve),
+        service.store().decide(&id, "alice", Decision::Approve),
         Err(ApprovalError::AlreadyDecided)
     ));
 }
@@ -240,17 +231,17 @@ fn pending_requests_expire_and_cannot_then_be_approved() {
 fn approvals_must_be_used_within_the_once_window() {
     let clock = TestClock::new();
     let service = service(&clock);
-    let (token, url) = request(&service);
+    let (token, id) = request(&service);
     clock.advance(Duration::from_secs(899));
     service
         .store()
-        .decide(&request_id(&url), "alice", Decision::Approve)
+        .decide(&id, "alice", Decision::Approve)
         .unwrap();
     clock.advance(Duration::from_secs(299));
-    let (second_token, second_url) = request(&service);
+    let (second_token, second_id) = request(&service);
     service
         .store()
-        .decide(&request_id(&second_url), "alice", Decision::Approve)
+        .decide(&second_id, "alice", Decision::Approve)
         .unwrap();
     clock.advance(Duration::from_secs(1));
     assert_eq!(
@@ -276,10 +267,10 @@ fn finished_requests_are_dropped_after_the_retention_window() {
 fn used_approvals_are_kept_only_for_the_retention_window() {
     let clock = TestClock::new();
     let service = service(&clock);
-    let (token, url) = request(&service);
+    let (token, id) = request(&service);
     service
         .store()
-        .decide(&request_id(&url), "alice", Decision::Approve)
+        .decide(&id, "alice", Decision::Approve)
         .unwrap();
     service.admit(TOOL, &binding(), &token).unwrap();
     clock.advance(Duration::from_secs(899));
@@ -299,7 +290,7 @@ fn capacity_is_bounded_and_refuses_new_requests() {
     for _ in 0..MAX_SESSIONS {
         request(&service);
     }
-    let result = service.request(TOOL, &binding(), Vec::new());
+    let result = service.request(TOOL, &binding(), &heading(), Vec::new());
     let payload = payload(&result);
     assert_eq!(payload["approval"]["reason"], "capacity");
     assert!(payload["approval"].get("approvalToken").is_none());
@@ -321,14 +312,17 @@ fn decisions_for_unknown_requests_are_refused() {
 /// Request approval for `lines`: what the page would show, or the refusal.
 fn show(service: &ApprovalService, lines: Vec<SummaryLine>) -> Result<Vec<SummaryLine>, Value> {
     let before = service.store().views().len();
-    let payload = payload(&service.request(TOOL, &binding(), lines));
+    let payload = payload(&service.request(TOOL, &binding(), &heading(), lines));
     if payload["error"]["code"] != "approval_required"
         || payload["approval"]["reason"] != "required"
     {
         assert_eq!(service.store().views().len(), before, "{payload}");
         return Err(payload);
     }
-    let id = request_id(payload["approval"]["approvalUrl"].as_str().unwrap());
+    let id = request_id(
+        service,
+        payload["approval"]["approvalToken"].as_str().unwrap(),
+    );
     let views = service.store().views();
     Ok(views
         .into_iter()
@@ -450,10 +444,10 @@ fn unusual_characters_are_shown_as_escapes_that_text_cannot_imitate() {
 fn a_restart_drops_approved_requests() {
     let clock = TestClock::new();
     let before = service(&clock);
-    let (token, url) = request(&before);
+    let (token, id) = request(&before);
     before
         .store()
-        .decide(&request_id(&url), "alice", Decision::Approve)
+        .decide(&id, "alice", Decision::Approve)
         .unwrap();
     let after = service(&clock);
     assert_eq!(
@@ -467,8 +461,7 @@ fn approval_events_are_logged_without_the_token() {
     let logs = crate::tests::process_logs();
     let clock = TestClock::new();
     let service = service(&clock);
-    let (token, url) = request(&service);
-    let id = request_id(&url);
+    let (token, id) = request(&service);
     service
         .store()
         .decide(&id, "alice", Decision::Approve)
@@ -501,4 +494,76 @@ fn unavailable_approval_refuses_the_gated_tool() {
     let payload = payload(&approval_unavailable(TOOL));
     assert_eq!(payload["error"]["code"], "approval_unavailable");
     assert_eq!(payload["error"]["tool"], TOOL);
+}
+
+/// Approve a request by alice for `period`; returns the token and request ID.
+fn timed_approval(service: &ApprovalService, period: Duration) -> (String, String) {
+    let first = json!({"call": {"repo": "demo"}, "caller": "alice"});
+    let asked = payload(&service.request(TOOL, &first, &heading(), Vec::new()));
+    let token = asked["approval"]["approvalToken"].as_str().unwrap();
+    let id = request_id(service, token);
+    let view = service
+        .store()
+        .decide(&id, "carol", Decision::ApproveFor(period))
+        .unwrap();
+    assert_eq!(view.mode, Some(ApprovalMode::Timed));
+    (token.to_owned(), id)
+}
+
+/// A call with other arguments than the approved one.
+fn other_call(caller: &str) -> Value {
+    json!({"call": {"repo": "other"}, "caller": caller})
+}
+
+#[test]
+fn a_timed_approval_covers_any_call_by_the_same_caller_until_it_ends() {
+    let clock = TestClock::new();
+    let service = service(&clock);
+    let (token, _) = timed_approval(&service, Duration::from_hours(1));
+    for tool in [TOOL, "other_tool", TOOL] {
+        service.admit(tool, &other_call("alice"), &token).unwrap();
+    }
+    assert_eq!(
+        refusal_reason(service.admit(TOOL, &other_call("bob"), &token).unwrap_err()),
+        "requestMismatch"
+    );
+    // Use does not extend it.
+    clock.advance(Duration::from_secs(3599));
+    service.admit(TOOL, &other_call("alice"), &token).unwrap();
+    clock.advance(Duration::from_secs(1));
+    let refusal = service
+        .admit(TOOL, &other_call("alice"), &token)
+        .unwrap_err();
+    assert_eq!(refusal_reason(refusal), "expired");
+}
+
+#[test]
+fn revoking_refuses_the_next_call() {
+    let clock = TestClock::new();
+    let service = service(&clock);
+    let (token, id) = timed_approval(&service, Duration::from_hours(1));
+    service.admit(TOOL, &other_call("alice"), &token).unwrap();
+    let store = service.store();
+    assert_eq!(store.revoke(&id).unwrap().state, ApprovalState::Revoked);
+    assert_eq!(store.revoke(&id).unwrap_err(), ApprovalError::NotActive);
+    let refusal = service
+        .admit(TOOL, &other_call("alice"), &token)
+        .unwrap_err();
+    assert_eq!(refusal_reason(refusal), "revoked");
+}
+
+#[test]
+fn a_period_must_be_within_the_allowed_range() {
+    let clock = TestClock::new();
+    let service = service(&clock);
+    let (_, id) = request(&service);
+    let decide = |period| {
+        service
+            .store()
+            .decide(&id, "carol", Decision::ApproveFor(period))
+    };
+    for period in [Duration::ZERO, MAX_PERIOD + Duration::from_secs(1)] {
+        assert_eq!(decide(period).unwrap_err(), ApprovalError::InvalidDuration);
+    }
+    decide(MAX_PERIOD).unwrap();
 }

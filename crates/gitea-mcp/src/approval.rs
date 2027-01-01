@@ -1,17 +1,17 @@
-//! Single-use human approval for the few Gitea calls that can cause severe,
-//! hard-to-undo damage.
+//! Human approval, either once or for a period, for the few Gitea calls that can
+//! cause severe, hard-to-undo damage.
 //!
-//! A gated call made without a valid approval token creates a pending request
-//! and returns an approval link holding only a public request ID, plus an
-//! opaque token for the calling host to keep. A named person approves or
-//! denies the exact request on the approval page, which `gitea-server` serves
-//! behind the operator's sign-in proxy. The client then calls again with the
-//! same arguments and the token. One admitted attempt uses the approval up,
-//! even if that attempt later fails or its outcome is unknown.
+//! A gated call made without a valid approval token creates a pending request and
+//! returns the approval page address along with an opaque token for the calling
+//! host to keep. A named person decides on the page, which `gitea-server` serves
+//! behind the operator's sign-in proxy. The client then calls again with the token.
 //!
-//! An approval is bound to the tool, its arguments (object key order does not
-//! matter), and the caller identity the transport verified. The page shows
-//! every value exactly, or no request is created.
+//! "Approve once" is bound to the tool, its arguments (object key order does not
+//! matter), and the caller identity verified by the transport. One admitted attempt
+//! consumes the approval, even if that attempt fails or its outcome is unknown.
+//! Approval for a period is bound only to the caller and covers every gated call
+//! until the period ends or a person revokes it. The page displays every value
+//! exactly, or no request is created.
 //!
 //! This follows the approval contract of authentik-mcp-rs so that agents see
 //! one convention across servers. State lives in memory in one process with
@@ -52,6 +52,8 @@ const MAX_HELD_SUMMARY_BYTES: usize = 4 * 1024 * 1024;
 const TOKEN_BYTES: usize = 32;
 /// Length of an encoded approval token. Tool schemas use it as the bound.
 pub const ENCODED_TOKEN_LEN: usize = 43;
+/// Longest period a person can approve.
+pub const MAX_PERIOD: Duration = Duration::from_hours(24);
 
 /// Time limits for deciding a request and for using an approval.
 #[derive(Clone, Copy, Debug)]
@@ -68,6 +70,15 @@ pub enum ApprovalState {
     Denied,
     Consumed,
     Expired,
+    Revoked,
+}
+
+/// What the approver allowed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ApprovalMode {
+    Once,
+    Timed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,8 +89,11 @@ pub enum ApprovalError {
     Denied,
     Expired,
     Consumed,
+    Revoked,
     RequestMismatch,
     AlreadyDecided,
+    NotActive,
+    InvalidDuration,
     Entropy,
 }
 
@@ -92,8 +106,11 @@ impl ApprovalError {
             Self::Denied => "denied",
             Self::Expired => "expired",
             Self::Consumed => "consumed",
+            Self::Revoked => "revoked",
             Self::RequestMismatch => "requestMismatch",
             Self::AlreadyDecided => "alreadyDecided",
+            Self::NotActive => "notActive",
+            Self::InvalidDuration => "invalidDuration",
             Self::Entropy => "entropyUnavailable",
         }
     }
@@ -116,10 +133,15 @@ impl fmt::Display for ApprovalError {
             Self::Consumed => {
                 "this single-use approval was already used; nothing was sent to Gitea; call again without approval_token to start over"
             }
+            Self::Revoked => {
+                "a person revoked this approval. Nothing was sent to Gitea. Call again without approval_token to start over"
+            }
             Self::RequestMismatch => {
                 "this approval belongs to a different tool, different arguments, or a different caller; nothing was sent to Gitea; retry with the exact approved arguments or request fresh approval"
             }
             Self::AlreadyDecided => "this request is no longer waiting for a decision",
+            Self::NotActive => "this approval is no longer active",
+            Self::InvalidDuration => "choose a time period between 1 second and 24 hours",
             Self::Entropy => {
                 "the operating system could not generate an approval token; nothing was sent to Gitea"
             }
@@ -179,22 +201,28 @@ impl SummaryLine {
             value: value.into(),
         }
     }
+
+    fn shown(&self) -> Self {
+        Self::new(escape(&self.label), escape(&self.value))
+    }
 }
 
 /// A summary within every limit, written the way the page shows it.
 struct ShownSummary {
+    heading: SummaryLine,
     lines: Vec<SummaryLine>,
     bytes: usize,
 }
 
 impl ShownSummary {
     /// Returns the limit that was exceeded, never any of the text.
-    fn new(summary: Vec<SummaryLine>) -> Result<Self, String> {
+    fn new(heading: &SummaryLine, summary: Vec<SummaryLine>) -> Result<Self, String> {
         if summary.len() > MAX_SUMMARY_LINES {
             return Err(format!("there are more than {MAX_SUMMARY_LINES} lines"));
         }
         let mut lines = Vec::with_capacity(summary.len());
-        let mut bytes = 0;
+        let heading = heading.shown();
+        let mut bytes = heading.label.len() + heading.value.len();
         for line in summary {
             if line.label.len() > MAX_SUMMARY_LABEL_BYTES {
                 return Err(format!(
@@ -206,10 +234,7 @@ impl ShownSummary {
                     "a value is longer than {MAX_SUMMARY_VALUE_BYTES} bytes"
                 ));
             }
-            let line = SummaryLine {
-                label: escape(&line.label),
-                value: escape(&line.value),
-            };
+            let line = line.shown();
             bytes += line.label.len() + line.value.len();
             if bytes > MAX_SUMMARY_BYTES {
                 return Err(format!(
@@ -218,7 +243,11 @@ impl ShownSummary {
             }
             lines.push(line);
         }
-        Ok(Self { lines, bytes })
+        Ok(Self {
+            heading,
+            lines,
+            bytes,
+        })
     }
 }
 
@@ -248,15 +277,20 @@ pub struct ApprovalView {
     pub request_id: String,
     pub tool: &'static str,
     pub state: ApprovalState,
+    pub mode: Option<ApprovalMode>,
+    /// What will be done, and to what.
+    pub heading: Box<SummaryLine>,
     pub summary: Vec<SummaryLine>,
     pub decided_by: Option<String>,
     pub remaining_seconds: u64,
 }
 
-/// The approver's choice. Approve-once is the only kind of approval.
+/// The approver's choice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Decision {
     Approve,
+    /// Every call by the same caller that needs approval, for this long.
+    ApproveFor(Duration),
     Deny,
 }
 
@@ -264,10 +298,13 @@ struct Session {
     request_id: String,
     tool: &'static str,
     fingerprint: [u8; 32],
+    caller: Value,
+    heading: SummaryLine,
     summary: Vec<SummaryLine>,
     summary_bytes: usize,
     deadline: Instant,
     state: ApprovalState,
+    mode: Option<ApprovalMode>,
     decided_by: Option<String>,
 }
 
@@ -290,6 +327,8 @@ impl Session {
             request_id: self.request_id.clone(),
             tool: self.tool,
             state: self.state,
+            mode: self.mode,
+            heading: Box::new(self.heading.clone()),
             summary: self.summary.clone(),
             decided_by: self.decided_by.clone(),
             remaining_seconds: remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0),
@@ -348,7 +387,7 @@ impl ApprovalStore {
     fn request(
         &self,
         tool: &'static str,
-        fingerprint: [u8; 32],
+        binding: &Value,
         summary: ShownSummary,
     ) -> Result<(ApprovalToken, ApprovalView), ApprovalError> {
         let token = ApprovalToken(Zeroizing::new(random_id()?));
@@ -361,11 +400,14 @@ impl ApprovalStore {
         let session = Session {
             request_id,
             tool,
-            fingerprint,
+            fingerprint: fingerprint(tool, binding),
+            caller: binding["caller"].clone(),
+            heading: summary.heading,
             summary: summary.lines,
             summary_bytes: summary.bytes,
             deadline: now + self.limits.pending_ttl,
             state: ApprovalState::Pending,
+            mode: None,
             decided_by: None,
         };
         let view = session.view(now);
@@ -373,21 +415,26 @@ impl ApprovalStore {
         Ok((token, view))
     }
 
-    /// Admit one attempt. A matching approved request is used up here, before
+    /// Admit one attempt. A matching single approval is used up here, before
     /// the caller sends anything to Gitea, so a failed attempt still consumes
-    /// it.
+    /// it. An approval for a period admits any attempt by the same caller.
     fn admit(
         &self,
         token: &ApprovalToken,
         tool: &'static str,
-        fingerprint: [u8; 32],
+        binding: &Value,
     ) -> Result<ApprovalView, (ApprovalError, Option<ApprovalView>)> {
         let (mut sessions, now) = self.lock();
         let session = sessions
             .get_mut(&token.digest())
             .ok_or((ApprovalError::UnknownSession, None))?;
         session.refresh(now);
-        let matches = session.tool == tool && session.fingerprint == fingerprint;
+        let timed = session.mode == Some(ApprovalMode::Timed);
+        let matches = if timed {
+            session.caller == binding["caller"]
+        } else {
+            session.fingerprint == fingerprint(tool, binding)
+        };
         let refusal = match (&session.state, matches) {
             (ApprovalState::Approved, true) => None,
             // A token sent with another call is refused as a mismatch while the
@@ -400,12 +447,35 @@ impl ApprovalStore {
             (ApprovalState::Denied, _) => Some(ApprovalError::Denied),
             (ApprovalState::Consumed, _) => Some(ApprovalError::Consumed),
             (ApprovalState::Expired, _) => Some(ApprovalError::Expired),
+            (ApprovalState::Revoked, _) => Some(ApprovalError::Revoked),
         };
         if let Some(error) = refusal {
             return Err((error, Some(session.view(now))));
         }
-        session.state = ApprovalState::Consumed;
-        // Like a denial, a used approval is kept only for the retention window.
+        if !timed {
+            session.state = ApprovalState::Consumed;
+            // Like a denial, a used approval is kept only for the retention
+            // window.
+            session.deadline = now;
+        }
+        Ok(session.view(now))
+    }
+
+    /// Withdraw an approval that is still active. The next call is refused.
+    ///
+    /// # Errors
+    ///
+    /// Refuses an unknown request and one without an active approval.
+    pub fn revoke(&self, request_id: &str) -> Result<ApprovalView, ApprovalError> {
+        let (mut sessions, now) = self.lock();
+        let session = sessions
+            .values_mut()
+            .find(|session| session.request_id == request_id)
+            .ok_or(ApprovalError::UnknownSession)?;
+        if session.state != ApprovalState::Approved {
+            return Err(ApprovalError::NotActive);
+        }
+        session.state = ApprovalState::Revoked;
         session.deadline = now;
         Ok(session.view(now))
     }
@@ -414,7 +484,8 @@ impl ApprovalStore {
     ///
     /// # Errors
     ///
-    /// Refuses an unknown request and one that is no longer pending.
+    /// Refuses an unknown request, one that is no longer pending, and a period
+    /// outside the allowed range.
     pub fn decide(
         &self,
         request_id: &str,
@@ -430,17 +501,26 @@ impl ApprovalStore {
         if session.state != ApprovalState::Pending {
             return Err(ApprovalError::AlreadyDecided);
         }
-        session.decided_by = Some(approver.to_owned());
         match decision {
             Decision::Approve => {
                 session.state = ApprovalState::Approved;
+                session.mode = Some(ApprovalMode::Once);
                 session.deadline = now + self.limits.once_ttl;
+            }
+            Decision::ApproveFor(period) => {
+                if period.is_zero() || period > MAX_PERIOD {
+                    return Err(ApprovalError::InvalidDuration);
+                }
+                session.state = ApprovalState::Approved;
+                session.mode = Some(ApprovalMode::Timed);
+                session.deadline = now + period;
             }
             Decision::Deny => {
                 session.state = ApprovalState::Denied;
                 session.deadline = now;
             }
         }
+        session.decided_by = Some(approver.to_owned());
         Ok(session.view(now))
     }
 
@@ -515,13 +595,6 @@ impl ApprovalService {
         &self.store
     }
 
-    /// The approval link carries only the public request ID, never the token.
-    fn approval_url(&self, request_id: &str) -> String {
-        let mut url = self.dashboard.clone();
-        url.query_pairs_mut().append_pair("request", request_id);
-        url.into()
-    }
-
     /// Create a pending request for the exact tool and binding and return the
     /// refusal that carries the approval link and token. A summary that cannot
     /// be shown exactly creates no request. Nothing is sent to Gitea.
@@ -529,16 +602,14 @@ impl ApprovalService {
         &self,
         tool: &'static str,
         binding: &Value,
+        heading: &SummaryLine,
         summary: Vec<SummaryLine>,
     ) -> CallToolResult {
-        let summary = match ShownSummary::new(summary) {
+        let summary = match ShownSummary::new(heading, summary) {
             Ok(summary) => summary,
             Err(limit) => return approval_not_showable(tool, &limit),
         };
-        match self
-            .store
-            .request(tool, fingerprint(tool, binding), summary)
-        {
+        match self.store.request(tool, binding, summary) {
             Ok((token, view)) => {
                 tracing::info!(
                     target: "gitea_server::diagnostics",
@@ -560,7 +631,7 @@ impl ApprovalService {
         }
     }
 
-    /// Admit one attempt with the client's token, consuming the approval. Any
+    /// Admit one attempt with the client's token, using up a single approval. Any
     /// refusal returns the error result to send back instead of running.
     pub(crate) fn admit(
         &self,
@@ -580,7 +651,7 @@ impl ApprovalService {
                 )));
             }
         };
-        match self.store.admit(&token, tool, fingerprint(tool, binding)) {
+        match self.store.admit(&token, tool, binding) {
             Ok(view) => {
                 tracing::info!(
                     target: "gitea_server::diagnostics",
@@ -589,6 +660,7 @@ impl ApprovalService {
                     request_id = %view.request_id,
                     tool,
                     approver = view.decided_by.as_deref().unwrap_or_default(),
+                    mode = ?view.mode,
                     "human approval used for one attempt"
                 );
                 Ok(())
@@ -618,14 +690,17 @@ impl ApprovalService {
     ) -> CallToolResult {
         let mut approval = json!({ "reason": reason });
         if let Some(view) = view {
-            // A mismatched call gets no link: the link is for another request.
+            // Only the page address: a link to one request would let the caller
+            // choose which request the approver looks at. A mismatched call gets
+            // none, because its own request does not exist.
             if matches!(view.state, ApprovalState::Pending | ApprovalState::Approved)
                 && error != ApprovalError::RequestMismatch
             {
-                approval["approvalUrl"] = Value::String(self.approval_url(&view.request_id));
+                approval["approvalUrl"] = Value::String(self.dashboard.to_string());
             }
             approval["session"] = json!({
                 "state": view.state,
+                "mode": view.mode,
                 "remainingSeconds": view.remaining_seconds,
             });
         }
@@ -633,7 +708,7 @@ impl ApprovalService {
             approval["approvalToken"] = Value::String(token.expose().to_owned());
         }
         let message = if reason == "required" {
-            "human approval is required and nothing was sent to Gitea. Show approvalUrl to a human approver, then retry this tool explicitly with the same arguments and approval_token set to approvalToken. Approving never starts the work by itself".to_owned()
+            "human approval is required, and nothing was sent to Gitea. Ask a human approver to open approvalUrl, then retry this tool explicitly with the same arguments and approval_token set to approvalToken. If the approver chose a time period, that token also works for your other calls that need approval until the period ends. Approving never starts the work on its own".to_owned()
         } else {
             error.to_string()
         };
