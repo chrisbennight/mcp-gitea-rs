@@ -35,7 +35,8 @@ The report of a server tool, such as `repository_bootstrap` or
 `access_token_to_secrets`, is returned whole if it cannot be stored.
 
 The reply limit applies to the successful results of every tool. The explanation
-in a rejected or failed call is returned whole.
+in a rejected or failed call is returned whole, except that a report of a server
+tool above the limit is stored like a result.
 Stored results keep
 the sensitivity flag of the original result.
 

@@ -174,7 +174,8 @@ at startup. Responses are not cacheable and use a strict content security
 policy. Each page request must
 finish within ten seconds (HTTP 408).
 
-Approval tokens and the proxy bearer never appear in logs, errors, or URLs.
+The server does not put approval tokens or the proxy bearer in logs or URLs. An
+approval token is part of the `approval_required` refusal sent to the caller.
 Requests, uses, and decisions are logged with the public request ID, the tool,
 and the approver's name. Configuration is in
 [configuration](../configuration.md#human-approval).
@@ -244,7 +245,7 @@ model, a transcript, or an uploaded file.
   remains; changing an account to administrator is itself an administrator
   action.
 
-## Never in output
+## Credentials in errors and logs
 
 - The server does not add its own credentials or a new token value to logs or
   errors. Text from Gitea or a proxy is passed on unchanged, so a credential

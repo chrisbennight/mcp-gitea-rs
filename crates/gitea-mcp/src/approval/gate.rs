@@ -333,8 +333,7 @@ impl GiteaMcp {
 }
 
 /// Lines showing one argument. An object, and a list of objects, is shown
-/// field by field, so each value is short enough to read; any other value is
-/// shown as compact JSON.
+/// field by field; any other value is shown as compact JSON.
 fn argument_lines(label: &str, value: &Value, lines: &mut Vec<SummaryLine>) {
     match value {
         Value::Object(fields) if !fields.is_empty() => {

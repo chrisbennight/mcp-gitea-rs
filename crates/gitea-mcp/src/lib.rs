@@ -599,7 +599,7 @@ impl GiteaMcp {
         let stored = self
             .store
             .read(uri)
-            .ok_or_else(|| McpError::resource_not_found(MISSING_RESOURCE_MESSAGE, None))?;
+            .ok_or_else(|| McpError::resource_not_found(missing_resource_message(uri), None))?;
         Ok(rmcp::model::ReadResourceResult::new(vec![
             resource_contents(stored),
         ]))
@@ -1325,10 +1325,9 @@ impl GiteaMcp {
     ) -> Result<CallToolResult, McpError> {
         let arguments = parse_arguments::<selection::Arguments>(selection::TOOL, arguments)?;
         arguments.validate()?;
-        let resource = self
-            .store
-            .read(&arguments.uri)
-            .ok_or_else(|| McpError::resource_not_found(MISSING_RESOURCE_MESSAGE, None))?;
+        let resource = self.store.read(&arguments.uri).ok_or_else(|| {
+            McpError::resource_not_found(missing_resource_message(&arguments.uri), None)
+        })?;
         selection::select(&resource, &arguments, self.policy.context_ceiling_bytes)
     }
 
@@ -1612,8 +1611,8 @@ pub(crate) fn published_validator(tool: &str) -> Option<&'static jsonschema::Val
 /// Explain a schema violation by its location and cause.
 ///
 /// The result is a suffix for a sentence that already says the arguments do not
-/// match: an empty location yields no `at` clause. A long value is left out, so
-/// that it does not push the cause out of the reply.
+/// match: an empty location yields no `at` clause. A long value comes
+/// after the cause.
 pub(crate) fn describe_schema_error(error: &jsonschema::ValidationError<'_>) -> String {
     let mut message = match error.instance_path().as_str() {
         "" => String::new(),
@@ -2338,12 +2337,13 @@ const fn lists_catalog_index(cursor: Option<&str>) -> bool {
     cursor.is_none()
 }
 
-/// The refusal for a URI that names no stored payload. It does not repeat the
-/// URI: `resources/read` sets no length limit of its own, and the caller's
-/// text could be a misplaced credential.
-const MISSING_RESOURCE_MESSAGE: &str = "no stored payload at that URI; retained payloads \
-     expire and may be evicted. Repeating the operation that produced it would repeat any side \
-     effect it had.";
+/// The refusal for a URI that names no stored payload.
+fn missing_resource_message(uri: &str) -> String {
+    format!(
+        "no stored payload at {uri:?}; retained payloads expire and may be evicted. Repeating the \
+         operation that produced it would repeat any side effect it had."
+    )
+}
 
 fn resource_contents(stored: resources::StoredResource) -> rmcp::model::ResourceContents {
     let meta = stored.sensitive.then(|| {
@@ -3610,7 +3610,10 @@ mod tests {
                         .invoke_tool(CallToolRequestParams::new(name).with_arguments(arguments))
                         .await
                         .expect_rejection("the payload does not exist");
-                    assert_eq!(message, MISSING_RESOURCE_MESSAGE, "{field} at its maximum");
+                    assert!(
+                        message.starts_with("no stored payload at"),
+                        "{field}: {message}"
+                    );
                 }
                 _ => {
                     let result = mcp
@@ -7620,7 +7623,10 @@ mod tests {
         assert_no_retry_directive(&exhausted, "budget-exhausted detail");
 
         // And the message a caller sees when the handle has already gone.
-        assert_no_retry_directive(MISSING_RESOURCE_MESSAGE, "missing-resource message");
+        assert_no_retry_directive(
+            &missing_resource_message("gitea-result://x"),
+            "missing-resource message",
+        );
     }
 
     fn assert_no_retry_directive(message: &str, what: &str) {
