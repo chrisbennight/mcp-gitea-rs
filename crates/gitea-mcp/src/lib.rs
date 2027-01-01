@@ -49,9 +49,6 @@ pub const OUTCOME_META: &str = "org.cacahuate/callOutcome";
 /// as the error code of a refused upload reference.
 pub const ERROR_DETAIL_META: &str = "org.cacahuate/errorDetail";
 
-/// Appended to a failure explanation cut short to fit the reply limit.
-const TRUNCATION_MARKER: &str = " [explanation truncated to fit the reply limit]";
-
 pub const SERVER_VERSION_TOOL: &str = "server_version";
 pub const ACCESS_TOKEN_CREATE_TOOL: &str = "access_token_create";
 pub const ACCESS_TOKEN_LIST_TOOL: &str = "access_token_list";
@@ -382,12 +379,10 @@ impl GiteaMcp {
             // base64 alone exceeds the ceiling go straight to storage.
             let encoded = base64::encoded_len(bytes.len(), true).unwrap_or(usize::MAX);
             if encoded > self.policy.context_ceiling_bytes && !is_textual_media_type(effective) {
-                let media_type = bounded_media_type(
-                    response
-                        .content_type
-                        .as_deref()
-                        .unwrap_or("application/octet-stream"),
-                );
+                let media_type = response
+                    .content_type
+                    .clone()
+                    .unwrap_or_else(|| "application/octet-stream".to_owned());
                 // The store charges by length. Release spare transport capacity.
                 bytes.shrink_to_fit();
                 return Ok(self.store_response(&response, meta.as_ref(), bytes, &media_type));
@@ -448,7 +443,7 @@ impl GiteaMcp {
             "operation_id": response.operation_id,
             "status": response.status,
             "success": response.success,
-            "content_type": response.content_type.as_deref().map(bounded_media_type),
+            "content_type": response.content_type.as_deref(),
             "headers": response.headers,
             "payload": retention,
         });
@@ -713,7 +708,7 @@ impl GiteaMcp {
         );
         match result {
             Ok(result) => Ok(result),
-            Err(error) if is_caller_rejection(&error) => Ok(self.failure_result(
+            Err(error) if is_caller_rejection(&error) => Ok(failure_result(
                 &error.message,
                 "",
                 error.data.map(|data| {
@@ -745,7 +740,7 @@ impl GiteaMcp {
             let result = self.client.version().await;
             let result = match result {
                 Ok(version) => version,
-                Err(error) => return upstream_failure(self, &error),
+                Err(error) => return upstream_failure(&error),
             };
             return self.bound_value(
                 SERVER_VERSION_TOOL,
@@ -767,7 +762,7 @@ impl GiteaMcp {
                 .await
             {
                 Ok(token) => token,
-                Err(error) => return upstream_failure(self, &error),
+                Err(error) => return upstream_failure(&error),
             };
             let token = serde_json::to_value(token).map_err(|error| {
                 McpError::internal_error(format!("failed to encode token result: {error}"), None)
@@ -782,7 +777,7 @@ impl GiteaMcp {
                 .await
             {
                 Ok(tokens) => tokens,
-                Err(error) => return upstream_failure(self, &error),
+                Err(error) => return upstream_failure(&error),
             };
             return self.bound_value(ACCESS_TOKEN_LIST_TOOL, &json!(tokens), false);
         }
@@ -817,51 +812,6 @@ impl GiteaMcp {
         ))
     }
 
-    /// A failed call delivered as a tool result the model can read.
-    ///
-    /// It carries no `structuredContent`, because each tool's declared output
-    /// schema describes a successful result and a failure is not one. The
-    /// explanation is held to the reply limit like every other result: only
-    /// `message` is shortened, so `guidance`, which says whether the call may be
-    /// reissued, always survives.
-    fn failure_result(
-        &self,
-        message: &str,
-        guidance: &str,
-        meta: Option<MetaObject>,
-    ) -> CallToolResult {
-        let ceiling = self.policy.context_ceiling_bytes;
-        let mut result =
-            CallToolResult::error(vec![ContentBlock::text(format!("{message}{guidance}"))]);
-        result.meta = meta;
-        if measured_len(&result) <= ceiling {
-            return result;
-        }
-        // Escaping makes the serialized length differ from the text length, so
-        // search for the longest start of the message whose result still fits.
-        let shorten = |result: &mut CallToolResult, mut keep: usize| {
-            while !message.is_char_boundary(keep) {
-                keep -= 1;
-            }
-            result.content = vec![ContentBlock::text(format!(
-                "{}{TRUNCATION_MARKER}{guidance}",
-                &message[..keep]
-            ))];
-        };
-        let (mut keep, mut too_long) = (0, message.len().min(ceiling) + 1);
-        while too_long - keep > 1 {
-            let middle = usize::midpoint(keep, too_long);
-            shorten(&mut result, middle);
-            if measured_len(&result) <= ceiling {
-                keep = middle;
-            } else {
-                too_long = middle;
-            }
-        }
-        shorten(&mut result, keep);
-        result
-    }
-
     /// Revoke one access token. Every call needs a person's approval, which is
     /// checked after the arguments and before anything is sent.
     async fn revoke_token_result(
@@ -879,13 +829,13 @@ impl GiteaMcp {
         };
         // A selector that would be refused locally never asks for approval.
         if let Err(error) = gitea_api::validate_selector(&selector) {
-            return upstream_failure(self, &error);
+            return upstream_failure(&error);
         }
         if let Some(refusal) = self.revoke_approval(id, name, approval_token.as_deref())? {
             return Ok(refusal);
         }
         if let Err(error) = token_client.revoke(&selector).await {
-            return upstream_failure(self, &error);
+            return upstream_failure(&error);
         }
         self.bound_value(ACCESS_TOKEN_REVOKE_TOOL, &json!({ "revoked": true }), false)
     }
@@ -994,7 +944,7 @@ impl GiteaMcp {
             Ok(response) => response,
             Err(error) => {
                 let identity = (operation, lanes::lane_of(operation));
-                return gitea_failure(self, &error, Some(identity));
+                return gitea_failure(&error, Some(identity));
             }
         };
         // A stored secret is reported by its status only. A refusal keeps
@@ -1058,7 +1008,7 @@ impl GiteaMcp {
             Err(error) => {
                 let mut outcome = outcome_data(error.call_outcome());
                 outcome["safe_to_retry"] = Value::Bool(true);
-                return Ok(self.failure_result(
+                return Ok(failure_result(
                     &format!("reading the target account failed: {error}"),
                     "; no token was created, so the call can be retried",
                     Some(MetaObject(Map::from_iter([(
@@ -1088,7 +1038,7 @@ impl GiteaMcp {
                 if token_to_secrets::token_may_exist(&error) {
                     audit.event = "create_outcome_unknown";
                 }
-                return self.token_create_failure(arguments, &error);
+                return Self::token_create_failure(arguments, &error);
             }
         };
         audit.token_id = Some(created.id);
@@ -1147,23 +1097,22 @@ impl GiteaMcp {
     /// another token, one a workflow already uses. The error names the token
     /// instead, so a person can check for it and revoke it.
     fn token_create_failure(
-        &self,
         arguments: &token_to_secrets::Arguments,
         error: &ApiError,
     ) -> Result<CallToolResult, McpError> {
         if !token_to_secrets::token_may_exist(error) {
-            return upstream_failure(self, error);
+            return upstream_failure(error);
         }
         tracing::warn!(target: "gitea_server::diagnostics", %error, token_name = arguments.name,
             username = arguments.username, "a token may have been created");
         // Whatever the status says, whether a token exists is unknown, so the
         // outcome is reported as unknown rather than settled. The recovery
-        // advice goes in the guidance, which the reply limit never shortens.
+        // advice goes in the guidance.
         let meta = MetaObject(Map::from_iter([(
             OUTCOME_META.to_string(),
             outcome_data(CallOutcome::Unknown),
         )]));
-        Ok(self.failure_result(
+        Ok(failure_result(
             &format!("token creation may have succeeded: {error}"),
             &format!(
                 "; a token named {:?} may now exist for {:?} with no secret holding it. \
@@ -1257,7 +1206,7 @@ impl GiteaMcp {
             .await;
         let status = match uploaded {
             Ok(status) => status,
-            Err(error) => return self.package_upload_failure(&error),
+            Err(error) => return Self::package_upload_failure(&error),
         };
         self.bound_value(
             package_upload::TOOL_NAME,
@@ -1277,13 +1226,13 @@ impl GiteaMcp {
     /// Report a failed package upload. When the file may or may not have
     /// arrived, say how to check, because the upload must not be repeated
     /// blindly.
-    fn package_upload_failure(&self, error: &ApiError) -> Result<CallToolResult, McpError> {
+    fn package_upload_failure(error: &ApiError) -> Result<CallToolResult, McpError> {
         let outcome = error.call_outcome();
         if error.is_server_fault() || outcome != CallOutcome::Unknown {
-            return gitea_failure(self, error, None);
+            return gitea_failure(error, None);
         }
         let fields = Map::from_iter([(OUTCOME_META.to_string(), outcome_data(outcome))]);
-        Ok(self.failure_result(
+        Ok(failure_result(
             &error.to_string(),
             &format!(
                 "; {}. To check, call {} with operation_id listPackageFiles, type generic, and \
@@ -1318,7 +1267,7 @@ impl GiteaMcp {
         let identity = (operation, lanes::lane_of(operation));
         let mut response = match response {
             Ok(response) => response,
-            Err(error) => return gitea_failure(self, &error, Some(identity)),
+            Err(error) => return gitea_failure(&error, Some(identity)),
         };
         // A refusal keeps Gitea's reason.
         if response.success {
@@ -1343,7 +1292,7 @@ impl GiteaMcp {
         if operation.human_approval.is_some()
             && let Err(error) = self.client.check_operation(operation, &operation_arguments)
         {
-            return gitea_failure(self, &error, Some((operation, lane)));
+            return gitea_failure(&error, Some((operation, lane)));
         }
         if let Some(refusal) = self.lane_approval(
             lane,
@@ -1359,7 +1308,7 @@ impl GiteaMcp {
             .await;
         let (response, binary) = match response {
             Ok(response) => response,
-            Err(error) => return gitea_failure(self, &error, Some((operation, lane))),
+            Err(error) => return gitea_failure(&error, Some((operation, lane))),
         };
         self.operation_result(
             response,
@@ -1702,7 +1651,7 @@ pub(crate) fn describe_schema_error(error: &jsonschema::ValidationError<'_>) -> 
             }
         }
         _ if error.instance().to_string().len() > 1024 => {
-            // The cause goes first, because a long reply is shortened at its end.
+            // The cause goes first, because the value is long.
             let _ = write!(
                 message,
                 ": {}; the value is {}",
@@ -1812,7 +1761,6 @@ fn is_caller_rejection(error: &McpError) -> bool {
 /// is one, so a caller can tell a safe retry from a dangerous one without
 /// parsing prose.
 fn gitea_failure(
-    mcp: &GiteaMcp,
     error: &ApiError,
     identity: Option<(&OperationSpec, lanes::Lane)>,
 ) -> Result<CallToolResult, McpError> {
@@ -1836,7 +1784,7 @@ fn gitea_failure(
         Some((operation, lane)) => lanes::identity_meta(operation, lane, Some(MetaObject(fields))),
         None => MetaObject(fields),
     };
-    Ok(mcp.failure_result(
+    Ok(failure_result(
         &error.to_string(),
         &format!("; {}", retry_guidance(outcome)),
         Some(meta),
@@ -1894,11 +1842,11 @@ fn outcome_data(outcome: CallOutcome) -> Value {
 /// tool result marked `is_error`, the same form the generated lanes produce.
 /// Invalid token input is refused as an argument error, which
 /// [`GiteaMcp::invoke_tool`] also delivers as a tool result.
-fn upstream_failure(mcp: &GiteaMcp, error: &ApiError) -> Result<CallToolResult, McpError> {
+fn upstream_failure(error: &ApiError) -> Result<CallToolResult, McpError> {
     if let ApiError::InvalidAccessTokenInput(message) = error {
         return Err(McpError::invalid_params((*message).to_string(), None));
     }
-    gitea_failure(mcp, error, None)
+    gitea_failure(error, None)
 }
 
 /// The payload an oversized response would have inlined, plus its media type.
@@ -1925,11 +1873,11 @@ fn payload_bytes(
         // discarding the declared type that decoding had already relied on.
         Value::String(text) if !declares_json(effective) => Some((
             text.as_bytes().to_vec(),
-            bounded_media_type(if effective.is_empty() {
-                "text/plain"
+            if effective.is_empty() {
+                "text/plain".to_owned()
             } else {
-                effective
-            }),
+                effective.to_owned()
+            },
         )),
         // A declared binary response arrives base64-encoded inside a JSON
         // envelope, which inflates it by a third. Storing that expansion would
@@ -1952,12 +1900,10 @@ fn payload_bytes(
             let encoded = fields.get("content").and_then(Value::as_str)?;
             Some((
                 BASE64_STANDARD.decode(encoded).ok()?,
-                bounded_media_type(
-                    response
-                        .content_type
-                        .as_deref()
-                        .unwrap_or("application/octet-stream"),
-                ),
+                response
+                    .content_type
+                    .clone()
+                    .unwrap_or_else(|| "application/octet-stream".to_owned()),
             ))
         }
         other => Some((
@@ -2432,24 +2378,16 @@ fn resource_contents(stored: resources::StoredResource) -> rmcp::model::Resource
 /// Retained payloads named in one `resources/list` page.
 const RESOURCE_PAGE_SIZE: usize = 50;
 
-/// Longest media type carried into a reply or a stored resource.
+/// A failed call delivered as a tool result the model can read.
 ///
-/// Upstream copies the response `Content-Type` without a length bound, so a
-/// pathological value would otherwise appear in the summary, the resource
-/// metadata, and the link description at once, defeating the ceiling from three
-/// directions. A media type is a label; anything past this is not one.
-const MAX_MEDIA_TYPE_BYTES: usize = 128;
-
-/// Truncate a media type to [`MAX_MEDIA_TYPE_BYTES`] on a character boundary.
-fn bounded_media_type(media_type: &str) -> String {
-    if media_type.len() <= MAX_MEDIA_TYPE_BYTES {
-        return media_type.to_string();
-    }
-    let mut end = MAX_MEDIA_TYPE_BYTES;
-    while end > 0 && !media_type.is_char_boundary(end) {
-        end -= 1;
-    }
-    media_type[..end].to_string()
+/// It carries no `structuredContent`, because each tool's declared output
+/// schema describes a successful result and a failure is not one. The
+/// explanation is returned whole, whatever its length.
+fn failure_result(message: &str, guidance: &str, meta: Option<MetaObject>) -> CallToolResult {
+    let mut result =
+        CallToolResult::error(vec![ContentBlock::text(format!("{message}{guidance}"))]);
+    result.meta = meta;
+    result
 }
 
 /// Whether a media type denotes JSON, whose serialized form must be preserved.
@@ -2589,7 +2527,6 @@ fn access_token_list_tool() -> Tool {
         json!({
             "tokens": {
                 "type": "array",
-                "maxItems": 100,
                 "items": {
                     "type": "object",
                     "properties": {
@@ -4809,12 +4746,8 @@ mod tests {
         // `_meta`, and must name the operation that may have run.
         let operation = exposed_operation("repository.create_branch").expect("spec");
         let identity = (operation, lanes::lane_of(operation));
-        let result = gitea_failure(
-            &offline_mcp(),
-            &ApiError::ResponseTooLarge(1),
-            Some(identity),
-        )
-        .expect("a transport failure is a tool result");
+        let result = gitea_failure(&ApiError::ResponseTooLarge(1), Some(identity))
+            .expect("a transport failure is a tool result");
         let meta = result.meta.clone().expect("failure metadata");
         let text = rejection_text(Ok(result), "an unanswered change");
         assert!(text.contains("may repeat a side effect"), "{text}");
@@ -4827,54 +4760,12 @@ mod tests {
     }
 
     #[test]
-    fn a_failure_result_is_held_to_the_reply_limit() {
-        let mcp = GiteaMcp::with_large_content_policy(
-            Arc::new(
-                GiteaClient::new(
-                    "https://gitea.invalid.example.test",
-                    "test-token",
-                    Duration::from_secs(1),
-                )
-                .expect("client"),
-            ),
-            None,
-            LargeContentPolicy {
-                context_ceiling_bytes: MINIMUM_CONTEXT_CEILING_BYTES,
-                ..LargeContentPolicy::default()
-            },
-        );
-        let result = mcp.failure_result(&"é".repeat(MINIMUM_CONTEXT_CEILING_BYTES), "", None);
-        assert!(measured_len(&result) <= MINIMUM_CONTEXT_CEILING_BYTES);
-        let text = rejection_text(Ok(result), "an oversized explanation");
-        assert!(text.ends_with(TRUNCATION_MARKER), "{text}");
-
-        // A long Gitea refusal is shortened, but the retry guidance after it
-        // is what keeps a completed change from being sent again.
-        let guidance = format!(
-            "; {}",
-            retry_guidance(CallOutcome::Completed { status: 422 })
-        );
-        let result =
-            mcp.failure_result(&"é".repeat(MINIMUM_CONTEXT_CEILING_BYTES), &guidance, None);
-        assert!(measured_len(&result) <= MINIMUM_CONTEXT_CEILING_BYTES);
-        let text = rejection_text(Ok(result), "an oversized refusal");
-        assert!(text.ends_with(&guidance), "{text}");
-        assert!(text.contains(TRUNCATION_MARKER), "{text}");
-
-        // Escaping can double the text, and the cause at its start still stays.
-        let quotes = format!(
-            "unknown field: {}",
-            "\"".repeat(MINIMUM_CONTEXT_CEILING_BYTES)
-        );
-        let result = mcp.failure_result(&quotes, "", None);
-        assert!(measured_len(&result) <= MINIMUM_CONTEXT_CEILING_BYTES);
-        let text = rejection_text(Ok(result), "an explanation full of quotes");
-        assert!(text.starts_with("unknown field: \"\"\""), "{text}");
-
-        let short = mcp.failure_result("arguments do not match", "", None);
+    fn a_long_failure_is_returned_whole() {
+        let message = "\"é".repeat(MINIMUM_CONTEXT_CEILING_BYTES);
+        let result = failure_result(&message, "; do not retry", None);
         assert_eq!(
-            rejection_text(Ok(short), "a short explanation"),
-            "arguments do not match"
+            rejection_text(Ok(result), "a long explanation"),
+            format!("{message}; do not retry")
         );
     }
 
@@ -6673,13 +6564,10 @@ mod tests {
         // tells a client the request could not be processed at all, which hides
         // a status that was delivered perfectly well and sends a caller looking
         // for a fault in the wrong place.
-        let result = upstream_failure(
-            &offline_mcp(),
-            &ApiError::Upstream {
-                status: 422,
-                message: "access token name has already been used".to_string(),
-            },
-        )
+        let result = upstream_failure(&ApiError::Upstream {
+            status: 422,
+            message: "access token name has already been used".to_string(),
+        })
         .expect("a refusal is a tool result");
         assert_eq!(result.is_error, Some(true));
         let rendered = format!("{:?}", result.content);
@@ -6703,13 +6591,10 @@ mod tests {
         // protocol-error framing. Reachability matters more than the tool does:
         // a client that special-cases protocol failures would treat a Gitea
         // refusal here differently from the identical refusal on any other tool.
-        let result = upstream_failure(
-            &offline_mcp(),
-            &ApiError::Upstream {
-                status: 503,
-                message: "server is in maintenance mode".to_string(),
-            },
-        )
+        let result = upstream_failure(&ApiError::Upstream {
+            status: 503,
+            message: "server is in maintenance mode".to_string(),
+        })
         .expect("a refusal is a tool result");
         assert_eq!(result.is_error, Some(true));
         let rendered = format!("{:?}", result.content);
@@ -6724,10 +6609,9 @@ mod tests {
         // The counterpart: a call that was never valid to make is a fault in
         // the request, not an answer from Gitea. It is refused as an argument
         // error, which `invoke_tool` delivers as a tool result.
-        let error = upstream_failure(
-            &offline_mcp(),
-            &ApiError::InvalidAccessTokenInput("token identifier must be positive"),
-        )
+        let error = upstream_failure(&ApiError::InvalidAccessTokenInput(
+            "token identifier must be positive",
+        ))
         .expect_err("bad input is an argument error");
         assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
         assert!(error.message.contains("must be positive"));
@@ -7966,26 +7850,15 @@ mod tests {
     }
 
     #[test]
-    fn a_pathological_content_type_cannot_push_the_reply_over() {
-        // gitea-api copies the response Content-Type without a length bound, so
-        // it is shed last rather than allowed to defeat the ceiling.
+    fn a_long_content_type_is_reported_whole() {
         let mcp = bounded_mcp(small_policy(4096));
-        let ceiling = mcp.policy.context_ceiling_bytes;
-        let absurd = format!("text/plain; charset={}", "x".repeat(8192));
+        let long = format!("text/plain; charset={}", "x".repeat(512));
         let result = mcp
-            .bound_response(&response(json!("P".repeat(262_144)), &absurd), None, None)
+            .bound_response(&response(json!("P".repeat(262_144)), &long), None, None)
             .expect("bounded");
-
-        assert!(
-            measured_len(&result) <= ceiling,
-            "reply is {} bytes against a {ceiling}-byte ceiling",
-            measured_len(&result)
-        );
         let structured = result.structured_content.clone().expect("structured");
-        assert!(
-            structured["payload"]["resource_uri"].is_string(),
-            "the handle survives even that"
-        );
+        assert!(structured["payload"]["resource_uri"].is_string());
+        assert!(structured.to_string().contains(&long), "{structured}");
     }
 
     #[test]

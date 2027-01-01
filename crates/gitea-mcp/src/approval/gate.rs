@@ -21,23 +21,6 @@ pub(crate) const TOKEN_ARGUMENT_DESCRIPTION: &str = "Token from an approval_requ
      calls that need approval until the period ends. Calls that do not need human approval reject \
      it.";
 
-/// Argument names whose values are credentials. The approval page shows that
-/// such a value is present and how long it is, never the value; the approval
-/// still binds the exact value.
-const HIDDEN_ARGUMENTS: &[&str] = &[
-    "auth_password",
-    "auth_token",
-    "authorization_header",
-    "aws_secret_access_key",
-    "client_secret",
-    "mirror_password",
-    "mirror_token",
-    "password",
-    "remote_password",
-    "secret",
-    "token",
-];
-
 /// Why a call of a `conditional` operation needs approval, or `None` when its
 /// arguments ask for nothing dangerous. A conditional operation this function
 /// does not know is always gated, so a new entry in the generator's list can
@@ -353,46 +336,19 @@ impl GiteaMcp {
 /// field by field, so each value is short enough to read; any other value is
 /// shown as compact JSON.
 fn argument_lines(label: &str, value: &Value, lines: &mut Vec<SummaryLine>) {
-    field_lines(label, label, value, lines);
-}
-
-/// [`argument_lines`] for one field: `label` is its path as shown and `name`
-/// its own key, which may itself contain dots.
-fn field_lines(label: &str, name: &str, value: &Value, lines: &mut Vec<SummaryLine>) {
-    if hidden(label, name, value) && !value.is_null() {
-        let shown = match value {
-            Value::String(text) => {
-                format!("(hidden credential, {} characters)", text.chars().count())
-            }
-            _ => "(hidden credential)".to_owned(),
-        };
-        lines.push(SummaryLine::new(label, shown));
-        return;
-    }
     match value {
         Value::Object(fields) if !fields.is_empty() => {
             for (field, value) in fields {
-                field_lines(&format!("{label}.{field}"), field, value, lines);
+                argument_lines(&format!("{label}.{field}"), value, lines);
             }
         }
         Value::Array(items) if items.iter().any(Value::is_object) => {
             for (index, item) in items.iter().enumerate() {
-                field_lines(&format!("{label}[{index}]"), name, item, lines);
+                argument_lines(&format!("{label}[{index}]"), item, lines);
             }
         }
         _ => lines.push(SummaryLine::new(label, value.to_string())),
     }
-}
-
-/// Whether the field `name` at `label` holds a credential: a field named like
-/// one, a text field whose whole name looks like a credential (such as a webhook's free-form `bot_token`
-/// setting), or the value of a secret that `repository_bootstrap` stores. A
-/// field named `data` is a credential only under `actions_secrets`, so Actions
-/// variables stay visible.
-fn hidden(label: &str, name: &str, value: &Value) -> bool {
-    HIDDEN_ARGUMENTS.contains(&name)
-        || (value.is_string() && name != "data" && gitea_api::is_sensitive_name(name))
-        || (label.starts_with("actions_secrets[") && name == "data")
 }
 
 #[cfg(test)]

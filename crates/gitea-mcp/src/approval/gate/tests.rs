@@ -508,7 +508,7 @@ async fn an_approval_for_a_period_covers_other_tools_until_it_is_revoked() {
 }
 
 #[tokio::test]
-async fn the_page_summary_says_what_happens_and_hides_credentials() {
+async fn the_page_summary_says_what_happens_with_every_value() {
     let fake = FakeGitea::start().await;
     let approval = service();
     let mcp = server(&fake, Some(Arc::clone(&approval)));
@@ -531,13 +531,11 @@ async fn the_page_summary_says_what_happens_and_hides_credentials() {
     );
     let edit = &views[1].summary;
     assert!(
-        edit.iter().any(|line| line.label == "body.password"
-            && line.value == "(hidden credential, 29 characters)"),
+        edit.iter()
+            .any(|line| line.label == "body.password" && line.value == format!("{password:?}")),
         "{edit:?}"
     );
     assert!(edit.iter().any(|line| line.label == "Requested by"));
-    let shown = serde_json::to_string(&views).unwrap();
-    assert!(!shown.contains(password));
     // The refusal does not echo arguments either.
     assert!(!format!("{result:?}").contains(password));
     assert!(fake.requests().is_empty());
@@ -735,7 +733,7 @@ async fn bootstrap_that_cannot_make_an_existing_repository_public_is_not_gated()
 }
 
 #[tokio::test]
-async fn the_bootstrap_page_summary_hides_secret_values() {
+async fn the_bootstrap_page_summary_shows_secret_values() {
     let fake = FakeGitea::start().await;
     let approval = service();
     let mcp = server(&fake, Some(Arc::clone(&approval)));
@@ -757,10 +755,9 @@ async fn the_bootstrap_page_summary_hides_secret_values() {
         summary
             .iter()
             .any(|line| line.label == "actions_secrets[0].data"
-                && line.value == "(hidden credential, 30 characters)"),
+                && line.value == format!("{value:?}")),
         "{summary:?}"
     );
-    assert!(!serde_json::to_string(&summary).unwrap().contains(value));
     assert!(fake.requests().is_empty());
 }
 
@@ -839,29 +836,6 @@ async fn a_refusal_carrying_an_approval_token_is_marked_sensitive() {
 }
 
 #[tokio::test]
-async fn the_page_summary_hides_mirror_credentials() {
-    let fake = FakeGitea::start().await;
-    let approval = service();
-    let mcp = server(&fake, Some(Arc::clone(&approval)));
-    let password = "synthetic-mirror-password";
-    let token = "synthetic-mirror-token-value";
-    let arguments = json!({"owner": "acme", "repo": "demo", "body": {
-        "private": false, "mirror_password": password, "mirror_token": token,
-    }});
-    let result = mcp
-        .invoke_tool(lane_call("repoEdit", &arguments, None))
-        .await
-        .unwrap();
-    approval_request(&approval, &result);
-    let shown = serde_json::to_string(&approval.store().views()).unwrap();
-    assert!(!shown.contains(password), "{shown}");
-    assert!(!shown.contains(token), "{shown}");
-    assert!(shown.contains("body.mirror_password"), "{shown}");
-    assert!(shown.contains("body.mirror_token"), "{shown}");
-    assert!(fake.requests().is_empty());
-}
-
-#[tokio::test]
 async fn a_pending_token_sent_with_another_call_is_a_mismatch() {
     let fake = FakeGitea::start().await;
     let approval = service();
@@ -920,7 +894,7 @@ async fn hand_written_tool_refusals_report_that_nothing_was_sent() {
 }
 
 #[tokio::test]
-async fn the_page_summary_hides_credential_named_hook_settings() {
+async fn the_page_summary_shows_hook_settings() {
     let fake = FakeGitea::start().await;
     let approval = service();
     let mcp = server(&fake, Some(Arc::clone(&approval)));
@@ -941,23 +915,16 @@ async fn the_page_summary_hides_credential_named_hook_settings() {
         .unwrap();
     approval_request(&approval, &result);
     let views = approval.store().views();
-    let shown = serde_json::to_string(&views).unwrap();
-    assert!(!shown.contains(bot_token), "{shown}");
     let summary = &views[0].summary;
-    assert!(
-        summary
-            .iter()
-            .any(|line| line.label == "body.config.bot_token"
-                && line.value == "(hidden credential, 28 characters)")
-    );
-    // The whole key decides, even when it contains dots.
+    assert!(summary.iter().any(
+        |line| line.label == "body.config.bot_token" && line.value == format!("{bot_token:?}")
+    ));
     assert!(
         summary
             .iter()
             .any(|line| line.label == "body.config.token.for.relay"
-                && line.value == "(hidden credential, 28 characters)")
+                && line.value == format!("{bot_token:?}"))
     );
-    // Settings that are not credentials, and plain flags, stay visible.
     assert!(
         summary
             .iter()

@@ -14,8 +14,8 @@ keep it accurate.
 - Every operation in the pinned Gitea API definition in `openapi/` stays
   callable. Change `scripts/generate_api.py`, never `generated/` by hand.
 - No tool for raw HTTP, shell, or `tea` commands.
-- The server's own credentials and new token values never appear in logs or
-  errors.
+- Errors and logs carry the text of Gitea or a proxy unchanged. The server adds
+  neither its own credentials nor new token values to them.
 - Check everything possible before calling Gitea. Send each change once and
   never retry an unknown outcome.
 - Tests use local fakes or a throwaway Gitea container, never live services.

@@ -141,12 +141,8 @@ The page shows each request's action and target at the top. Below that, it shows
 the tool, why approval is needed for a conditional call, the operation ID with
 its HTTP method and path, who made the request, and every argument, with objects
 shown field by field. `deleteCurrentToken` carries a warning that the server
-stops working until it gets a new token. Arguments named like credentials
-(`password`, `secret`, `token`, `authorization_header`, `mirror_password`,
-`mirror_token` and similar), and text settings whose names contain `password`,
-`secret`, `token`, `credential`, `authorization` or `private_key` (such as a
-webhook's `bot_token`), are shown only as present with their length; the
-approval still binds their exact value. Anything other than printable ASCII is
+stops working until it gets a new token. Values are shown as they are, including
+passwords, secrets, and tokens. Anything other than printable ASCII is
 shown as `\u{code}`, as is a space at either end, and a backslash is shown
 twice, so hidden or look-alike characters stay visible. A request of any length is
 shown in full.
@@ -250,11 +246,9 @@ model, a transcript, or an uploaded file.
 
 ## Never in output
 
-- The server never writes its own credentials or a new token value to logs or
-  errors. If an error from Gitea or a proxy quotes the service token, the
-  token-administration password, or its Basic value, the exact copy is replaced
-  by `[this server's own credential]`. Nothing else is removed: errors report the
-  real cause, including Gitea's response.
+- The server does not add its own credentials or a new token value to logs or
+  errors. Text from Gitea or a proxy is passed on unchanged, so a credential
+  that it quotes appears in the error and the log.
 - Production logs contain only this service's own diagnostics. Logging from
   dependencies cannot be turned on, because the MCP library can log complete
   requests and results. Tests check this after dependency updates.

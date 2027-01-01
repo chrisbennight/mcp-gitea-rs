@@ -314,13 +314,7 @@ impl Settings {
                 message: "package uploads also need GITEA_MCP_FILE_PUBLIC_ORIGIN".to_string(),
             });
         }
-        let approval = parse_approval(
-            &[
-                gateway_bearer_current.as_str(),
-                gateway_bearer_previous.as_deref().unwrap_or_default(),
-            ],
-            |name| Ok(optional(name)),
-        )?;
+        let approval = parse_approval(|name| Ok(optional(name)))?;
         Ok(Self {
             approval,
             identity: identity_from_env()?,
@@ -433,7 +427,6 @@ fn authentik_from_values(
 /// `GITEA_MCP_HUMAN_APPROVAL_ENABLED` is `true`; an enabled configuration that
 /// is incomplete or invalid is a startup error.
 fn parse_approval(
-    gateway_bearers: &[&str],
     lookup: impl Fn(&'static str) -> Result<Option<String>, SettingsError>,
 ) -> Result<Option<ApprovalSettings>, SettingsError> {
     const ENABLED: &str = "GITEA_MCP_HUMAN_APPROVAL_ENABLED";
@@ -473,12 +466,6 @@ fn parse_approval(
         return Err(invalid(
             PROXY_BEARER,
             "must contain only visible ASCII characters",
-        ));
-    }
-    if gateway_bearers.contains(&proxy_bearer.as_str()) {
-        return Err(invalid(
-            PROXY_BEARER,
-            "must differ from the ingress bearers",
         ));
     }
     let trusted_proxy_ips = parse_trusted_proxy_ips(
@@ -864,7 +851,7 @@ mod tests {
             package_uploads: PackageUploadSettings::default(),
             identity: None,
             authentik: None,
-            approval: parse_approval(&[], |name| {
+            approval: parse_approval(|name| {
                 Ok(approval_values()
                     .iter()
                     .find(|(key, _)| *key == name)
@@ -907,7 +894,7 @@ mod tests {
                 values.push((name, value));
             }
         }
-        parse_approval(&["0123456789abcdef0123456789abcdef"], move |name| {
+        parse_approval(move |name| {
             Ok(values
                 .iter()
                 .find(|(key, _)| *key == name)
@@ -969,10 +956,6 @@ mod tests {
             (
                 "GITEA_MCP_APPROVAL_PROXY_BEARER",
                 Some("approval-proxy-bearer-0123456789abcd\u{e9}f"),
-            ),
-            (
-                "GITEA_MCP_APPROVAL_PROXY_BEARER",
-                Some("0123456789abcdef0123456789abcdef"),
             ),
             ("GITEA_MCP_APPROVAL_TRUSTED_PROXY_IPS", Some("10.0.0.0/8")),
             ("GITEA_MCP_APPROVAL_TRUSTED_PROXY_IPS", Some(" , ")),

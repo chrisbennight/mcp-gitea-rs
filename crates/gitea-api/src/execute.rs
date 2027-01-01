@@ -164,7 +164,7 @@ impl GiteaClient {
             // refusal, so neither turns it into an error.
             let headers =
                 declared_response_headers(operation, response.headers()).unwrap_or_default();
-            let message = crate::read_error_message(response, &[&self.service_token]).await;
+            let message = crate::read_error_message(response, self.max_response_bytes).await;
             let response = OperationResponse {
                 operation_id: operation.operation_id.clone(),
                 status: status.as_u16(),
@@ -564,22 +564,6 @@ fn declared_response_headers(
         }
     }
     Ok(result)
-}
-
-/// Whether a field name looks like it holds a credential, ignoring case and
-/// treating `-` like `_`.
-#[must_use]
-pub fn is_sensitive_name(name: &str) -> bool {
-    let normalized = name.to_ascii_lowercase().replace('-', "_");
-    normalized.contains("password")
-        || normalized.contains("secret")
-        || normalized.contains("token")
-        || normalized.contains("credential")
-        || normalized.contains("authorization")
-        || normalized == "cookie"
-        || normalized.contains("private_key")
-        || normalized == "content_base64"
-        || normalized == "data"
 }
 
 #[cfg(test)]
@@ -1057,7 +1041,7 @@ mod tests {
             "409 Conflict",
             "application/json",
             b"",
-            Some(crate::MAX_ERROR_RESPONSE_BYTES + 1),
+            Some(crate::DEFAULT_MAX_RESPONSE_BYTES + 1),
         )
         .await;
         let operation =

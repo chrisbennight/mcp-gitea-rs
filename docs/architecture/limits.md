@@ -23,7 +23,8 @@ There are two limits:
 
 - `GITEA_MCP_MAX_RESPONSE_BYTES` limits API operation responses to protect
   process memory. Fixed limits apply to token and account calls (16 MiB) and
-  error and version responses (64 KiB).
+  version responses (64 KiB). An error response that is longer than its limit is
+  reported up to the limit, and the message says so.
 - `GITEA_MCP_MAX_REPLY_BYTES` is smaller, sized for what a model can read. A successful result
   above it is stored on the server and the reply carries a reference to it. If
   the result is too large to store, or the store is full, the reply says what
@@ -33,9 +34,8 @@ There are two limits:
 The report of a server tool, such as `repository_bootstrap` or
 `access_token_to_secrets`, is returned whole if it cannot be stored.
 
-The reply limit applies to the successful results of every tool, and to the
-explanation in a rejected or failed call, which is shortened if it would not
-fit. Of an error response from Gitea, up to 64 KiB is read.
+The reply limit applies to the successful results of every tool. The explanation
+in a rejected or failed call is returned whole.
 Stored results keep
 the sensitivity flag of the original result.
 

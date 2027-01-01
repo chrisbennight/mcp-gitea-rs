@@ -344,7 +344,10 @@ impl ApprovalStore {
         let (mut sessions, now) = self.lock();
         let heading = heading.shown();
         let summary: Vec<_> = summary.iter().map(SummaryLine::shown).collect();
+        let caller = binding["caller"].clone();
         let held_bytes = size_of::<Session>()
+            + request_id.len()
+            + caller.to_string().len()
             + summary
                 .iter()
                 .chain([&heading])
@@ -360,7 +363,7 @@ impl ApprovalStore {
             request_id,
             tool,
             fingerprint: fingerprint(tool, binding),
-            caller: binding["caller"].clone(),
+            caller,
             heading,
             summary,
             held_bytes,
@@ -479,6 +482,7 @@ impl ApprovalStore {
                 session.deadline = now;
             }
         }
+        session.held_bytes += approver.len();
         session.decided_by = Some(approver.to_owned());
         Ok(session.view(now))
     }
