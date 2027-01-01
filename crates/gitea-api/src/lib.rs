@@ -26,22 +26,35 @@ const MAX_VERSION_CHARACTERS: usize = 128;
 /// Default of [`GiteaClient::with_max_response_bytes`].
 pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
-/// Read the reason out of a refusal and log it.
+/// Read the reason out of a refusal and log it: the `message` of Gitea's JSON
+/// error when that is all it says, or else the body as it is.
 pub(crate) async fn read_error_message(response: reqwest::Response, limit: usize) -> String {
     let status = response.status().as_u16();
     let path = response.url().path().to_owned();
-    let message = read_message(response, limit).await;
+    let (body, interrupted) = read_body_text(response, limit).await;
+    // Gitea's usual error is a `message` and the `url` of its API description.
+    let message = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&body)
+        .ok()
+        .filter(|error| error.keys().all(|key| key == "message" || key == "url"))
+        .and_then(|error| error.get("message")?.as_str().map(str::to_owned))
+        .unwrap_or(body);
+    let message = if message.trim().is_empty() {
+        format!("the response has no message{interrupted}")
+    } else {
+        format!("{message}{interrupted}")
+    };
     tracing::warn!(target: "gitea_server::diagnostics", status, path, message, "Gitea refused a call");
     message
 }
 
-/// Read what a response says: the `message` of Gitea's JSON error when that is
-/// all it says, or else the body as it is.
+/// Read a response body as text, and a note that is empty unless the body was
+/// not read to its end.
 ///
 /// At most `limit` bytes are read, because the process holds the body in memory.
-/// A body that is longer or ends early is reported as far as it was read, and
-/// the message says so.
-pub(crate) async fn read_message(mut response: reqwest::Response, limit: usize) -> String {
+pub(crate) async fn read_body_text(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> (String, String) {
     let mut body = Vec::new();
     let mut interrupted = String::new();
     while body.len() <= limit {
@@ -58,17 +71,7 @@ pub(crate) async fn read_message(mut response: reqwest::Response, limit: usize) 
         body.truncate(limit);
         interrupted = format!(" (the response is longer than the {limit} bytes read)");
     }
-    // Gitea's usual error is a `message` and the `url` of its API description.
-    let message = serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&body)
-        .ok()
-        .filter(|error| error.keys().all(|key| key == "message" || key == "url"))
-        .and_then(|error| error.get("message")?.as_str().map(str::to_owned))
-        .unwrap_or_else(|| String::from_utf8_lossy(&body).into_owned());
-    if message.trim().is_empty() {
-        format!("the response has no message{interrupted}")
-    } else {
-        format!("{message}{interrupted}")
-    }
+    (String::from_utf8_lossy(&body).into_owned(), interrupted)
 }
 
 /// An error followed by everything that caused it.

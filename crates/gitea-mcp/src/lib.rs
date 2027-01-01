@@ -105,7 +105,9 @@ the upstream Gitea version. Access-token lifecycle operations use a separate \
 credential lane and are exposed as `{token_create}`, `{token_list}`, and \
 `{token_revoke}`. Callers cannot supply upstream credentials. \
 `{token_to_secrets}` creates a token for another, non-administrator account \
-and stores it straight into repository Actions secrets without returning it.",
+and stores it straight into repository Actions secrets. The token is not part \
+of the result, but a reply that does not confirm the creation is returned as \
+it came.",
             search = discovery::SEARCH_TOOL,
             describe = discovery::DESCRIBE_TOOL,
             read = lanes::READ_TOOL,
