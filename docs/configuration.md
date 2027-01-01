@@ -88,10 +88,14 @@ assertion are not visible through an Authentik token unless the assertion names
 the same issuer and subject.
 
 Both JWKS URLs must use HTTPS or HTTP on a trusted private/loopback boundary.
-Redirects and proxy environment settings are disabled for key retrieval. A successful fetch is cached for
-60 seconds, and a failed fetch is retried after 5 seconds. Keys from the last successful fetch keep verifying until a new one succeeds.
-Publish overlapping keys before rotating signing keys. Keys removed from the published set stop verifying on the next successful
-fetch. Refused callers get HTTP 401 with the reason, which is also logged.
+Redirects and proxy environment settings are disabled for key retrieval. A
+successful fetch is cached for 60 seconds, and a failed fetch is retried after
+5 seconds. Keys from the last successful fetch keep verifying through failed
+fetches for up to 5 minutes, so a brief key-service outage, such as a gateway
+restart, does not reject callers. Publish overlapping keys before rotating
+signing keys. A key removed from the published set stops verifying within 60
+seconds, or within 5 minutes while the key service is unreachable.
+Refused callers get HTTP 401 with the reason, which is also logged.
 Stored results of all identities share `GITEA_MCP_MAX_STORED_BYTES` and expire
 after 15 minutes. Uploaded secrets not yet used by a tool can use up to the same
 amount in total, in addition to stored results. An upload that does not fit is

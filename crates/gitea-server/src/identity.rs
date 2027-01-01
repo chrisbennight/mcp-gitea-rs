@@ -18,6 +18,11 @@ use tokio::{sync::Mutex, time::Instant};
 const CACHE_TTL: Duration = Duration::from_mins(1);
 /// A failed refresh is retried after this delay, with or without known keys.
 const RETRY_AFTER_FAILURE: Duration = Duration::from_secs(5);
+/// Keys kept through failed refreshes stop verifying this long after their
+/// last successful refresh. Five minutes rides out an issuer restart, while a
+/// key removed from the published set still stops verifying within minutes
+/// when the key service stays unreachable.
+const MAX_KEY_AGE: Duration = Duration::from_mins(5);
 
 #[derive(Clone)]
 pub struct IdentityVerifier {
@@ -35,8 +40,10 @@ struct KeySource {
 }
 
 struct CachedKeys {
-    /// The last successfully fetched key set, or why there is none yet.
-    keys: Result<JwkSet, String>,
+    /// The last successfully fetched key set and when it was fetched.
+    keys: Option<(JwkSet, Instant)>,
+    /// Why the last fetch failed, or that there was none.
+    failure: String,
     /// The key service is not contacted again before this time.
     next_refresh: Instant,
 }
@@ -219,7 +226,8 @@ impl KeySource {
             jwks_url,
             client,
             cache: Arc::new(Mutex::new(CachedKeys {
-                keys: Err("the signing keys have not been fetched yet".to_owned()),
+                keys: None,
+                failure: "the signing keys have not been fetched yet".to_owned(),
                 next_refresh: Instant::now(),
             })),
         })
@@ -240,25 +248,31 @@ impl KeySource {
         let mut cached = self.cache.lock().await;
         if Instant::now() >= cached.next_refresh {
             // Record the retry delay before fetching, so a caller that is
-            // cancelled mid-fetch still spaces out the next attempt.
+            // cancelled mid-fetch still spaces out the next attempt. Keep the
+            // last good keys; MAX_KEY_AGE bounds how long they verify.
             cached.next_refresh = Instant::now() + RETRY_AFTER_FAILURE;
             match self.fetch_keys().await {
                 Ok(keys) => {
-                    cached.keys = Ok(keys);
-                    cached.next_refresh = Instant::now() + CACHE_TTL;
+                    let now = Instant::now();
+                    cached.keys = Some((keys, now));
+                    cached.next_refresh = now + CACHE_TTL;
                 }
-                // Keep using the last good keys until a fetch succeeds.
                 Err(error) => {
-                    let reason = format!("the signing keys could not be fetched: {error:#}");
-                    tracing::warn!(target: "gitea_server::diagnostics", "{reason}");
-                    if cached.keys.is_err() {
-                        cached.keys = Err(reason);
-                    }
+                    cached.failure = format!("the signing keys could not be fetched: {error:#}");
+                    tracing::warn!(target: "gitea_server::diagnostics", "{}", cached.failure);
                     cached.next_refresh = Instant::now() + RETRY_AFTER_FAILURE;
                 }
             }
         }
-        cached.keys.clone()
+        match &cached.keys {
+            Some((keys, refreshed)) if refreshed.elapsed() < MAX_KEY_AGE => Ok(keys.clone()),
+            Some(_) => Err(format!(
+                "the signing keys are too old: the last successful fetch was more than {} seconds ago; {}",
+                MAX_KEY_AGE.as_secs(),
+                cached.failure
+            )),
+            None => Err(cached.failure.clone()),
+        }
     }
 
     async fn fetch_keys(&self) -> anyhow::Result<JwkSet> {
@@ -605,13 +619,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn known_keys_keep_verifying_while_the_key_service_is_unavailable() {
+    async fn known_keys_verify_when_a_refresh_fails_after_the_cache_period() {
         let service = Arc::new(KeyService::default());
         let (verifier, task) = verifier_for(service.clone()).await;
         let signed = token("alice", json!({}));
         assert!(verifier.verify(&signed).await.is_ok());
         service.set_unavailable(true);
-        elapse(Duration::from_hours(24)).await;
+        elapse(CACHE_TTL).await;
         assert_eq!(
             verifier.verify(&signed).await.ok(),
             ResourceOwner::verified("https://idp.test", "alice")
@@ -633,6 +647,23 @@ mod tests {
         elapse(RETRY_AFTER_FAILURE).await;
         assert!(verifier.verify(&signed).await.is_ok());
         assert_eq!(service.requests(), 2);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn retained_keys_stop_verifying_after_the_maximum_age() {
+        let service = Arc::new(KeyService::default());
+        let (verifier, task) = verifier_for(service.clone()).await;
+        let signed = token("alice", json!({}));
+        assert!(verifier.verify(&signed).await.is_ok());
+        service.set_unavailable(true);
+        elapse(MAX_KEY_AGE.saturating_sub(Duration::from_secs(1))).await;
+        assert!(verifier.verify(&signed).await.is_ok());
+        elapse(RETRY_AFTER_FAILURE).await;
+        let reason = verifier.verify(&signed).await.unwrap_err();
+        assert!(reason.contains("too old"), "{reason}");
+        assert!(reason.contains("could not be fetched"), "{reason}");
+        assert_eq!(service.requests(), 3);
         task.abort();
     }
 
