@@ -212,8 +212,9 @@ model, a transcript, or an uploaded file.
 - The `all` scope and both `admin` scopes are refused, so the token cannot
   carry site administration.
 - Every argument and every secret target is checked before the token exists.
-- The value is written to each secret and then dropped. It is never returned
-  or logged.
+- The value is written to each secret and then dropped. The server does not
+  return or log it. If Gitea does not confirm the creation, its reply is
+  returned as it came, and a token in it is returned too.
 - A write counts as refused only when it was never sent or Gitea answered with
   a 4xx status. Any other failure, such as a proxy's 502, is reported as
   `unknown`, because the request may have reached Gitea.

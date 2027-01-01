@@ -1103,7 +1103,12 @@ impl GiteaMcp {
         if !token_to_secrets::token_may_exist(error) {
             return upstream_failure(error);
         }
-        tracing::warn!(target: "gitea_server::diagnostics", %error, token_name = arguments.name,
+        // Gitea's reply can hold the new token, so the log only names its status.
+        let cause = match error {
+            ApiError::Upstream { status, .. } => format!("Gitea returned HTTP {status}"),
+            _ => error.to_string(),
+        };
+        tracing::warn!(target: "gitea_server::diagnostics", cause, token_name = arguments.name,
             username = arguments.username, "a token may have been created");
         // Whatever the status says, whether a token exists is unknown, so the
         // outcome is reported as unknown rather than settled. The recovery

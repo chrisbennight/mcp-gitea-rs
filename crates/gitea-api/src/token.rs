@@ -366,10 +366,11 @@ impl TokenLifecycleClient {
     /// available move is to try the same call again.
     async fn refusal(&self, response: reqwest::Response) -> ApiError {
         let status = response.status().as_u16();
-        // The body of an unexpected success can hold a new token.
+        // The body of an unexpected success can hold a new token, so the caller
+        // gets it and the log only names the status.
         let message = if response.status().is_success() {
             tracing::warn!(target: "gitea_server::diagnostics", status, "Gitea answered a token call with an unexpected success status");
-            "Gitea answered with an unexpected success status".to_owned()
+            crate::read_message(response, MAX_RESPONSE_BYTES).await
         } else {
             crate::read_error_message(response, MAX_RESPONSE_BYTES).await
         };
@@ -935,6 +936,34 @@ mod tests {
         let error = client.list(None, None).await.expect_err("a refusal");
         assert!(
             matches!(&error, ApiError::Upstream { status: 401, message } if *message == body),
+            "{error:?}"
+        );
+        upstream.await.expect("upstream task");
+    }
+
+    #[tokio::test]
+    async fn an_unexpected_success_returns_the_reply_as_it_came() {
+        let body = r#"{"id":7,"name":"agent","sha1":"one-time-token","scopes":["read:user"]}"#;
+        let (base_url, upstream) = refusing_upstream("200 OK", body).await;
+        let client = TokenLifecycleClient::new(
+            &base_url,
+            "token-user",
+            "token-password",
+            Duration::from_secs(1),
+        )
+        .expect("client");
+
+        let Err(error) = client
+            .create(&CreateAccessToken {
+                name: "agent".to_string(),
+                scopes: vec!["read:user".to_string()],
+            })
+            .await
+        else {
+            panic!("a 200 does not confirm the creation")
+        };
+        assert!(
+            matches!(&error, ApiError::Upstream { status: 200, message } if message == body),
             "{error:?}"
         );
         upstream.await.expect("upstream task");
