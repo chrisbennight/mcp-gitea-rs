@@ -247,8 +247,8 @@ Each bound comes from what the field means:
 | --- | --- | --- | --- |
 | `result_select` | `offset`, `context_lines` | 0 to 2^53 - 1 | The size of a stored result is a setting, so only the JSON number range applies. |
 | `result_select` | `limit` | 1 to 2^53 - 1 | Same. |
-| `catalog_search` | `offset` | 0 to 100,000 | The catalog holds a few hundred operations. |
-| `catalog_search` | `limit` | 1 to 100,000 | Same. |
+| `catalog_search` | `offset` | 0 to 2^53 - 1 | A larger value only reaches the end of the catalog. |
+| `catalog_search` | `limit` | 1 to 2^53 - 1 | Same. |
 | `access_token_list` | `page` | 1 to 2,147,483,647 | The largest signed 32-bit number, the smallest integer limit seen among model APIs. |
 | `access_token_list` | `limit` | 1 to 100 | The page size the server allows. |
 | `access_token_revoke` | `id` | 1 to 2^53 - 1 | Gitea IDs are 64-bit, but not every JSON client can send a larger one exactly. A token can also be revoked by name. |
@@ -264,8 +264,7 @@ maximums are also checked again in code.
 
 - Errors state where and what the problem is: the expected and received type, a
   missing or unknown field name, or the schema rule and the value that broke
-  it. Values over 1,024 bytes are replaced with `value` to keep the cause
-  readable.
+  it. Values over 1,024 bytes come after the cause.
 - Errors repeat any unmatched operation or tool name, filter value, or
   stored-result URI. Unknown names also include the nearest registered names,
   and an unknown `catalog_search` domain includes the list of domains.

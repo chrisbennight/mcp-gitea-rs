@@ -150,17 +150,22 @@ pub(crate) fn token_may_exist(error: &gitea_api::ApiError) -> bool {
 }
 
 /// Classify the cleanup of an unused token: `revoked`, `failed` (it
-/// definitely still exists), or `unknown`.
-pub(crate) fn revocation_outcome(result: Result<(), gitea_api::ApiError>) -> &'static str {
+/// definitely still exists), or `unknown`, with the reason for a failure.
+pub(crate) fn revocation_outcome(
+    result: Result<(), gitea_api::ApiError>,
+) -> (&'static str, Option<String>) {
     match result {
         // A 404 means the token is already gone, which is what revocation
         // was for.
-        Ok(()) | Err(gitea_api::ApiError::Upstream { status: 404, .. }) => "revoked",
-        Err(error) => match error.call_outcome() {
-            gitea_api::CallOutcome::NotSent => "failed",
-            gitea_api::CallOutcome::Completed { status } if definitely_refused(status) => "failed",
-            gitea_api::CallOutcome::Completed { .. } | gitea_api::CallOutcome::Unknown => "unknown",
-        },
+        Ok(()) | Err(gitea_api::ApiError::Upstream { status: 404, .. }) => ("revoked", None),
+        Err(error) => {
+            let outcome = if token_may_exist(&error) {
+                "unknown"
+            } else {
+                "failed"
+            };
+            (outcome, Some(error.to_string()))
+        }
     }
 }
 
@@ -288,9 +293,16 @@ fn output_schema() -> Map<String, Value> {
                 "type": "string",
                 "enum": ["not_needed", "revoked", "failed", "unknown"],
                 "description": "Cleanup of a token no secret received: not_needed when any secret may hold it, otherwise revoked, failed (the token still exists), or unknown."
-            }
+            },
+            "revocation_reason": {"type": ["string", "null"], "description": "Why the cleanup failed."}
         }),
-        &["username", "token", "secrets", "revocation"],
+        &[
+            "username",
+            "token",
+            "secrets",
+            "revocation",
+            "revocation_reason",
+        ],
     )
 }
 
@@ -386,10 +398,10 @@ mod tests {
                 message: String::new(),
             })
         };
-        assert_eq!(revocation_outcome(Ok(())), "revoked");
-        assert_eq!(revocation_outcome(refusal(404)), "revoked");
-        assert_eq!(revocation_outcome(refusal(403)), "failed");
-        assert_eq!(revocation_outcome(refusal(502)), "unknown");
+        assert_eq!(revocation_outcome(Ok(())).0, "revoked");
+        assert_eq!(revocation_outcome(refusal(404)).0, "revoked");
+        assert_eq!(revocation_outcome(refusal(403)).0, "failed");
+        assert_eq!(revocation_outcome(refusal(502)).0, "unknown");
     }
 
     #[test]

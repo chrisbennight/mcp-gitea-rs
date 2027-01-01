@@ -1286,7 +1286,7 @@ mod tests {
         assert!(body["result"].get("structuredContent").is_none(), "{body}");
         assert_eq!(
             body["result"]["content"][0]["text"],
-            "server_version does not accept arguments"
+            "server_version does not accept arguments; received `unexpected`"
         );
 
         let unknown = serde_json::json!({"jsonrpc":"2.0", "id":3, "method":"tools/call",

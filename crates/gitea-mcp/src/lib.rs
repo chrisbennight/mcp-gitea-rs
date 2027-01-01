@@ -727,13 +727,9 @@ impl GiteaMcp {
             return self.client_file_result(tool, params.arguments);
         }
         if params.name == SERVER_VERSION_TOOL {
-            if params
-                .arguments
-                .as_ref()
-                .is_some_and(|arguments| !arguments.is_empty())
-            {
+            if let Some(name) = params.arguments.iter().flat_map(Map::keys).next() {
                 return Err(McpError::invalid_params(
-                    format!("{SERVER_VERSION_TOOL} does not accept arguments"),
+                    format!("{SERVER_VERSION_TOOL} does not accept arguments; received `{name}`"),
                     None,
                 ));
             }
@@ -1097,14 +1093,14 @@ impl GiteaMcp {
         }
         drop(secret_value);
         audit.secrets_stored = outcomes.iter().filter(|o| o.outcome == "stored").count();
-        let revocation = if outcomes.iter().all(|o| o.outcome == "refused") {
+        let (revocation, revocation_reason) = if outcomes.iter().all(|o| o.outcome == "refused") {
             token_to_secrets::revocation_outcome(
                 token_client
                     .revoke_for(&arguments.username, &AccessTokenSelector::Id(created.id))
                     .await,
             )
         } else {
-            "not_needed"
+            ("not_needed", None)
         };
         let complete = audit.secrets_stored == outcomes.len();
         audit.event = if complete { "stored" } else { "incomplete" };
@@ -1114,6 +1110,7 @@ impl GiteaMcp {
             "token": {"id": created.id, "name": created.name, "scopes": created.scopes},
             "secrets": outcomes,
             "revocation": revocation,
+            "revocation_reason": revocation_reason,
         });
         let mut response = self.bound_value(token_to_secrets::TOOL_NAME, &value, false)?;
         response.is_error = Some(!complete);
@@ -1681,7 +1678,13 @@ pub(crate) fn describe_schema_error(error: &jsonschema::ValidationError<'_>) -> 
             }
         }
         _ if error.instance().to_string().len() > 1024 => {
-            let _ = write!(message, ": {}", error.masked());
+            // The cause goes first, because a long reply is shortened at its end.
+            let _ = write!(
+                message,
+                ": {}; the value is {}",
+                error.masked(),
+                error.instance()
+            );
         }
         _ => {
             let _ = write!(message, ": {error}");
@@ -3515,7 +3518,10 @@ mod tests {
             .invoke_tool(request)
             .await
             .expect_rejection("unknown arguments must fail");
-        assert_eq!(error, "server_version does not accept arguments");
+        assert_eq!(
+            error,
+            "server_version does not accept arguments; received `ignored`"
+        );
     }
 
     /// Every integer schema below `schema`, with its JSON Pointer.
@@ -6016,7 +6022,8 @@ mod tests {
                     {"owner": "owner", "repo": "one", "name": "RELEASE_TOKEN", "outcome": "stored", "status": 201, "reason": null},
                     {"owner": "owner", "repo": "two", "name": "RELEASE_TOKEN", "outcome": "stored", "status": 204, "reason": null}
                 ],
-                "revocation": "not_needed"
+                "revocation": "not_needed",
+                "revocation_reason": null
             }))
         );
         let rendered = format!("{result:?}");
@@ -6457,6 +6464,7 @@ mod tests {
 
         let content = result.structured_content.expect("report");
         assert_eq!(content["revocation"], json!("failed"));
+        assert!(content["revocation_reason"].is_string());
     }
 
     async fn loopback_basic(

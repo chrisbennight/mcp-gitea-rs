@@ -94,9 +94,9 @@ pub(crate) const MAX_NAME_CHARS: usize = 128;
 const MAX_QUERY_CHARS: usize = 256;
 const MAX_DOMAIN_CHARS: usize = 64;
 
-/// Largest `limit` and `offset` for `catalog_search`. The catalog holds a few
-/// hundred operations, so this leaves ample room while staying a small number.
-const MAX_SEARCH_COUNT: i64 = 100_000;
+/// Largest `limit` and `offset` for `catalog_search`: what JSON clients can
+/// send exactly.
+const MAX_SEARCH_COUNT: i64 = crate::MAX_EXACT_JSON_INTEGER;
 const SEARCH_LIMIT_RANGE: crate::IntegerRange = crate::IntegerRange::new(1, MAX_SEARCH_COUNT);
 const SEARCH_OFFSET_RANGE: crate::IntegerRange = crate::IntegerRange::new(0, MAX_SEARCH_COUNT);
 
