@@ -262,6 +262,11 @@ async fn apply_labels(
         "issueListLabels",
         owner,
         repository,
+        |item| {
+            declared
+                .iter()
+                .any(|body| body.get("name") == item.get("name"))
+        },
     )
     .await
     else {
@@ -318,6 +323,10 @@ async fn apply_hooks(
     if declared.is_empty() {
         return true;
     }
+    let identities: Vec<_> = declared
+        .iter()
+        .map(|body| hook_identity(body).ok())
+        .collect();
     let Some(existing) = load_inventory(
         client,
         result,
@@ -325,6 +334,7 @@ async fn apply_hooks(
         "repoListHooks",
         owner,
         repository,
+        |item| identities.contains(&hook_identity_value(item)),
     )
     .await
     else {
@@ -391,6 +401,11 @@ async fn apply_deploy_keys(
         "repoListKeys",
         owner,
         repository,
+        |item| {
+            declared
+                .iter()
+                .any(|body| body.get("title") == item.get("title"))
+        },
     )
     .await
     else {
@@ -560,6 +575,8 @@ async fn apply_secrets(
     true
 }
 
+/// Read every page of a repository's list and keep only the `wanted` items, so
+/// that a long list does not fill the memory.
 async fn load_inventory(
     client: &GiteaClient,
     result: &mut BootstrapResult,
@@ -567,6 +584,7 @@ async fn load_inventory(
     operation_id: &'static str,
     owner: &str,
     repository: &str,
+    wanted: impl Fn(&Value) -> bool,
 ) -> Option<Vec<Value>> {
     let mut inventory = Vec::new();
     let mut earlier_pages = Vec::new();
@@ -602,7 +620,7 @@ async fn load_inventory(
                     );
                     return None;
                 }
-                inventory.extend(items.iter().cloned());
+                inventory.extend(items.iter().filter(|item| wanted(item)).cloned());
                 page += 1;
             }
             Ok(response) => {

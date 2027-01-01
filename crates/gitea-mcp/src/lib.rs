@@ -529,7 +529,8 @@ impl GiteaMcp {
     /// envelope — status, declared headers — that these results do not have.
     /// Below the ceiling both are identical, and above it both displace the same
     /// way through the same store and the same fitting step, so the ceiling is a
-    /// property of the reply rather than of which branch built it.
+    /// property of the reply rather than of which branch built it. Only a value
+    /// that cannot be stored is returned whole above the ceiling.
     fn bound_value(
         &self,
         tool: &str,
@@ -554,6 +555,14 @@ impl GiteaMcp {
         let stored = self
             .store
             .insert(tool, "application/json", sensitive, payload);
+        if stored.is_err() {
+            // The value can hold the only copy of a new token or say which
+            // changes were made, so it is returned whole instead of dropped.
+            let mut inline = CallToolResult::structured(value.clone());
+            inline.is_error = Some(false);
+            inline.meta = result_meta(sensitive, None);
+            return Ok(inline);
+        }
         let mut summary = json!({
             "tool": tool,
             "payload": self.retention(stored.as_ref(), payload_bytes_len),
@@ -821,14 +830,16 @@ impl GiteaMcp {
         guidance: &str,
         meta: Option<MetaObject>,
     ) -> CallToolResult {
+        let ceiling = self.policy.context_ceiling_bytes;
         let mut result =
             CallToolResult::error(vec![ContentBlock::text(format!("{message}{guidance}"))]);
         result.meta = meta;
-        let excess = measured_len(&result).saturating_sub(self.policy.context_ceiling_bytes);
-        if excess > 0 {
-            let mut keep = message
-                .len()
-                .saturating_sub(excess + TRUNCATION_MARKER.len());
+        if measured_len(&result) <= ceiling {
+            return result;
+        }
+        // Escaping makes the serialized length differ from the text length, so
+        // search for the longest start of the message whose result still fits.
+        let shorten = |result: &mut CallToolResult, mut keep: usize| {
             while !message.is_char_boundary(keep) {
                 keep -= 1;
             }
@@ -836,7 +847,18 @@ impl GiteaMcp {
                 "{}{TRUNCATION_MARKER}{guidance}",
                 &message[..keep]
             ))];
+        };
+        let (mut keep, mut too_long) = (0, message.len().min(ceiling) + 1);
+        while too_long - keep > 1 {
+            let middle = usize::midpoint(keep, too_long);
+            shorten(&mut result, middle);
+            if measured_len(&result) <= ceiling {
+                keep = middle;
+            } else {
+                too_long = middle;
+            }
         }
+        shorten(&mut result, keep);
         result
     }
 
@@ -4839,6 +4861,16 @@ mod tests {
         assert!(text.ends_with(&guidance), "{text}");
         assert!(text.contains(TRUNCATION_MARKER), "{text}");
 
+        // Escaping can double the text, and the cause at its start still stays.
+        let quotes = format!(
+            "unknown field: {}",
+            "\"".repeat(MINIMUM_CONTEXT_CEILING_BYTES)
+        );
+        let result = mcp.failure_result(&quotes, "", None);
+        assert!(measured_len(&result) <= MINIMUM_CONTEXT_CEILING_BYTES);
+        let text = rejection_text(Ok(result), "an explanation full of quotes");
+        assert!(text.starts_with("unknown field: \"\"\""), "{text}");
+
         let short = mcp.failure_result("arguments do not match", "", None);
         assert_eq!(
             rejection_text(Ok(short), "a short explanation"),
@@ -7022,6 +7054,17 @@ mod tests {
             Some(&Value::Bool(true)),
             "the store was told what it was holding"
         );
+    }
+
+    #[test]
+    fn a_result_that_cannot_be_stored_is_returned_whole() {
+        let mut policy = small_policy(1024);
+        policy.limits.max_object_bytes = 1024;
+        let value = json!({"token": "only copy", "name": "x".repeat(65_536)});
+        let result = bounded_mcp(policy)
+            .bound_value(ACCESS_TOKEN_CREATE_TOOL, &value, true)
+            .expect("bounded");
+        assert_eq!(result.structured_content, Some(value));
     }
 
     #[test]

@@ -30,6 +30,9 @@ There are two limits:
   was dropped. It is still reported as a success, so a caller does not repeat a
   change that already happened.
 
+The report of a server tool, such as `repository_bootstrap` or
+`access_token_to_secrets`, is returned whole if it cannot be stored.
+
 The reply limit applies to the successful results of every tool, and to the
 explanation in a rejected or failed call, which is shortened if it would not
 fit. Of an error response from Gitea, up to 64 KiB is read.

@@ -451,10 +451,7 @@ async fn enforce_body_limit(
     let (parts, body) = request.into_parts();
     let max_bytes = state.max_bytes.saturating_add(APPROVAL_TOKEN_ALLOWANCE);
     let response = match tokio::time::timeout(state.body_timeout, to_bytes(body, max_bytes)).await {
-        Ok(Ok(bytes))
-            if bytes.len() > state.max_bytes
-                && !bytes.windows(14).any(|part| part == b"approval_token") =>
-        {
+        Ok(Ok(bytes)) if bytes.len() > state.max_bytes && !has_approval_token(&bytes) => {
             body_failure("gitea", &axum::Error::new("length limit exceeded"))
         }
         Ok(Ok(bytes)) => {
@@ -492,6 +489,11 @@ pub async fn healthcheck(host: &str, port: u16) -> anyhow::Result<()> {
 /// Room for the `approval_token` argument above the request size limit, so that
 /// a request that was approved also fits when it is repeated with its token.
 const APPROVAL_TOKEN_ALLOWANCE: usize = 128;
+
+fn has_approval_token(body: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(body)
+        .is_ok_and(|call| call["params"]["arguments"]["approval_token"].is_string())
+}
 
 #[cfg(test)]
 mod tests {
@@ -1362,14 +1364,18 @@ mod tests {
             Router::new().route("/mcp", post(|| async { StatusCode::OK })),
             &settings,
         );
-        let token = r#","approval_token":"0123456789012345678901234567890123456789012""#;
-        for (extra, expected) in [
-            (token.to_owned(), StatusCode::OK),
-            ("x".repeat(token.len()), StatusCode::PAYLOAD_TOO_LARGE),
+        let token = "0123456789012345678901234567890123456789012";
+        for (name, expected) in [
+            ("approval_token", StatusCode::OK),
+            (r"approval\u005ftoken", StatusCode::OK),
+            ("mentions approval_token", StatusCode::PAYLOAD_TOO_LARGE),
         ] {
+            let call = |padding: &str| {
+                format!(r#"{{"params":{{"arguments":{{"{name}":"{token}","text":"{padding}"}}}}}}"#)
+            };
+            let padding = settings.max_request_bytes + 100 - call("").len();
             let mut request = authenticated_request();
-            *request.body_mut() =
-                Body::from("x".repeat(settings.max_request_bytes) + extra.as_str());
+            *request.body_mut() = Body::from(call(&"x".repeat(padding)));
             let response = app.clone().oneshot(request).await.unwrap();
             assert_eq!(response.status(), expected);
         }
