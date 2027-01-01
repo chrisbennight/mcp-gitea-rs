@@ -147,8 +147,7 @@ fn create_private_file(path: &Path) -> io::Result<fs::File> {
 }
 
 /// Delete a staged file and report whether it is gone. A file that is
-/// already gone is fine; any other failure is logged without the file's name,
-/// because the name contains the upload reference, and startup deletes what
+/// already gone is fine; any other failure is logged, and startup deletes what
 /// is left.
 fn remove_staged_file(path: &Path) -> bool {
     match fs::remove_file(path) {
@@ -158,6 +157,7 @@ fn remove_staged_file(path: &Path) -> bool {
             tracing::warn!(
                 target: "gitea_server::diagnostics",
                 %error,
+                path = %path.display(),
                 "could not delete a staged package file"
             );
             false

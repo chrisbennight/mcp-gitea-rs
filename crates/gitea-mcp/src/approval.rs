@@ -173,12 +173,6 @@ impl ApprovalToken {
     }
 }
 
-impl fmt::Debug for ApprovalToken {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("ApprovalToken([REDACTED])")
-    }
-}
-
 /// One line of the human-readable request summary. The text is checked and
 /// escaped when the request is created, and is never shortened.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]

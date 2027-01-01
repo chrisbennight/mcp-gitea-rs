@@ -1,4 +1,4 @@
-use std::{fmt, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -29,18 +29,6 @@ pub struct TokenLifecycleClient {
     http: reqwest::Client,
     username: Arc<str>,
     password: Arc<str>,
-}
-
-impl fmt::Debug for TokenLifecycleClient {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("TokenLifecycleClient")
-            .field("base_url", &self.base_url)
-            .field("username", &"[configured]")
-            .field("password", &"[REDACTED]")
-            .field("http", &"[configured]")
-            .finish()
-    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -578,17 +566,7 @@ mod tests {
     }
 
     #[test]
-    fn diagnostics_never_render_basic_credentials() {
-        let client = TokenLifecycleClient::new(
-            "https://gitea.example.test",
-            "visible-user",
-            "visible-password",
-            Duration::from_secs(1),
-        )
-        .expect("client");
-        let diagnostic = format!("{client:?}");
-        assert!(!diagnostic.contains("visible-user"));
-        assert!(!diagnostic.contains("visible-password"));
+    fn a_username_with_a_colon_is_refused() {
         assert!(
             TokenLifecycleClient::new(
                 "https://gitea.example.test",

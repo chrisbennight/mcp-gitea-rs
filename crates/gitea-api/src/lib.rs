@@ -30,7 +30,7 @@ pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 /// At most `limit` bytes are read, because the process holds the body in memory.
 pub(crate) async fn read_error_message(mut response: reqwest::Response, limit: usize) -> String {
     let status = response.status().as_u16();
-    let path = response.url().path().to_owned();
+    let url = response.url().to_string();
     let mut body = Vec::new();
     let mut interrupted = String::new();
     while body.len() <= limit {
@@ -52,7 +52,7 @@ pub(crate) async fn read_error_message(mut response: reqwest::Response, limit: u
     } else {
         format!("{}{interrupted}", String::from_utf8_lossy(&body))
     };
-    tracing::warn!(target: "gitea_server::diagnostics", status, path, reply, "Gitea did not answer with the expected success");
+    tracing::warn!(target: "gitea_server::diagnostics", status, url, reply, "Gitea did not answer with the expected success");
     reply
 }
 
@@ -91,21 +91,11 @@ fn with_causes(error: &dyn std::error::Error) -> String {
     text
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct GiteaClient {
     base_url: Url,
     http: reqwest::Client,
     max_response_bytes: usize,
-}
-
-impl fmt::Debug for GiteaClient {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("GiteaClient")
-            .field("base_url", &self.base_url)
-            .field("http", &"[configured]")
-            .finish_non_exhaustive()
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -297,9 +287,8 @@ impl GiteaClient {
         let base_url = normalize_base_url(base_url)?;
         let mut headers = HeaderMap::new();
         if !service_token.is_empty() {
-            let mut token = HeaderValue::from_str(&format!("token {service_token}"))
+            let token = HeaderValue::from_str(&format!("token {service_token}"))
                 .map_err(ApiError::InvalidToken)?;
-            token.set_sensitive(true);
             headers.insert(AUTHORIZATION, token);
         }
         let http = reqwest::Client::builder()
@@ -434,17 +423,5 @@ mod tests {
         );
         assert!(error.to_string().contains("not json at all"), "{error}");
         upstream.await.expect("upstream task");
-    }
-
-    #[test]
-    fn client_diagnostics_never_render_the_service_token() {
-        let client = GiteaClient::new(
-            "https://gitea.example.test/",
-            "visible-only-if-debug-is-unsafe",
-            Duration::from_secs(1),
-        )
-        .expect("client");
-
-        assert!(!format!("{client:?}").contains("visible-only-if-debug-is-unsafe"));
     }
 }

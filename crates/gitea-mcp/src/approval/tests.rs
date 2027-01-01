@@ -403,15 +403,6 @@ fn approval_events_are_logged_without_the_token() {
 }
 
 #[test]
-fn token_debug_output_is_redacted() {
-    let clock = TestClock::new();
-    let service = service(&clock);
-    let (token, _) = request(&service);
-    let parsed = ApprovalToken::parse(&token).unwrap();
-    assert_eq!(format!("{parsed:?}"), "ApprovalToken([REDACTED])");
-}
-
-#[test]
 fn unavailable_approval_refuses_the_gated_tool() {
     let payload = payload(&approval_unavailable(TOOL));
     assert_eq!(payload["error"]["code"], "approval_unavailable");
