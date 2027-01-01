@@ -129,7 +129,7 @@ impl GiteaMcp {
 
 /// The same link on the HTTPS origin clients can reach.
 fn at_origin(mut link: TransferDescriptor, origin: &str) -> TransferDescriptor {
-    let path = link.url.find("/files/").unwrap_or_default();
+    let path = link.url.rfind("/files/").unwrap_or_default();
     link.url.replace_range(..path, origin);
     link.transport = "https";
     link

@@ -904,7 +904,7 @@ mod tests {
             gitea_api::GiteaClient::new(&upstream, "fixture", Duration::from_secs(5)).unwrap(),
         );
         let files =
-            gitea_mcp::files::FilePlane::new("http://127.0.0.1", Duration::from_secs(30)).unwrap();
+            gitea_mcp::files::FilePlane::new("http://files", Duration::from_secs(30)).unwrap();
         let cancel = CancellationToken::new();
         let (origin, server_task) = serve(
             crate::server::router(&settings, client, None, Some(files), &cancel).expect("router"),
