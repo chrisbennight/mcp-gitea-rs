@@ -1,10 +1,11 @@
 //! Create an access token for another, non-administrator Gitea account and
 //! store it straight into repository Actions secrets.
 //!
-//! The token value never leaves this process: it is not returned, logged, or
-//! retained. This is what lets an automated caller give a workflow its own
-//! narrowly scoped identity without the value passing through a model, a
-//! transcript, or a file the caller has to upload.
+//! The server does not return, log, or retain the token value. Only a reply
+//! from Gitea that does not confirm the creation is passed on as it came. This
+//! is what lets an automated caller give a workflow its own narrowly scoped
+//! identity without the value passing through a model, a transcript, or a file
+//! the caller has to upload.
 
 use std::{borrow::Cow, collections::BTreeSet, sync::Arc};
 
@@ -192,7 +193,7 @@ pub fn tool() -> Tool {
     let mut tool = Tool::new(
         Cow::Borrowed(TOOL_NAME),
         Cow::Borrowed(
-            "Create a scoped access token for another Gitea account and store it directly as one or more repository Actions secrets. The target must not be a site administrator, prohibited from signing in, or inactive. The all and admin scopes are refused. The token value is never returned.",
+            "Create a scoped access token for another Gitea account and store it directly as one or more repository Actions secrets. The target must not be a site administrator, prohibited from signing in, or inactive. The all and admin scopes are refused. The token value is not part of the result; if Gitea does not confirm the creation, its reply is returned as it came.",
         ),
         Arc::new(crate::json_object_schema(
             json!({

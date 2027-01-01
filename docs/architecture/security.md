@@ -212,8 +212,9 @@ model, a transcript, or an uploaded file.
 - The `all` scope and both `admin` scopes are refused, so the token cannot
   carry site administration.
 - Every argument and every secret target is checked before the token exists.
-- The value is written to each secret and then dropped. It is never returned
-  or logged.
+- The value is written to each secret and then dropped. The server does not
+  return or log it. If Gitea does not confirm the creation, its reply is
+  returned as it came, and a token in it is returned too.
 - A write counts as refused only when it was never sent or Gitea answered with
   a 4xx status. Any other failure, such as a proxy's 502, is reported as
   `unknown`, because the request may have reached Gitea.
@@ -249,7 +250,9 @@ model, a transcript, or an uploaded file.
 
 - The server does not add its own credentials or a new token value to logs or
   errors. Text from Gitea or a proxy is passed on unchanged, so a credential
-  that it quotes appears in the error and the log.
+  that it quotes appears in the error and the log. A reply with an unexpected
+  success status to a token call can hold a new token, so it appears only in the
+  error, which is marked sensitive.
 - Production logs contain only this service's own diagnostics. Logging from
   dependencies cannot be turned on, because the MCP library can log complete
   requests and results. Tests check this after dependency updates.
