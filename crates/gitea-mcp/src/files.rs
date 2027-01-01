@@ -19,7 +19,6 @@ use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 use zeroize::{Zeroize, Zeroizing};
 
-mod client;
 mod downloads;
 mod packages;
 pub use downloads::{AUTHORIZE_DOWNLOAD, AuthorizeDownloadParams, AuthorizeDownloadResult};
@@ -172,7 +171,6 @@ pub struct FilePlane {
     tickets: Mutex<HashMap<String, Ticket>>,
     staged: Mutex<HashMap<String, Staged>>,
     downloads: Mutex<HashMap<String, downloads::DownloadTicket>>,
-    client_uploads: Mutex<HashMap<String, client::ClientUpload>>,
     packages: Option<packages::Packages>,
 }
 
@@ -218,7 +216,6 @@ impl FilePlane {
             tickets: Mutex::new(HashMap::new()),
             staged: Mutex::new(HashMap::new()),
             downloads: Mutex::new(HashMap::new()),
-            client_uploads: Mutex::new(HashMap::new()),
             packages: staging.map(packages::Packages::new),
         });
         let weak = Arc::downgrade(&plane);
@@ -387,14 +384,11 @@ impl FilePlane {
             .strip_prefix(PACKAGE_STAGED_PREFIX)
             .filter(|id| packages::is_token(id))
             .ok_or(FileError::Unavailable)?;
-        let package = self
-            .packages
+        self.packages
             .as_ref()
             .ok_or(FileError::Unavailable)?
             .take(id)
-            .await?;
-        self.forget_client_upload(uri);
-        Ok(package)
+            .await
     }
 
     /// Consume one upload ticket and stage its verified bytes in memory.
@@ -506,7 +500,6 @@ impl FilePlane {
         if Instant::now() > staged.expires_at {
             return Err(FileError::Unavailable);
         }
-        self.forget_client_upload(uri);
         Ok(Zeroizing::new(std::mem::take(&mut staged.bytes)))
     }
 
@@ -515,7 +508,6 @@ impl FilePlane {
         lock(&self.tickets).retain(|_, ticket| now <= ticket.expires_at);
         lock(&self.staged).retain(|_, staged| now <= staged.expires_at);
         lock(&self.downloads).retain(|_, ticket| now <= ticket.expires_at);
-        lock(&self.client_uploads).retain(|_, upload| now <= upload.expires_at);
         if let Some(packages) = &self.packages {
             packages.sweep(now);
         }
@@ -630,20 +622,6 @@ mod tests {
             plane.take_secret(&authorized.file.uri),
             Err(FileError::Unavailable)
         ));
-    }
-
-    #[test]
-    fn a_used_client_upload_is_forgotten() {
-        let plane = FilePlane::new("https://files.test", Duration::from_mins(1)).unwrap();
-        let (uri, link) = plane
-            .prepare_upload("https://files.test", None, AuthorizeUploadParams::default())
-            .unwrap();
-        let id = link.url.rsplit('/').next().unwrap();
-        let credential = &link.headers[TRANSFER_CREDENTIAL_HEADER];
-        plane.receive(id, credential, b"made-up value").unwrap();
-        let staged = plane.resolve_upload(None, uri).unwrap();
-        plane.take_secret(&staged).unwrap();
-        assert!(lock(&plane.client_uploads).is_empty());
     }
 
     #[test]

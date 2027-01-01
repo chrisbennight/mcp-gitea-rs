@@ -152,7 +152,7 @@ request, so missing credentials cannot leave a partially created repository.
 Configured credentials are validated at startup; malformed credentials are not
 silently treated as an unavailable optional feature.
 
-File upload requires `files/authorizeUpload`, the `x-mcp-file` argument extension,
+Without `prepare_upload`, file upload requires `files/authorizeUpload`, the `x-mcp-file` argument extension,
 and the returned upload URL/header contract. A secret value stays in bounded
 process memory, is consumed once, and is never returned. Use a bare origin without a path
 prefix. Uploads and retained results are not durable across process restarts;
@@ -167,8 +167,8 @@ else. The service token needs the `write:package` scope, and Gitea's own
 package size and quota limits still apply to its account.
 Hosts can use `files/authorizeDownload` as the owning identity to obtain a
 short-lived grant for a retained result. Download authorization preserves size,
-digest, and sensitivity metadata; transfer headers stay inside the host runtime.
+digest, and sensitivity metadata; its transfer headers stay inside the host runtime.
 The `GITEA_MCP_FILE_CLIENT_ORIGIN` proxy must forward `PUT /files/upload/{id}` and
-`GET /files/download/{id}` to this server without proxy sign-in. The one-use
+`GET /files/download/{id}` to this server without proxy sign-in. The short-lived
 credential in the request header authorizes each transfer.
 Do not promise multi-user isolation from a shared bearer.

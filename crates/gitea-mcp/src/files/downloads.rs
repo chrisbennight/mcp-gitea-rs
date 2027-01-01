@@ -17,8 +17,6 @@ pub(super) struct DownloadTicket {
     credential_hash: [u8; 32],
     store: Weak<ResourceStore>,
     uri: String,
-    /// Set for a link from `prepare_download`, which works once.
-    pub(super) once: bool,
     pub(super) expires_at: Instant,
 }
 
@@ -58,7 +56,6 @@ impl FilePlane {
                 credential_hash: sha256(credential.as_bytes()),
                 store: Arc::downgrade(store),
                 uri: params.uri.clone(),
-                once: false,
                 expires_at: Instant::now() + self.ttl,
             },
         );
@@ -93,7 +90,7 @@ impl FilePlane {
             return Err(FileError::Unauthorized);
         }
         self.sweep();
-        let mut tickets = lock(&self.downloads);
+        let tickets = lock(&self.downloads);
         let ticket = tickets.get(id).ok_or(FileError::Unauthorized)?;
         let presented = sha256(credential.as_bytes());
         let valid: bool =
@@ -101,15 +98,11 @@ impl FilePlane {
         if !valid {
             return Err(FileError::Unauthorized);
         }
-        let stored = ticket
+        ticket
             .store
             .upgrade()
             .and_then(|store| store.read(&ticket.uri))
-            .ok_or(FileError::MissingResult);
-        if ticket.once {
-            tickets.remove(id);
-        }
-        stored
+            .ok_or(FileError::MissingResult)
     }
 }
 

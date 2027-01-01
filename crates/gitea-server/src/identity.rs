@@ -1010,7 +1010,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn prepared_links_work_once_and_uploads_only_for_their_caller() {
+    async fn prepared_links_transfer_a_result_and_a_secret() {
         let fixture = fixture().await;
         let rpc = &fixture.rpc;
         let (alice, bob) = (token("alice", json!({})), token("bob", json!({})));
@@ -1043,43 +1043,18 @@ mod tests {
             call(&bob, "prepare_download", uri.clone()).await["isError"],
             true
         );
-        // A used link is dead, whether or not its transfer finished; a new one
-        // recovers the same result.
-        for _ in 0..2 {
-            let prepared = call(&alice, "prepare_download", uri.clone()).await;
-            let link = &prepared["structuredContent"]["download"];
-            let complete = send(link, "").await.text().await.unwrap();
-            assert_eq!(complete, "fixture log line\n".repeat(8192));
-            assert_eq!(send(link, "").await.status(), StatusCode::FORBIDDEN);
-        }
-        // A gateway's own grant keeps its origin and can be repeated.
-        let (_, _, granted) = rpc
-            .call_sessionless(&alice, "files/authorizeDownload", uri)
-            .await;
-        let mut link = granted["result"]["download"].clone();
-        let path = link["url"]
-            .as_str()
-            .unwrap()
-            .strip_prefix("http://127.0.0.1")
-            .unwrap();
-        link["url"] = json!(format!("https://files.test{path}"));
-        for _ in 0..2 {
-            assert_eq!(send(&link, "").await.status(), StatusCode::OK);
-        }
+        let prepared = call(&alice, "prepare_download", uri).await;
+        let download = send(&prepared["structuredContent"]["download"], "").await;
+        let complete = download.text().await.unwrap();
+        assert_eq!(complete, "fixture log line\n".repeat(8192));
 
         let prepared = call(&alice, "prepare_upload", json!({})).await["structuredContent"].clone();
         let uploaded = send(&prepared["upload"], "made-up value").await;
         assert_eq!(uploaded.status(), StatusCode::NO_CONTENT);
-        assert_eq!(
-            send(&prepared["upload"], "again").await.status(),
-            StatusCode::FORBIDDEN
-        );
         let secret = json!({"owner":"fixture", "repo":"fixture", "name":"FIXTURE", "data_file":prepared["data_file"]});
-        for (identity, refused) in [(&bob, true), (&alice, false), (&alice, true)] {
-            let set = call(identity, "repository_secret_set", secret.clone()).await;
-            assert_eq!(set["isError"], refused, "{set}");
-            assert!(!set.to_string().contains("made-up value"));
-        }
+        let set = call(&alice, "repository_secret_set", secret).await;
+        assert_eq!(set["isError"], false, "{set}");
+        assert!(!set.to_string().contains("made-up value"));
     }
 
     #[tokio::test]

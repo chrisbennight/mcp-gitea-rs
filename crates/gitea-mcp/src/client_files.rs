@@ -14,7 +14,7 @@ use serde_json::{Map, Value, json};
 
 use crate::{
     GiteaMcp,
-    files::{AuthorizeDownloadParams, AuthorizeUploadParams, FileDigest},
+    files::{AuthorizeDownloadParams, AuthorizeUploadParams, FileDigest, TransferDescriptor},
 };
 
 pub(crate) const UPLOAD_TOOL: &str = "prepare_upload";
@@ -38,8 +38,8 @@ pub(crate) fn tools() -> [Tool; 2] {
         tool(
             UPLOAD_TOOL,
             "Upload a file without putting it in context. For repository_secret_set, pass no \
-             arguments (UTF-8 text up to 64 KiB). For package_upload, pass size and sha256. Within \
-             60 seconds, send the exact bytes to upload.url using upload.method and \
+             arguments (UTF-8 text up to 64 KiB). For package_upload (over 64 KiB), pass size and \
+             sha256. Within 60 seconds, send the exact bytes to upload.url using upload.method and \
              upload.headers, then pass data_file to that tool. One use.",
             &json!({
                 "type": "object",
@@ -62,9 +62,9 @@ pub(crate) fn tools() -> [Tool; 2] {
         tool(
             DOWNLOAD_TOOL,
             "Download a complete stored result without putting it in context. Pass a large \
-             result's payload.resource_uri as uri. Within 60 seconds, request download.url using \
-             download.method and download.headers, and save the response to a file. One use; call \
-             again if it fails.",
+             result's payload.resource_uri as uri. The link works for 60 seconds: request \
+             download.url using download.method and download.headers, and save the response to a \
+             file. Call again if it fails.",
             &json!({
                 "type": "object",
                 "properties": {
@@ -114,19 +114,25 @@ impl GiteaMcp {
                 digest: arguments.sha256.as_deref().map(digest).transpose()?,
                 ..AuthorizeUploadParams::default()
             };
-            let (data_file, upload) = files
-                .prepare_upload(origin, self.caller.clone(), params)
-                .map_err(refused)?;
-            json!({"data_file": data_file, "upload": upload})
+            let granted = files.authorize_upload(params).map_err(refused)?;
+            json!({"data_file": granted.file.uri, "upload": at_origin(granted.upload, origin)})
         } else {
             let params = crate::parse_arguments::<AuthorizeDownloadParams>(tool, arguments)?;
-            let download = files
-                .prepare_download(origin, &self.store, params)
+            let granted = files
+                .authorize_download(&self.store, params)
                 .map_err(refused)?;
-            json!({"download": download})
+            json!({"download": at_origin(granted.download, origin)})
         };
         self.bound_value(tool, &value, true)
     }
+}
+
+/// The same link on the HTTPS origin clients can reach.
+fn at_origin(mut link: TransferDescriptor, origin: &str) -> TransferDescriptor {
+    let path = link.url.find("/files/").unwrap_or_default();
+    link.url.replace_range(..path, origin);
+    link.transport = "https";
+    link
 }
 
 /// The hexadecimal form `sha256sum` prints, in the form a grant takes.

@@ -63,7 +63,7 @@ revocation/replacement rather than assuming creation never happened.
 ## File transfers
 
 Ordinary tool-call and resource support do not implement the file-transfer
-extension. `repository_secret_set` and `package_upload` require a client or
+extension. Without the [tools below](#without-the-extension), `repository_secret_set` and `package_upload` require a client or
 gateway that understands `files/authorizeUpload`, the `x-mcp-file` schema
 marker, the returned upload URL and credential, and replacement with the staged
 file reference. Neither SDK check above exercises that extension. Existing
@@ -83,7 +83,7 @@ if the tool reports `sent_outcome_unknown`, list the version's files with
 `api_read` and `listPackageFiles` before uploading again.
 
 Leave `GITEA_MCP_FILE_PUBLIC_ORIGIN` unset unless the client implements that
-contract or uses the [tools below](#without-the-extension). Never paste a secret into a model prompt to compensate for a missing
+contract or uses those tools. Never paste a secret into a model prompt to compensate for a missing
 upload integration. See [configuration](configuration.md) for the transfer
 boundary and [operation responses](operations.md) for result metadata.
 
@@ -115,7 +115,7 @@ authorization, and HTTP tests separately cover the file-transfer extension.
 
 When the operator sets `GITEA_MCP_FILE_CLIENT_ORIGIN`, the server adds two tools for clients whose gateway lacks the extension:
 
-- `prepare_upload` returns `data_file` and an `upload` link. Pass no arguments for a secret, or `size` and hexadecimal `sha256` for a package file. Send the exact bytes to the link, then pass `data_file` to `repository_secret_set` or `package_upload`. Only the caller that prepared it can use it.
+- `prepare_upload` returns `data_file` and an `upload` link. Pass no arguments for a secret, or `size` and hexadecimal `sha256` for a package file. Send the exact bytes to the link, then pass `data_file` to `repository_secret_set` or `package_upload`. The reference works once.
 - `prepare_download` takes a stored result's `resource_uri` as `uri` and returns a `download` link for the complete result.
 
-Links work once and expire in 60 seconds. If a download fails, call `prepare_download` again while the result is still stored. Do not log the link's header or print a secret file.
+Links expire in 60 seconds, and an upload link works once. If a download fails, call `prepare_download` again while the result is still stored. Do not log the link's header or print a secret file.

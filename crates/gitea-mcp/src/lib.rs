@@ -960,12 +960,9 @@ impl GiteaMcp {
         let files = self.files.as_ref().ok_or_else(|| {
             McpError::internal_error("repository secret file uploads are not configured", None)
         })?;
-        let secret = files
-            .resolve_upload(self.caller.as_ref(), arguments.data_file)
-            .and_then(|uri| files.take_secret(&uri))
-            .map_err(|error| {
-                McpError::invalid_params(error.to_string(), Some(json!({"code": error.code()})))
-            })?;
+        let secret = files.take_secret(&arguments.data_file).map_err(|error| {
+            McpError::invalid_params(error.to_string(), Some(json!({"code": error.code()})))
+        })?;
         let response = self
             .client
             .execute_repository_secret(operation, operation_arguments, secret)
@@ -1215,13 +1212,12 @@ impl GiteaMcp {
             )
         })?;
         let send_timeout = staging.send_timeout;
-        let refused = |error: files::FileError| {
-            McpError::invalid_params(error.to_string(), Some(json!({"code": error.code()})))
-        };
-        let staged = files
-            .resolve_upload(self.caller.as_ref(), arguments.data_file.clone())
-            .map_err(refused)?;
-        let package = files.take_package(&staged).await.map_err(refused)?;
+        let package = files
+            .take_package(&arguments.data_file)
+            .await
+            .map_err(|error| {
+                McpError::invalid_params(error.to_string(), Some(json!({"code": error.code()})))
+            })?;
         let (size, sha256) = (package.size, package.sha256);
         // The request owns the staged file until it is finished with it; the
         // file is then closed, deleted, and its share returned in the
