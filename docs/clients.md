@@ -48,8 +48,8 @@ conversation. `resources/list` is a discovery view, not durable storage.
 
 The default server keeps a result for at most 15 minutes from insertion. Reading
 it does not renew that lifetime. Closing an MCP session does not delete results.
-A result can disappear earlier through eviction or a process restart. Each object is limited to 16 MiB, with a shared
-64 MiB budget across identities; a full store may refuse to retain a new payload.
+A result can disappear earlier through eviction or a process restart. By default each object is limited to 16 MiB, with a shared
+64 MiB budget across identities ([settings](configuration.md)); a full store may refuse to retain a new payload.
 Always inspect `payload.retained` before attempting retrieval. These are bounds,
 not a promise that a URI remains available until a deadline.
 

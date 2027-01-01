@@ -198,7 +198,7 @@ impl GiteaClient {
         if !status.is_success() {
             return Err(ApiError::Upstream {
                 status: status.as_u16(),
-                message: read_error_message(response, &self.secrets()).await,
+                message: read_error_message(response).await,
             });
         }
         Ok(status.as_u16())

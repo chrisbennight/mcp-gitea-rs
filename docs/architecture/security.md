@@ -122,15 +122,15 @@ values, and send nothing:
 | `revoked` | A person revoked the approval |
 | `requestMismatch` | The token belongs to another caller or, unless a period was approved, to another tool or different arguments; the token is not consumed, and no page address is returned |
 | `unknownSession` | The token is malformed, unknown, or was dropped after expiry or a restart. A token that is not 43 characters long is refused earlier, as an invalid argument |
-| `capacity` | Too many requests, or too much text in them, are being held; try again later |
+| `capacity` | The text of the requests being held has reached `GITEA_MCP_APPROVAL_MAX_HELD_BYTES`; try again later |
 
 For every reason except `pending`, call again without `approval_token` to start
 over. A request waits `GITEA_MCP_APPROVAL_PENDING_TTL_SECONDS` (default 900) for
 a decision, and a single approval must be used within
 `GITEA_MCP_APPROVAL_ONCE_TTL_SECONDS` (default 300). Finished requests are kept
 for one additional pending window so a retry can report why it was refused.
-State is kept in memory within one process and holds at most 256 requests and
-4 MiB of displayed text; a restart drops all pending and approved requests.
+State is kept in memory within one process; a restart drops all pending and
+approved requests.
 
 If human approval is not enabled, every gated call returns
 `approval_unavailable` and sends nothing. This server has no stdio transport.
@@ -148,10 +148,8 @@ stops working until it gets a new token. Arguments named like credentials
 webhook's `bot_token`), are shown only as present with their length; the
 approval still binds their exact value. Anything other than printable ASCII is
 shown as `\u{code}`, as is a space at either end, and a backslash is shown
-twice, so hidden or look-alike characters stay visible. A request is limited to
-64 lines, 64 bytes per label, 2,048 bytes per value, and 131,072 bytes in all. A
-call over a limit returns `approval_not_showable`, creates no request, and sends
-nothing.
+twice, so hidden or look-alike characters stay visible. A request of any length is
+shown in full.
 
 ### The approval page
 
@@ -177,7 +175,7 @@ in `GITEA_MCP_APPROVAL_DENIED_USERS`. A decision also needs an `Origin` equal
 to the approval origin and the approver's anti-forgery token from
 `GET /approval/api` in `X-CSRF-Token`. Each approver's token is random and made
 at startup. Responses are not cacheable and use a strict content security
-policy. At most 16 page requests run at once (more get HTTP 503), and each must
+policy. Each page request must
 finish within ten seconds (HTTP 408).
 
 Approval tokens and the proxy bearer never appear in logs, errors, or URLs.
@@ -236,9 +234,8 @@ model, a transcript, or an uploaded file.
   `create_outcome_unknown`.
 - A write counts as stored only on 201 (created) or 204 (replaced), the
   statuses Gitea documents for this operation.
-- Every call that runs logs exactly one event at `info` level (a call refused
-  because the server is at its execution capacity never runs and is not
-  logged): the caller's identity,
+- Every call that runs logs exactly one event at `info` level (a call cancelled
+  while it waits for a slot never runs and is not logged): the caller's identity,
   the target account, the token name, ID, and scopes, how many secrets were
   stored, the revocation result, and how the call ended, including refusals. A
   call refused by the published schema, such as one asking for an `admin`
@@ -253,10 +250,9 @@ model, a transcript, or an uploaded file.
 
 ## Never in output
 
-- Credentials and new token values never appear in logs or errors.
-- Argument errors describe what is wrong without quoting submitted values; see
-  [rejected arguments](api.md#rejected-arguments). This includes operation and
-  tool names, filter values, and stored-result URIs that match nothing.
+- The server never writes its own credentials or a new token value to logs or
+  errors. Nothing else is removed: errors report the real cause, including
+  Gitea's response.
 - Production logs contain only this service's own diagnostics. Logging from
   dependencies cannot be turned on, because the MCP library can log complete
   requests and results. Tests check this after dependency updates.
@@ -267,14 +263,14 @@ model, a transcript, or an uploaded file.
 passing through the model:
 
 1. The client gets a single-use upload grant: a URL plus a credential header,
-   valid for 60 seconds and up to 64 KiB. It uploads the value directly.
+   valid for 60 seconds and up to 64 KiB, the most Gitea stores in one secret.
+   It uploads the value directly.
 2. The tool receives a single-use reference to the upload, not the value.
 3. The server checks the optional size and SHA-256, keeps the value only in
    memory, uses the reference once, and never returns the value.
 
 The upload credential is compared in constant time and is never a tool
-argument. The
-number of pending uploads is limited. Repository and secret names are checked
+argument. Repository and secret names are checked
 before the reference is used. Gitea's own secret operation, which takes the
 value inline, remains available through the API tools for completeness.
 

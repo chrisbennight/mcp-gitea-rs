@@ -68,6 +68,7 @@ fn service() -> Arc<ApprovalService> {
         ApprovalLimits {
             pending_ttl: Duration::from_mins(15),
             once_ttl: Duration::from_mins(5),
+            max_held_bytes: 1024 * 1024,
         },
     ))
 }
@@ -330,11 +331,9 @@ async fn mismatched_denied_and_other_callers_approvals_are_refused() {
     let fake = FakeGitea::start().await;
     let approval = service();
     let alice = server(&fake, Some(Arc::clone(&approval)))
-        .for_owner(ResourceOwner::verified("https://gateway.test", "alice").unwrap())
-        .unwrap();
+        .for_owner(ResourceOwner::verified("https://gateway.test", "alice").unwrap());
     let bob = server(&fake, Some(Arc::clone(&approval)))
-        .for_owner(ResourceOwner::verified("https://gateway.test", "bob").unwrap())
-        .unwrap();
+        .for_owner(ResourceOwner::verified("https://gateway.test", "bob").unwrap());
     let arguments = json!({"org": "acme"});
     let (token, id) = approval_request(
         &approval,

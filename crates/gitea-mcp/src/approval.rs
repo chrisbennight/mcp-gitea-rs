@@ -11,11 +11,11 @@
 //! consumes the approval, even if that attempt fails or its outcome is unknown.
 //! Approval for a period is bound only to the caller and covers every gated call
 //! until the period ends or a person revokes it. The page displays every value
-//! exactly, or no request is created.
+//! exactly and in full.
 //!
 //! This follows the approval contract of authentik-mcp-rs so that agents see
 //! one convention across servers. State lives in memory in one process with
-//! bounded capacity; a restart drops every pending and approved request.
+//! a configured memory limit; a restart drops every pending and approved request.
 //!
 //! Which calls are gated, and how the lanes and the token tool ask, is in the
 //! `gate` module.
@@ -37,18 +37,6 @@ use zeroize::Zeroizing;
 
 pub(crate) mod gate;
 
-/// Live and recently finished requests kept at once, across every client.
-const MAX_SESSIONS: usize = 256;
-/// Summary lines shown to the approver for one request.
-pub const MAX_SUMMARY_LINES: usize = 64;
-const MAX_SUMMARY_LABEL_BYTES: usize = 64;
-/// Longest value on one line, measured before escaping.
-pub const MAX_SUMMARY_VALUE_BYTES: usize = 2048;
-/// Labels and values of one request together, as shown.
-const MAX_SUMMARY_BYTES: usize = 128 * 1024;
-/// Labels and values of every held request together, as shown. This bounds the
-/// memory held and the size of one approval page response.
-const MAX_HELD_SUMMARY_BYTES: usize = 4 * 1024 * 1024;
 const TOKEN_BYTES: usize = 32;
 /// Length of an encoded approval token. Tool schemas use it as the bound.
 pub const ENCODED_TOKEN_LEN: usize = 43;
@@ -60,6 +48,8 @@ pub const MAX_PERIOD: Duration = Duration::from_hours(24);
 pub struct ApprovalLimits {
     pub pending_ttl: Duration,
     pub once_ttl: Duration,
+    /// Memory for the displayed text of all held requests together.
+    pub max_held_bytes: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -123,7 +113,7 @@ impl fmt::Display for ApprovalError {
                 "the approval token is unknown or has expired; nothing was sent to Gitea; call again without approval_token to start over"
             }
             Self::Capacity => {
-                "too many approval requests are waiting; nothing was sent to Gitea; wait for existing requests to expire and try again"
+                "the held approval requests fill the memory set by GITEA_MCP_APPROVAL_MAX_HELD_BYTES; nothing was sent to Gitea; wait for existing requests to expire and try again"
             }
             Self::Pending => "human approval is still pending; nothing was sent to Gitea",
             Self::Denied => "a person denied this request; nothing was sent to Gitea",
@@ -207,50 +197,6 @@ impl SummaryLine {
     }
 }
 
-/// A summary within every limit, written the way the page shows it.
-struct ShownSummary {
-    heading: SummaryLine,
-    lines: Vec<SummaryLine>,
-    bytes: usize,
-}
-
-impl ShownSummary {
-    /// Returns the limit that was exceeded, never any of the text.
-    fn new(heading: &SummaryLine, summary: Vec<SummaryLine>) -> Result<Self, String> {
-        if summary.len() > MAX_SUMMARY_LINES {
-            return Err(format!("there are more than {MAX_SUMMARY_LINES} lines"));
-        }
-        let mut lines = Vec::with_capacity(summary.len());
-        let heading = heading.shown();
-        let mut bytes = heading.label.len() + heading.value.len();
-        for line in summary {
-            if line.label.len() > MAX_SUMMARY_LABEL_BYTES {
-                return Err(format!(
-                    "a label is longer than {MAX_SUMMARY_LABEL_BYTES} bytes"
-                ));
-            }
-            if line.value.len() > MAX_SUMMARY_VALUE_BYTES {
-                return Err(format!(
-                    "a value is longer than {MAX_SUMMARY_VALUE_BYTES} bytes"
-                ));
-            }
-            let line = line.shown();
-            bytes += line.label.len() + line.value.len();
-            if bytes > MAX_SUMMARY_BYTES {
-                return Err(format!(
-                    "the whole summary is longer than {MAX_SUMMARY_BYTES} bytes"
-                ));
-            }
-            lines.push(line);
-        }
-        Ok(Self {
-            heading,
-            lines,
-            bytes,
-        })
-    }
-}
-
 /// Write text so that nothing in it is invisible, reordered or ambiguous.
 /// Printable ASCII stays as it is, except that a backslash is doubled. Every
 /// other character, and a space at either end, becomes `\u{code}`. Because a
@@ -301,7 +247,7 @@ struct Session {
     caller: Value,
     heading: SummaryLine,
     summary: Vec<SummaryLine>,
-    summary_bytes: usize,
+    held_bytes: usize,
     deadline: Instant,
     state: ApprovalState,
     mode: Option<ApprovalMode>,
@@ -388,13 +334,24 @@ impl ApprovalStore {
         &self,
         tool: &'static str,
         binding: &Value,
-        summary: ShownSummary,
+        heading: &SummaryLine,
+        summary: &[SummaryLine],
     ) -> Result<(ApprovalToken, ApprovalView), ApprovalError> {
         let token = ApprovalToken(Zeroizing::new(random_id()?));
         let request_id = random_id()?;
         let (mut sessions, now) = self.lock();
-        let held: usize = sessions.values().map(|session| session.summary_bytes).sum();
-        if sessions.len() >= MAX_SESSIONS || held + summary.bytes > MAX_HELD_SUMMARY_BYTES {
+        let heading = heading.shown();
+        let summary: Vec<_> = summary.iter().map(SummaryLine::shown).collect();
+        let held_bytes = size_of::<Session>()
+            + summary
+                .iter()
+                .chain([&heading])
+                .map(|line| size_of::<SummaryLine>() + line.label.len() + line.value.len())
+                .sum::<usize>();
+        let held: usize = sessions.values().map(|session| session.held_bytes).sum();
+        // A request is always accepted when nothing else is held, so no change
+        // is too large to be approved.
+        if held > 0 && held + held_bytes > self.limits.max_held_bytes {
             return Err(ApprovalError::Capacity);
         }
         let session = Session {
@@ -402,9 +359,9 @@ impl ApprovalStore {
             tool,
             fingerprint: fingerprint(tool, binding),
             caller: binding["caller"].clone(),
-            heading: summary.heading,
-            summary: summary.lines,
-            summary_bytes: summary.bytes,
+            heading,
+            summary,
+            held_bytes,
             deadline: now + self.limits.pending_ttl,
             state: ApprovalState::Pending,
             mode: None,
@@ -596,20 +553,15 @@ impl ApprovalService {
     }
 
     /// Create a pending request for the exact tool and binding and return the
-    /// refusal that carries the approval link and token. A summary that cannot
-    /// be shown exactly creates no request. Nothing is sent to Gitea.
+    /// refusal that carries the approval link and token. Nothing is sent to Gitea.
     pub(crate) fn request(
         &self,
         tool: &'static str,
         binding: &Value,
         heading: &SummaryLine,
-        summary: Vec<SummaryLine>,
+        summary: &[SummaryLine],
     ) -> CallToolResult {
-        let summary = match ShownSummary::new(heading, summary) {
-            Ok(summary) => summary,
-            Err(limit) => return approval_not_showable(tool, &limit),
-        };
-        match self.store.request(tool, binding, summary) {
+        match self.store.request(tool, binding, heading, summary) {
             Ok((token, view)) => {
                 tracing::info!(
                     target: "gitea_server::diagnostics",
@@ -741,17 +693,6 @@ pub(crate) fn approval_unavailable(tool: &'static str) -> CallToolResult {
             "code": "approval_unavailable",
             "tool": tool,
             "message": "this call requires human approval, which is not enabled on this server; nothing was sent to Gitea",
-        }
-    }))
-}
-
-/// Refusal when the page could not show the call exactly.
-fn approval_not_showable(tool: &'static str, limit: &str) -> CallToolResult {
-    refusal_result(&json!({
-        "error": {
-            "code": "approval_not_showable",
-            "tool": tool,
-            "message": format!("this call cannot be shown in full to an approver because {limit}; no approval was requested and nothing was sent to Gitea. Ask for a smaller change, or make it by hand in Gitea"),
         }
     }))
 }

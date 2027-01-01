@@ -1,9 +1,6 @@
 //! Verify the gateway's caller assertion separately from the ingress bearer.
 
-use std::{
-    sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::{sync::Arc, time::Duration};
 
 use axum::{
     extract::{Request, State},
@@ -18,15 +15,9 @@ use jsonwebtoken::{
 use serde::Deserialize;
 use tokio::{sync::Mutex, time::Instant};
 
-const MAX_JWKS_BYTES: usize = 64 * 1024;
 const CACHE_TTL: Duration = Duration::from_mins(1);
 /// A failed refresh is retried after this delay, with or without known keys.
 const RETRY_AFTER_FAILURE: Duration = Duration::from_secs(5);
-/// Keys kept through failed refreshes stop verifying this long after their
-/// last successful refresh. Five minutes rides out an issuer restart, while a
-/// key removed from the published set still stops verifying within minutes
-/// when the key service stays unreachable.
-const MAX_KEY_AGE: Duration = Duration::from_mins(5);
 
 #[derive(Clone)]
 pub struct IdentityVerifier {
@@ -40,12 +31,12 @@ pub struct IdentityVerifier {
 struct KeySource {
     jwks_url: url::Url,
     client: reqwest::Client,
-    cache: Arc<Mutex<Option<CachedKeys>>>,
+    cache: Arc<Mutex<CachedKeys>>,
 }
 
 struct CachedKeys {
-    /// The last successfully fetched key set and when it was fetched.
-    keys: Option<(JwkSet, Instant)>,
+    /// The last successfully fetched key set, or why there is none yet.
+    keys: Result<JwkSet, String>,
     /// The key service is not contacted again before this time.
     next_refresh: Instant,
 }
@@ -54,8 +45,6 @@ struct CachedKeys {
 struct Claims {
     sub: String,
     original_issuer: Option<String>,
-    iat: u64,
-    exp: u64,
     act: Actor,
 }
 
@@ -109,41 +98,29 @@ impl IdentityVerifier {
         })
     }
 
-    async fn verify(&self, token: &str) -> Option<ResourceOwner> {
-        if token.len() > 16 * 1024 {
-            return None;
-        }
-        let header = decode_header(token).ok()?;
+    async fn verify(&self, token: &str) -> Result<ResourceOwner, String> {
+        let header = decode_header(token).map_err(|error| error.to_string())?;
         if header.alg != Algorithm::EdDSA {
-            return None;
+            return Err(format!("the algorithm is {:?}, not EdDSA", header.alg));
         }
-        let kid = header.kid?;
-        if kid.len() > 256 {
-            return None;
-        }
-        let keys = self.keys.keys().await?;
-        let key = DecodingKey::from_jwk(keys.find(&kid)?).ok()?;
+        let key = self.keys.key(header.kid).await?;
         let mut validation = Validation::new(Algorithm::EdDSA);
         validation.set_issuer(&[&self.issuer]);
         validation.set_audience(&["gitea"]);
-        validation.set_required_spec_claims(&["iss", "sub", "aud", "iat", "exp"]);
+        validation.set_required_spec_claims(&["iss", "sub", "aud", "exp"]);
+        validation.validate_nbf = true;
         validation.leeway = 30;
-        let claims = decode::<Claims>(token, &key, &validation).ok()?.claims;
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
-        if claims.act.sub != self.actor
-            || claims.iat > now.saturating_add(30)
-            || claims.iat < now.saturating_sub(270)
-            || !claims
-                .exp
-                .checked_sub(claims.iat)
-                .is_some_and(|age| (1..=300).contains(&age))
-        {
-            return None;
+        let claims = decode::<Claims>(token, &key, &validation)
+            .map_err(|error| error.to_string())?
+            .claims;
+        if claims.act.sub != self.actor {
+            return Err(wrong_actor(&claims.act.sub, &self.actor));
         }
         ResourceOwner::verified(
             claims.original_issuer.as_deref().unwrap_or(&self.issuer),
             &claims.sub,
         )
+        .ok_or_else(|| INVALID_OWNER.to_owned())
     }
 }
 
@@ -175,26 +152,18 @@ impl AuthentikVerifier {
         })
     }
 
-    /// Return the caller named by a valid token, or `None` for any token that
+    /// Return the caller named by a valid token, or why it is refused: it
     /// is not RS256 from a published RSA key with the configured issuer,
     /// audience, and outermost actor, or that has expired. Log the user and
     /// program of an accepted token.
-    pub(crate) async fn verify(&self, token: &str) -> Option<ResourceOwner> {
-        if token.len() > 16 * 1024 {
-            return None;
-        }
-        let header = decode_header(token).ok()?;
+    pub(crate) async fn verify(&self, token: &str) -> Result<ResourceOwner, String> {
+        let header = decode_header(token).map_err(|error| error.to_string())?;
         if header.alg != Algorithm::RS256 {
-            return None;
+            return Err(format!("the algorithm is {:?}, not RS256", header.alg));
         }
-        let kid = header.kid?;
-        if kid.len() > 256 {
-            return None;
-        }
-        let keys = self.keys.keys().await?;
-        let key = DecodingKey::from_jwk(keys.find(&kid)?).ok()?;
+        let key = self.keys.key(header.kid).await?;
         if key.family() != AlgorithmFamily::Rsa {
-            return None;
+            return Err("the published key is not an RSA key".to_owned());
         }
         let mut validation = Validation::new(Algorithm::RS256);
         validation.set_issuer(&[&self.issuer]);
@@ -203,14 +172,15 @@ impl AuthentikVerifier {
         validation.validate_nbf = true;
         validation.leeway = 30;
         let claims = decode::<AuthentikClaims>(token, &key, &validation)
-            .ok()?
+            .map_err(|error| error.to_string())?
             .claims;
         // Only the outermost actor is compared. The next one names the program
         // and is only logged.
         if claims.act.sub != self.actor {
-            return None;
+            return Err(wrong_actor(&claims.act.sub, &self.actor));
         }
-        let owner = ResourceOwner::verified(&self.issuer, &claims.sub)?;
+        let owner = ResourceOwner::verified(&self.issuer, &claims.sub)
+            .ok_or_else(|| INVALID_OWNER.to_owned())?;
         let program = claims.act.act.as_ref().and_then(|act| act["sub"].as_str());
         tracing::info!(
             target: "gitea_server::diagnostics",
@@ -218,7 +188,7 @@ impl AuthentikVerifier {
             program,
             "accepted a signed token"
         );
-        Some(owner)
+        Ok(owner)
     }
 }
 
@@ -248,60 +218,69 @@ impl KeySource {
         Ok(Self {
             jwks_url,
             client,
-            cache: Arc::new(Mutex::new(None)),
+            cache: Arc::new(Mutex::new(CachedKeys {
+                keys: Err("the signing keys have not been fetched yet".to_owned()),
+                next_refresh: Instant::now(),
+            })),
         })
     }
 
-    async fn keys(&self) -> Option<JwkSet> {
-        // Serialize refreshes and space out failed ones too. Unknown key IDs
-        // and an unavailable key service cannot force unbounded requests to it.
-        let mut cache = self.cache.lock().await;
-        if cache
-            .as_ref()
-            .is_none_or(|cached| Instant::now() >= cached.next_refresh)
-        {
-            // Record the retry delay before fetching, so a caller that is
-            // cancelled mid-fetch still spaces out the next attempt. Keep the
-            // last good keys; MAX_KEY_AGE bounds how long they verify.
-            let previous = cache.take().and_then(|cached| cached.keys);
-            let cached = cache.insert(CachedKeys {
-                keys: previous,
-                next_refresh: Instant::now() + RETRY_AFTER_FAILURE,
-            });
-            let fetched = self.fetch_keys().await;
-            let now = Instant::now();
-            match fetched {
-                Some(keys) => {
-                    cached.keys = Some((keys, now));
-                    cached.next_refresh = now + CACHE_TTL;
-                }
-                // A slow failure waits the full delay from when it ended.
-                None => cached.next_refresh = now + RETRY_AFTER_FAILURE,
-            }
-        }
-        let (keys, refreshed) = cache.as_ref()?.keys.as_ref()?;
-        (refreshed.elapsed() < MAX_KEY_AGE).then(|| keys.clone())
+    async fn key(&self, id: Option<String>) -> Result<DecodingKey, String> {
+        let id = id.ok_or("the token names no key (`kid`)")?;
+        let keys = self.keys().await?;
+        let key = keys
+            .find(&id)
+            .ok_or_else(|| format!("no published key has the ID {id:?}"))?;
+        DecodingKey::from_jwk(key).map_err(|error| error.to_string())
     }
 
-    async fn fetch_keys(&self) -> Option<JwkSet> {
-        let mut response = self.client.get(self.jwks_url.clone()).send().await.ok()?;
-        if !response.status().is_success()
-            || response
-                .content_length()
-                .is_some_and(|size| size > MAX_JWKS_BYTES as u64)
-        {
-            return None;
-        }
-        let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.ok()? {
-            if chunk.len() > MAX_JWKS_BYTES.saturating_sub(body.len()) {
-                return None;
+    async fn keys(&self) -> Result<JwkSet, String> {
+        // Serialize refreshes and space out failed ones too. Unknown key IDs
+        // and an unavailable key service cannot force unbounded requests to it.
+        let mut cached = self.cache.lock().await;
+        if Instant::now() >= cached.next_refresh {
+            // Record the retry delay before fetching, so a caller that is
+            // cancelled mid-fetch still spaces out the next attempt.
+            cached.next_refresh = Instant::now() + RETRY_AFTER_FAILURE;
+            match self.fetch_keys().await {
+                Ok(keys) => {
+                    cached.keys = Ok(keys);
+                    cached.next_refresh = Instant::now() + CACHE_TTL;
+                }
+                // Keep using the last good keys until a fetch succeeds.
+                Err(error) => {
+                    let reason = format!("the signing keys could not be fetched: {error:#}");
+                    tracing::warn!(target: "gitea_server::diagnostics", "{reason}");
+                    if cached.keys.is_err() {
+                        cached.keys = Err(reason);
+                    }
+                    cached.next_refresh = Instant::now() + RETRY_AFTER_FAILURE;
+                }
             }
-            body.extend_from_slice(&chunk);
         }
-        let keys: JwkSet = serde_json::from_slice(&body).ok()?;
-        (keys.keys.len() <= 32).then_some(keys)
+        cached.keys.clone()
     }
+
+    async fn fetch_keys(&self) -> anyhow::Result<JwkSet> {
+        let response = self.client.get(self.jwks_url.clone()).send().await?;
+        Ok(response.error_for_status()?.json().await?)
+    }
+}
+
+const INVALID_OWNER: &str = "the issuer or `sub` is empty, too long or has control characters";
+
+fn wrong_actor(actual: &str, expected: &str) -> String {
+    format!("the actor (`act.sub`) is {actual:?}, not {expected:?}")
+}
+
+/// Refuse a request, with the reason in the log and in the reply.
+pub(crate) fn unauthorized(reason: &str) -> Response {
+    tracing::warn!(target: "gitea_server::diagnostics", reason, "refused a caller");
+    (
+        StatusCode::UNAUTHORIZED,
+        axum::Json(serde_json::json!({"error": "unauthorized", "message": reason})),
+    )
+        .into_response()
 }
 
 pub(crate) async fn authenticate(
@@ -326,10 +305,11 @@ pub(crate) async fn authenticate(
             return next.run(request).await;
         };
         let (Ok(token), None) = (token.to_str(), headers.next()) else {
-            return StatusCode::UNAUTHORIZED.into_response();
+            return unauthorized("`X-MCP-Identity` must be sent once, as text");
         };
-        let Some(owner) = verifier.verify(token).await else {
-            return StatusCode::UNAUTHORIZED.into_response();
+        let owner = match verifier.verify(token).await {
+            Ok(owner) => owner,
+            Err(reason) => return unauthorized(&format!("`X-MCP-Identity`: {reason}")),
         };
         request.extensions_mut().insert(owner);
     }
@@ -343,6 +323,7 @@ mod tests {
     use jsonwebtoken::{EncodingKey, Header, encode};
     use serde_json::{Value, json};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
     use tokio_util::sync::CancellationToken;
 
     const BEARER: &str = "synthetic-current-bearer-32-bytes-long";
@@ -490,13 +471,14 @@ mod tests {
     async fn verifies_signature_issuer_audience_actor_and_time() {
         let (verifier, task) = verifier().await;
         assert_eq!(
-            verifier.verify(&token("alice", json!({}))).await,
+            verifier.verify(&token("alice", json!({}))).await.ok(),
             ResourceOwner::verified("https://idp.test", "alice")
         );
         assert_eq!(
             verifier
                 .verify(&token("alice", json!({"original_issuer":null})))
-                .await,
+                .await
+                .ok(),
             ResourceOwner::verified("https://gateway.test", "alice")
         );
         for changes in [
@@ -504,13 +486,11 @@ mod tests {
             json!({"aud":"other"}),
             json!({"act":{"sub":"other"}}),
             json!({"exp":1}),
-            json!({"iat":1}),
+            json!({"nbf":u32::MAX}),
             json!({"sub":""}),
             json!({"original_issuer":""}),
-            json!({"exp":u64::MAX}),
-            json!({"iat":u64::MAX}),
         ] {
-            assert!(verifier.verify(&token("alice", changes)).await.is_none());
+            assert!(verifier.verify(&token("alice", changes)).await.is_err());
         }
         let signed = token("alice", json!({}));
         let mut tampered = signed.into_bytes();
@@ -520,9 +500,9 @@ mod tests {
             verifier
                 .verify(std::str::from_utf8(&tampered).unwrap())
                 .await
-                .is_none()
+                .is_err()
         );
-        assert!(verifier.verify("invalid").await.is_none());
+        assert!(verifier.verify("invalid").await.is_err());
         task.abort();
     }
 
@@ -541,7 +521,8 @@ mod tests {
             assert_eq!(
                 verifier
                     .verify(&authentik_token("alice", accepted.clone()))
-                    .await,
+                    .await
+                    .ok(),
                 alice,
                 "{accepted}"
             );
@@ -569,10 +550,15 @@ mod tests {
                 verifier
                     .verify(&authentik_token("alice", refused.clone()))
                     .await
-                    .is_none(),
+                    .is_err(),
                 "{refused}"
             );
         }
+        let reason = verifier
+            .verify(&authentik_token("alice", json!({"aud":"other"})))
+            .await
+            .unwrap_err();
+        assert_eq!(reason, "InvalidAudience");
         // A gateway assertion is EdDSA; an HMAC token could be forged from a
         // published key; and an RS256 header naming a non-RSA key is refused.
         let claims = json!({"iss":AUTHENTIK_ISSUER, "sub":"alice", "aud":AUTHENTIK_AUDIENCE, "exp":now+240, "act":{"sub":"tyk-exchange"}});
@@ -595,7 +581,7 @@ mod tests {
             .unwrap(),
             encode(&wrong_key, &claims, &rsa).unwrap(),
         ] {
-            assert!(verifier.verify(&token).await.is_none());
+            assert!(verifier.verify(&token).await.is_err());
         }
         let mut tampered = authentik_token("alice", json!({})).into_bytes();
         let index = tampered.iter().rposition(|byte| *byte == b'.').unwrap() + 1;
@@ -604,7 +590,7 @@ mod tests {
             verifier
                 .verify(std::str::from_utf8(&tampered).unwrap())
                 .await
-                .is_none()
+                .is_err()
         );
         task.abort();
     }
@@ -619,15 +605,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn known_keys_verify_when_a_refresh_fails_after_the_cache_period() {
+    async fn known_keys_keep_verifying_while_the_key_service_is_unavailable() {
         let service = Arc::new(KeyService::default());
         let (verifier, task) = verifier_for(service.clone()).await;
         let signed = token("alice", json!({}));
-        assert!(verifier.verify(&signed).await.is_some());
+        assert!(verifier.verify(&signed).await.is_ok());
         service.set_unavailable(true);
-        elapse(CACHE_TTL).await;
+        elapse(Duration::from_hours(24)).await;
         assert_eq!(
-            verifier.verify(&signed).await,
+            verifier.verify(&signed).await.ok(),
             ResourceOwner::verified("https://idp.test", "alice")
         );
         assert_eq!(service.requests(), 2);
@@ -640,28 +626,13 @@ mod tests {
         service.set_unavailable(true);
         let (verifier, task) = verifier_for(service.clone()).await;
         let signed = token("alice", json!({}));
-        assert!(verifier.verify(&signed).await.is_none());
+        assert!(verifier.verify(&signed).await.is_err());
         service.set_unavailable(false);
-        assert!(verifier.verify(&signed).await.is_none());
+        assert!(verifier.verify(&signed).await.is_err());
         assert_eq!(service.requests(), 1);
         elapse(RETRY_AFTER_FAILURE).await;
-        assert!(verifier.verify(&signed).await.is_some());
+        assert!(verifier.verify(&signed).await.is_ok());
         assert_eq!(service.requests(), 2);
-        task.abort();
-    }
-
-    #[tokio::test]
-    async fn retained_keys_stop_verifying_after_the_maximum_age() {
-        let service = Arc::new(KeyService::default());
-        let (verifier, task) = verifier_for(service.clone()).await;
-        let signed = token("alice", json!({}));
-        assert!(verifier.verify(&signed).await.is_some());
-        service.set_unavailable(true);
-        elapse(MAX_KEY_AGE.saturating_sub(Duration::from_secs(1))).await;
-        assert!(verifier.verify(&signed).await.is_some());
-        elapse(RETRY_AFTER_FAILURE).await;
-        assert!(verifier.verify(&signed).await.is_none());
-        assert_eq!(service.requests(), 3);
         task.abort();
     }
 
@@ -672,11 +643,11 @@ mod tests {
         service.set_unavailable(true);
         let (verifier, task) = verifier_for(service.clone()).await;
         let signed = token("alice", json!({}));
-        assert!(verifier.verify(&signed).await.is_none());
+        assert!(verifier.verify(&signed).await.is_err());
         assert_eq!(service.requests(), 1);
         service.slow.store(false, Ordering::SeqCst);
         elapse(RETRY_AFTER_FAILURE.saturating_sub(Duration::from_secs(1))).await;
-        assert!(verifier.verify(&signed).await.is_none());
+        assert!(verifier.verify(&signed).await.is_err());
         assert_eq!(service.requests(), 1);
         task.abort();
     }
@@ -694,10 +665,10 @@ mod tests {
         );
         assert_eq!(service.requests(), 1);
         service.slow.store(false, Ordering::SeqCst);
-        assert!(verifier.verify(&signed).await.is_none());
+        assert!(verifier.verify(&signed).await.is_err());
         assert_eq!(service.requests(), 1);
         elapse(RETRY_AFTER_FAILURE).await;
-        assert!(verifier.verify(&signed).await.is_some());
+        assert!(verifier.verify(&signed).await.is_ok());
         assert_eq!(service.requests(), 2);
         task.abort();
     }
@@ -709,7 +680,7 @@ mod tests {
             let (verifier, task) = verifier_for(service.clone()).await;
             let signed = token("alice", json!({}));
             if known {
-                assert!(verifier.verify(&signed).await.is_some());
+                assert!(verifier.verify(&signed).await.is_ok());
                 elapse(CACHE_TTL).await;
             }
             service.set_unavailable(true);
@@ -726,7 +697,7 @@ mod tests {
                 // Concurrent callers share one serialized refresh.
                 let owners =
                     futures_util::future::join_all((0..8).map(|_| verifier.verify(&signed))).await;
-                assert!(owners.iter().all(|owner| owner.is_some() == known));
+                assert!(owners.iter().all(|owner| owner.is_ok() == known));
                 assert_eq!(service.requests() - before, attempts, "known keys: {known}");
             }
             task.abort();
@@ -910,6 +881,9 @@ mod tests {
             body_timeout: Duration::from_secs(5),
             max_request_bytes: 1024 * 1024,
             max_concurrent_requests: 8,
+            max_response_bytes: gitea_api::DEFAULT_MAX_RESPONSE_BYTES,
+            max_stored_bytes: gitea_mcp::DEFAULT_MAX_STORED_BYTES,
+            max_reply_bytes: 64 * 1024,
             file_public_origin: Some("http://127.0.0.1".into()),
             file_client_origin: Some("https://files.test".into()),
             package_uploads: crate::config::PackageUploadSettings::default(),

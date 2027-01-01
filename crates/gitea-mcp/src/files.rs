@@ -30,8 +30,8 @@ pub use packages::{
 pub const AUTHORIZE_UPLOAD: &str = "files/authorizeUpload";
 pub const STAGED_PREFIX: &str = "gitea-secret://staged/";
 pub const TRANSFER_CREDENTIAL_HEADER: &str = "Gitea-Transfer-Credential";
+/// Gitea stores at most 65,536 bytes in a secret.
 pub const MAX_SECRET_BYTES: usize = 64 * 1024;
-const MAX_OUTSTANDING: usize = 16;
 const TOKEN_BYTES: usize = 32;
 const MAX_METADATA_CHARACTERS: usize = 255;
 const ENCODED_TOKEN_CHARACTERS: usize = 43;
@@ -129,8 +129,8 @@ pub enum FileError {
     MissingResult,
     #[error("package file staging is full; retry after pending uploads finish or expire")]
     StorageFull,
-    #[error("the staged package file could not be stored or read")]
-    StorageFailed,
+    #[error("the staged package file could not be stored or read: {0}")]
+    StorageFailed(String),
     #[error(
         "this upload reference is for a different tool: secrets use uploads of at most 64 KiB, package files use larger ones"
     )]
@@ -157,7 +157,7 @@ impl FileError {
             Self::InvalidSecret => "gitea_file_invalid_secret",
             Self::MissingResult => "gitea_result_unavailable",
             Self::StorageFull => "gitea_file_storage_full",
-            Self::StorageFailed => "gitea_file_storage_failed",
+            Self::StorageFailed(_) => "gitea_file_storage_failed",
             Self::WrongTool => "gitea_file_wrong_tool",
             Self::PackagesDisabled => "gitea_file_packages_disabled",
             Self::DigestRequired => "gitea_file_digest_required",
@@ -278,10 +278,6 @@ impl FilePlane {
             .transpose()
             .map_err(|_| FileError::TooLarge)?;
         let mut tickets = lock(&self.tickets);
-        let staged = lock(&self.staged);
-        if tickets.len() + staged.len() >= MAX_OUTSTANDING {
-            return Err(FileError::TooManyOutstanding);
-        }
         let upload_id = random_token()?;
         let staged_id = random_token()?;
         let credential = random_token()?;
@@ -296,7 +292,6 @@ impl FilePlane {
                 expires_at: Instant::now() + self.ttl,
             },
         );
-        drop(staged);
         drop(tickets);
 
         Ok(self.upload_result(
@@ -676,7 +671,7 @@ mod tests {
     }
 
     #[test]
-    fn upload_metadata_and_outstanding_state_are_bounded() {
+    fn upload_metadata_is_bounded() {
         let plane = FilePlane::new("https://gitea.example", Duration::from_mins(1)).unwrap();
         assert!(matches!(
             plane.authorize_upload(AuthorizeUploadParams {
@@ -684,15 +679,6 @@ mod tests {
                 ..AuthorizeUploadParams::default()
             }),
             Err(FileError::InvalidMetadata)
-        ));
-        for _ in 0..MAX_OUTSTANDING {
-            plane
-                .authorize_upload(AuthorizeUploadParams::default())
-                .expect("capacity remains");
-        }
-        assert!(matches!(
-            plane.authorize_upload(AuthorizeUploadParams::default()),
-            Err(FileError::TooManyOutstanding)
         ));
     }
 

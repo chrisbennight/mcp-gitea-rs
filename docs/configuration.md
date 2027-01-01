@@ -23,18 +23,21 @@ provider. No particular secret manager or gateway is required.
 | `GITEA_MCP_PORT` | Listen port, default `8000` |
 | `GITEA_MCP_ALLOWED_HOSTS` | Comma-separated Host allowlist; use the values in `.env.example` for the loopback Docker example |
 | `GITEA_MCP_ALLOWED_ORIGINS` | Optional comma-separated HTTP(S) browser origins; unset rejects every present Origin header while allowing native clients without one |
-| `GITEA_MCP_HTTP_TIMEOUT_SECONDS` | Upstream and secret-upload timeout; default 30, allowed 1–300. Package uploads use their own limits below |
-| `GITEA_MCP_BODY_TIMEOUT_SECONDS` | MCP request-body deadline; default 30, allowed 1–300 |
-| `GITEA_MCP_MAX_REQUEST_BYTES` | MCP request body limit; default 8 MiB, allowed 1 KiB–64 MiB |
-| `GITEA_MCP_MAX_CONCURRENT_REQUESTS` | Shared MCP execution capacity and separate HTTP admission capacity; default 8, allowed 1–64 |
+| `GITEA_MCP_HTTP_TIMEOUT_SECONDS` | Upstream and secret-upload timeout; default 30. Package uploads use their own limits below |
+| `GITEA_MCP_BODY_TIMEOUT_SECONDS` | MCP request-body deadline; default 30 |
+| `GITEA_MCP_MAX_REQUEST_BYTES` | MCP request body limit; default 8 MiB |
+| `GITEA_MCP_MAX_RESPONSE_BYTES` | Largest Gitea response read into memory, and so the largest stored result; default 16 MiB |
+| `GITEA_MCP_MAX_STORED_BYTES` | Memory for all stored results; default 64 MiB |
+| `GITEA_MCP_MAX_REPLY_BYTES` | Longest result returned inline; a longer one is stored and the reply refers to it; default 64 KiB, at least 4 KiB |
+| `GITEA_MCP_MAX_CONCURRENT_REQUESTS` | Tool calls that run at once and, counted separately, HTTP requests handled at once; further ones wait; default 8 |
 | `GITEA_MCP_FILE_PUBLIC_ORIGIN` | Optional bare HTTP(S) origin reachable by file-transfer clients; unset disables uploads and downloads |
 | `GITEA_MCP_FILE_CLIENT_ORIGIN` | Optional client-reachable HTTPS origin. Lists `prepare_upload` and `prepare_download` (links use this origin). Needs `GITEA_MCP_FILE_PUBLIC_ORIGIN` |
 | `GITEA_MCP_PACKAGE_STAGING_DIR` | Optional absolute directory for staged package files; unset turns `package_upload` off. Needs `GITEA_MCP_FILE_PUBLIC_ORIGIN` |
 | `GITEA_MCP_PACKAGE_MAX_BYTES` | Largest package file; default 2 GiB (2147483648), allowed 65537 to 2^53 - 1 |
-| `GITEA_MCP_PACKAGE_MAX_PENDING` | Package uploads authorized, arriving, staged, or being sent; default 4, allowed 1–64 |
+| `GITEA_MCP_PACKAGE_MAX_PENDING` | Package uploads authorized, arriving, staged, or being sent; default 4 |
 | `GITEA_MCP_PACKAGE_MAX_DISK_BYTES` | Total declared size of pending package uploads; default twice the largest file (at most 2^53 - 1), at least the largest file |
-| `GITEA_MCP_PACKAGE_RECEIVE_TIMEOUT_SECONDS` | Time to receive one package file; default 1800, allowed 1–86400 |
-| `GITEA_MCP_PACKAGE_SEND_TIMEOUT_SECONDS` | Time to send one package file to Gitea; default 1800, allowed 1–86400 |
+| `GITEA_MCP_PACKAGE_RECEIVE_TIMEOUT_SECONDS` | Time to receive one package file; default 1800 |
+| `GITEA_MCP_PACKAGE_SEND_TIMEOUT_SECONDS` | Time to send one package file to Gitea; default 1800 |
 | `GITEA_MCP_HUMAN_APPROVAL_ENABLED` | `true` turns on human approval for dangerous calls; default `false`, which refuses every gated call |
 | `GITEA_MCP_APPROVAL_PUBLIC_URL` | Required when enabled: public approval origin, HTTPS unless loopback, with no path, query, or credentials |
 | `GITEA_MCP_APPROVAL_PROXY_BEARER` | Required when enabled: bearer the sign-in proxy adds on approval routes, at least 32 visible ASCII characters (no spaces or line breaks) and different from the ingress bearers |
@@ -43,6 +46,7 @@ provider. No particular secret manager or gateway is required.
 | `GITEA_MCP_APPROVAL_DENIED_USERS` | Comma-separated usernames refused even if listed as approvers; default empty |
 | `GITEA_MCP_APPROVAL_PENDING_TTL_SECONDS` | Time to decide a request; default 900, allowed 1–86400 |
 | `GITEA_MCP_APPROVAL_ONCE_TTL_SECONDS` | Time to use a single approval; default 300, allowed 1–3600 |
+| `GITEA_MCP_APPROVAL_MAX_HELD_BYTES` | Memory for the text of all approval requests being held; default 32 MiB. A request is always accepted when no other is held |
 | `GITEA_MCP_LOG_LEVEL` | Verbosity filter for reviewed service diagnostics, default `info`; dependency payload events remain disabled |
 
 The ingress bearer variable retains its historical `GATEWAY` name for
@@ -56,7 +60,8 @@ same operator and share retained results across MCP sessions. An unverified
 `X-MCP-Identity` header cannot select a different owner. For gateway deployments,
 configure all three identity variables. An MCP request with the ingress bearer can then carry a
 signed `X-MCP-Identity` assertion: Ed25519, audience `gitea`, the configured issuer
-and actor, and a recent issuance with at most a five-minute lifetime. Invalid
+and actor, and an `exp` and `nbf` (when present) checked with 30 seconds of
+clock allowance. Invalid
 assertions are rejected. A request with the ingress bearer and no assertion is
 accepted, and all such requests count as the same operator.
 The signed original issuer (or gateway issuer when omitted) and subject identify
@@ -83,16 +88,12 @@ assertion are not visible through an Authentik token unless the assertion names
 the same issuer and subject.
 
 Both JWKS URLs must use HTTPS or HTTP on a trusted private/loopback boundary.
-Redirects and proxy environment settings are disabled for key retrieval. Key
-responses are bounded to 64 KiB and 32 keys. A successful fetch is cached for
-60 seconds, and a failed fetch is retried after 5 seconds. Keys from the last
-successful fetch keep verifying through failed fetches for up to 5 minutes, so
-a brief key-service outage, such as a gateway restart, does not reject callers.
-Publish overlapping keys before rotating signing keys. A key removed from the
-published set stops verifying within 60 seconds, or within 5 minutes while the
-key service is unreachable.
-The retained-store registry holds at most 256 identities and reclaims idle,
-empty stores. Payloads retain the shared 64 MiB limit and 15-minute expiry.
+Redirects and proxy environment settings are disabled for key retrieval. A successful fetch is cached for
+60 seconds, and a failed fetch is retried after 5 seconds. Keys from the last successful fetch keep verifying until a new one succeeds.
+Publish overlapping keys before rotating signing keys. Keys removed from the published set stop verifying on the next successful
+fetch. Refused callers get HTTP 401 with the reason, which is also logged.
+Stored results of all identities share `GITEA_MCP_MAX_STORED_BYTES` and expire
+after 15 minutes.
 
 ## Human approval
 
@@ -119,9 +120,8 @@ The HTTP admission limit bounds body buffering through response construction;
 an independent execution limit is shared across all MCP sessions and sessionless
 requests and held while
 tools and workflows run and construct their results. Resource reads use the same
-execution capacity. Excess admission receives HTTP 503; excess MCP execution
-receives `gitea_execution_busy` with `outcome: not_sent`. Admission and execution
-never wait for a permit. A stalled MCP body receives HTTP 408 on its own
+execution capacity. A request or call above a limit waits for a free slot, and a
+waiting call that the client cancels is never sent. A stalled MCP body receives HTTP 408 on its own
 deadline. These bounds do not limit the lifetime of an idle SSE connection or
 the client's download speed; keep connection limits at the reverse proxy.
 Cancelling a submitted upstream call does not imply that its mutation was

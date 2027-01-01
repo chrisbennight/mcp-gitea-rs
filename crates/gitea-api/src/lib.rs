@@ -1,4 +1,4 @@
-use std::{fmt, sync::Arc, time::Duration};
+use std::{fmt, time::Duration};
 
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
@@ -24,137 +24,61 @@ const API_PREFIX: &str = "api/v1/";
 const MAX_VERSION_RESPONSE_BYTES: usize = 64 * 1024;
 const MAX_VERSION_CHARACTERS: usize = 128;
 pub(crate) const MAX_ERROR_RESPONSE_BYTES: usize = 64 * 1024;
-pub(crate) const MAX_ERROR_MESSAGE_CHARACTERS: usize = 2 * 1024;
-/// Used whenever a refusal body is absent, unreadable, or cannot be trusted to
-/// redact — never an empty reason, which would read as though nothing happened.
-pub(crate) const GENERIC_REFUSAL: &str = "Gitea rejected the operation";
+/// Default of [`GiteaClient::with_max_response_bytes`].
+pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
-/// Read a refusal body and reduce it to the sentence Gitea meant to say.
+/// Read the reason out of a refusal and log it: the `message` of Gitea's JSON
+/// error when that is all it says, or else the body as it is.
 ///
-/// Bounded on the way in, because an error body is still attacker-influenceable
-/// input. A body that cannot be read at all yields the generic sentence rather
-/// than an error: losing the reason must not also lose the status.
-///
-/// Any body that ends early — cut by the size cap or by a failed read — is
-/// discarded rather than reduced. Redaction matches complete occurrences only,
-/// so a credential straddling the cut leaves a prefix nothing can scrub. Both
-/// abnormal terminations are treated alike deliberately; they differ in cause
-/// and not in what they leave behind.
-///
-/// `secrets` are removed before the message is truncated; see
-/// [`reduce_error_message`] for why that order matters.
-pub(crate) async fn read_error_message(
-    mut response: reqwest::Response,
-    secrets: &[String],
-) -> String {
-    let content_type = response
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_string);
+/// At most [`MAX_ERROR_RESPONSE_BYTES`] are read, because the process holds the
+/// body in memory. A body that ends early is reported as far as it arrived.
+pub(crate) async fn read_error_message(mut response: reqwest::Response) -> String {
+    let status = response.status().as_u16();
+    let path = response.url().path().to_owned();
     let mut body = Vec::new();
-    loop {
+    let mut interrupted = String::new();
+    while body.len() < MAX_ERROR_RESPONSE_BYTES {
         match response.chunk().await {
+            Ok(Some(chunk)) => body.extend_from_slice(&chunk),
             Ok(None) => break,
-            Ok(Some(chunk)) => {
-                if body.len().saturating_add(chunk.len()) > MAX_ERROR_RESPONSE_BYTES {
-                    // Cut by the cap: the same partial body an interrupted read
-                    // leaves, and discarded for the same reason. No test pins
-                    // this one, because a credential straddling a 64 KiB cut
-                    // cannot survive a 2 KiB truncation that keeps the head of
-                    // the message — the two branches are treated alike so that a
-                    // later change to either bound cannot open the gap.
-                    return GENERIC_REFUSAL.to_string();
-                }
-                body.extend_from_slice(&chunk);
+            Err(error) => {
+                interrupted = format!(" (reading the response failed: {})", with_causes(&error));
+                break;
             }
-            Err(_) => return GENERIC_REFUSAL.to_string(),
         }
     }
-    reduce_error_message(content_type.as_deref(), &body, secrets)
-}
-
-/// Reduce a refusal body to a bounded, redacted sentence.
-///
-/// Redaction runs before truncation, and that order is why this function
-/// exists. Redaction replaces complete occurrences of a secret, so a credential
-/// straddling the truncation boundary would no longer match and its surviving
-/// prefix would reach the caller. Truncating last means whatever is cut has
-/// already been scrubbed.
-pub(crate) fn reduce_error_message(
-    content_type: Option<&str>,
-    body: &[u8],
-    secrets: &[String],
-) -> String {
-    let message = redact(extract_error_message(content_type, body), secrets);
-    message.chars().take(MAX_ERROR_MESSAGE_CHARACTERS).collect()
-}
-
-/// Pull the human-readable reason out of a refusal body, unbounded.
-///
-/// Callers go through [`reduce_error_message`]; this is separate only so that
-/// redaction sees the whole message.
-fn extract_error_message(content_type: Option<&str>, body: &[u8]) -> String {
-    // HTTP media types are case-insensitive, so `Application/JSON` is JSON. A
-    // case-sensitive check would send it down the raw branch and make the whole
-    // serialized document the message.
-    let media_type = content_type.map(str::to_ascii_lowercase);
-    if media_type
-        .as_deref()
-        .is_some_and(|value| value.contains("application/json") || value.contains("+json"))
-    {
-        serde_json::from_slice::<serde_json::Value>(body)
-            .ok()
-            .and_then(|value| {
-                value
-                    .get("message")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_string)
-            })
+    body.truncate(MAX_ERROR_RESPONSE_BYTES);
+    // Gitea's usual error is a `message` and the `url` of its API description.
+    let message = serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&body)
+        .ok()
+        .filter(|error| error.keys().all(|key| key == "message" || key == "url"))
+        .and_then(|error| error.get("message")?.as_str().map(str::to_owned))
+        .unwrap_or_else(|| String::from_utf8_lossy(&body).into_owned());
+    let message = if message.trim().is_empty() {
+        format!("the response has no message{interrupted}")
     } else {
-        std::str::from_utf8(body).ok().map(str::to_string)
-    }
-    .filter(|message| !message.trim().is_empty())
-    .unwrap_or_else(|| GENERIC_REFUSAL.to_string())
+        format!("{message}{interrupted}")
+    };
+    tracing::warn!(target: "gitea_server::diagnostics", status, path, message, "Gitea refused a call");
+    message
 }
 
-/// Replace every occurrence of `values` in `message`.
-///
-/// Each value is matched both as given and as JSON would serialize it, because a
-/// credential containing a quote or a backslash appears escaped inside a
-/// document reproduced verbatim, and the raw form would not match there.
-///
-/// Longest first, so that a value containing another is not partly revealed by
-/// redacting the shorter one inside it.
-pub(crate) fn redact(message: String, values: &[String]) -> String {
-    let mut ordered: Vec<String> = values
-        .iter()
-        .filter(|value| !value.is_empty())
-        .flat_map(|value| {
-            let escaped = serde_json::to_string(value)
-                .map(|quoted| quoted.trim_matches('"').to_string())
-                .unwrap_or_default();
-            [value.clone(), escaped]
-        })
-        .filter(|value| !value.is_empty())
-        .collect();
-    ordered.sort_by_key(|value| std::cmp::Reverse(value.len()));
-    ordered.dedup();
-    let mut message = message;
-    for value in ordered {
-        message = message.replace(value.as_str(), "[REDACTED]");
+/// An error followed by everything that caused it.
+fn with_causes(error: &dyn std::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        text = format!("{text}: {cause}");
+        source = cause.source();
     }
-    message
+    text
 }
 
 #[derive(Clone)]
 pub struct GiteaClient {
     base_url: Url,
     http: reqwest::Client,
-    /// Held so a refusal body echoing it can be scrubbed before the message
-    /// becomes an error. The header actually sent is built once in `new` and
-    /// marked sensitive; this copy never leaves the crate.
-    service_token: Arc<str>,
+    max_response_bytes: usize,
 }
 
 impl fmt::Debug for GiteaClient {
@@ -163,8 +87,7 @@ impl fmt::Debug for GiteaClient {
             .debug_struct("GiteaClient")
             .field("base_url", &self.base_url)
             .field("http", &"[configured]")
-            .field("service_token", &"[REDACTED]")
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -183,20 +106,20 @@ pub enum ApiError {
     InvalidTokenCredentials,
     #[error("invalid access-token input: {0}")]
     InvalidAccessTokenInput(&'static str),
-    #[error("failed to build HTTP client")]
+    #[error("failed to build HTTP client: {}", with_causes(.0))]
     ClientBuild(#[source] reqwest::Error),
-    #[error("Gitea request failed")]
+    #[error("Gitea request failed: {}", with_causes(.0))]
     Transport(#[source] reqwest::Error),
     #[error("Gitea returned HTTP {status}: {message}")]
     Upstream { status: u16, message: String },
-    #[error("Gitea returned an invalid response")]
+    #[error("Gitea returned an invalid response: {}", with_causes(.0))]
     InvalidResponse(#[source] reqwest::Error),
     #[error("Gitea returned invalid JSON: {0}")]
     InvalidJson(#[source] serde_json::Error),
-    #[error("Gitea returned an invalid declared response header")]
-    InvalidResponseHeader,
-    #[error("Gitea response exceeded the configured bound")]
-    ResponseTooLarge,
+    #[error("Gitea returned a {0} response header that is not text")]
+    InvalidResponseHeader(String),
+    #[error("Gitea's response is larger than the limit of {0} bytes")]
+    ResponseTooLarge(usize),
     #[error("Gitea returned an invalid version")]
     InvalidVersion,
     #[error("generated Gitea operation is invalid")]
@@ -205,10 +128,10 @@ pub enum ApiError {
     UnsupportedOperation,
     #[error("Gitea operation arguments are invalid at {0}")]
     InvalidArguments(String),
-    #[error("Gitea operation contains an invalid header")]
-    InvalidHeader,
-    #[error("Gitea upload is invalid or exceeds the configured bound")]
-    InvalidUpload,
+    #[error("Gitea operation contains an invalid header: {0}")]
+    InvalidHeader(String),
+    #[error("Gitea upload is invalid: {0}")]
+    InvalidUpload(String),
     #[error(
         "Gitea completed the operation with HTTP {status}, but its response could not be delivered: {source}"
     )]
@@ -256,14 +179,14 @@ impl ApiError {
             | Self::UnsupportedOperation => true,
             Self::InvalidAccessTokenInput(_)
             | Self::InvalidArguments(_)
-            | Self::InvalidHeader
-            | Self::InvalidUpload
+            | Self::InvalidHeader(_)
+            | Self::InvalidUpload(_)
             | Self::Transport(_)
             | Self::Upstream { .. }
             | Self::InvalidResponse(_)
             | Self::InvalidJson(_)
-            | Self::InvalidResponseHeader
-            | Self::ResponseTooLarge
+            | Self::InvalidResponseHeader(_)
+            | Self::ResponseTooLarge(_)
             | Self::InvalidVersion
             | Self::ResponseNotDelivered { .. } => false,
         }
@@ -296,10 +219,10 @@ impl ApiError {
             // A response was involved, so something was sent. Reached only where
             // the status was not carried into the error; the generated lane
             // wraps these in `ResponseNotDelivered` and reports the status.
-            Self::ResponseTooLarge
+            Self::ResponseTooLarge(_)
             | Self::InvalidResponse(_)
             | Self::InvalidJson(_)
-            | Self::InvalidResponseHeader
+            | Self::InvalidResponseHeader(_)
             | Self::InvalidVersion => CallOutcome::Unknown,
             // Configuration, validation, and construction failures all precede
             // the send.
@@ -311,8 +234,8 @@ impl ApiError {
             | Self::InvalidOperation
             | Self::UnsupportedOperation
             | Self::InvalidArguments(_)
-            | Self::InvalidHeader
-            | Self::InvalidUpload => CallOutcome::NotSent,
+            | Self::InvalidHeader(_)
+            | Self::InvalidUpload(_) => CallOutcome::NotSent,
         }
     }
 
@@ -369,13 +292,16 @@ impl GiteaClient {
         Ok(Self {
             base_url,
             http,
-            service_token: Arc::from(service_token),
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
         })
     }
 
-    /// Values that must never survive into an error this client produces.
-    pub(crate) fn secrets(&self) -> [String; 1] {
-        [self.service_token.to_string()]
+    /// Set the largest successful response to read. Each running call can hold
+    /// one in memory.
+    #[must_use]
+    pub const fn with_max_response_bytes(mut self, bytes: usize) -> Self {
+        self.max_response_bytes = bytes;
+        self
     }
 
     #[must_use]
@@ -400,7 +326,7 @@ impl GiteaClient {
         if !status.is_success() {
             return Err(ApiError::Upstream {
                 status: status.as_u16(),
-                message: read_error_message(response, &self.secrets()).await,
+                message: read_error_message(response).await,
             });
         }
         // The status arrived, so everything below is a completed call. Left bare
@@ -411,7 +337,9 @@ impl GiteaClient {
             .content_length()
             .is_some_and(|length| length > MAX_VERSION_RESPONSE_BYTES as u64)
         {
-            return Err(delivered(ApiError::ResponseTooLarge));
+            return Err(delivered(ApiError::ResponseTooLarge(
+                MAX_VERSION_RESPONSE_BYTES,
+            )));
         }
         let mut body = Vec::new();
         while let Some(chunk) = response
@@ -420,7 +348,9 @@ impl GiteaClient {
             .map_err(|error| delivered(ApiError::InvalidResponse(error)))?
         {
             if body.len().saturating_add(chunk.len()) > MAX_VERSION_RESPONSE_BYTES {
-                return Err(delivered(ApiError::ResponseTooLarge));
+                return Err(delivered(ApiError::ResponseTooLarge(
+                    MAX_VERSION_RESPONSE_BYTES,
+                )));
             }
             body.extend_from_slice(&chunk);
         }

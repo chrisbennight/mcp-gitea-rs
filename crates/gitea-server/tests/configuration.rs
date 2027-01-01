@@ -46,7 +46,7 @@ fn identity_configuration_is_complete_or_disabled() {
 fn ingress_configuration_rejects_invalid_limits_and_origins() {
     for (name, value) in [
         ("GITEA_MCP_BODY_TIMEOUT_SECONDS", "0"),
-        ("GITEA_MCP_BODY_TIMEOUT_SECONDS", "301"),
+        ("GITEA_MCP_MAX_CONCURRENT_REQUESTS", "0"),
         ("GITEA_MCP_ALLOWED_ORIGINS", "*"),
         (
             "GITEA_MCP_ALLOWED_ORIGINS",
@@ -167,7 +167,6 @@ fn package_upload_settings_are_bounded() {
         ],
         &[("GITEA_MCP_PACKAGE_MAX_PENDING", "0")],
         &[("GITEA_MCP_PACKAGE_RECEIVE_TIMEOUT_SECONDS", "0")],
-        &[("GITEA_MCP_PACKAGE_SEND_TIMEOUT_SECONDS", "86401")],
         &[("GITEA_MCP_PACKAGE_STAGING_DIR", "relative/staging")],
         // Staging without file transfers could never receive a file.
         &[("GITEA_MCP_PACKAGE_STAGING_DIR", "/var/lib/mcp-gitea-rs")],

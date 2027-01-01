@@ -81,10 +81,8 @@ pagination does not provide a snapshot of the repository.
 
 Bootstrap looks for an existing named access token through successive pages,
 including when Gitea caps pages below the requested size. It creates a token
-only after an empty page establishes absence. The search stops after 20 pages,
-with at most 100 entries per page and the configured upstream timeout per
-request. A bound or page failure reports an incomplete workflow and never
-authorizes token creation. Previously completed workflow steps remain in the
+only after an empty page establishes absence. A failed page
+reports an incomplete workflow and never authorizes token creation. Previously completed workflow steps remain in the
 report.
 
 A successful payload above the context-scale ceiling is not inlined. Job logs,
@@ -106,15 +104,13 @@ whole result. Text mode accepts a UTF-8 byte offset and a byte limit. Search mod
 finds the next literal match with bounded surrounding lines; `next_offset`
 continues after that match, so repeated calls make progress even when context
 overlaps. JSON mode accepts an RFC 6901 pointer, an array row offset, and exact
-object field names. It supports JSON payloads up to 2 MiB. Offsets, limits and
-context-line counts accept values up to 16,777,216, the size limit for a stored
-result; no stored payload is longer. Response byte budgets can shorten the
+object field names. Response byte budgets can shorten the
 selection. Text and search inspect at most the retained object limit. No query
 language or regular expression interpreter is available.
 
 Selections include the requested limit, source size, selected range and units, continuation,
-completeness, and truncation. The serialized MCP reply stays within 8 KiB and the
-configured context ceiling, including compatibility text and sensitivity
+completeness, and truncation. The serialized MCP reply stays within
+`GITEA_MCP_MAX_REPLY_BYTES`, including compatibility text and sensitivity
 metadata. A row too large to fit requires a narrower pointer or field selection.
 The original stays available through `resources/read` or the protected download
 extension described in [client compatibility](clients.md#file-transfers).

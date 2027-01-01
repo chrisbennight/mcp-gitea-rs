@@ -245,8 +245,8 @@ Each bound comes from what the field means:
 
 | Tool | Field | Range | Reason |
 | --- | --- | --- | --- |
-| `result_select` | `offset`, `context_lines` | 0 to 16,777,216 | The size limit for a stored result. No stored payload has more bytes, rows or lines. |
-| `result_select` | `limit` | 1 to 16,777,216 | Same. |
+| `result_select` | `offset`, `context_lines` | 0 to 2^53 - 1 | The size of a stored result is a setting, so only the JSON number range applies. |
+| `result_select` | `limit` | 1 to 2^53 - 1 | Same. |
 | `catalog_search` | `offset` | 0 to 100,000 | The catalog holds a few hundred operations. |
 | `catalog_search` | `limit` | 1 to 100,000 | Same. |
 | `access_token_list` | `page` | 1 to 2,147,483,647 | The largest signed 32-bit number, the smallest integer limit seen among model APIs. |
@@ -255,38 +255,20 @@ Each bound comes from what the field means:
 | `pull_request_merge` | `index` | 1 to 2^53 - 1 | Gitea declares a 64-bit integer, and pull request numbers start at 1. |
 | `repository_bootstrap` | `branch_protections[].priority`, `branch_protections[].required_approvals` | -(2^53 - 1) to 2^53 - 1 | Gitea declares 64-bit integers with no narrower range. |
 
-Before this rule, `result_select` and `catalog_search` had no maximum at all.
-A value above a new limit never selected more than a value at the limit: a
-`result_select` offset past the end of a payload was already refused, a larger
-limit was already cut to the payload's size, and a `catalog_search` offset above
-100,000 returned an empty page. Such a request is now refused with the field's
-location, and lowering the value to the limit returns the same data as before.
-The server stores results of at most 16,777,216 bytes, so `result_select` can
-reach the end of every stored result. A library caller that configures a larger
-per-result limit can read the rest of a larger result through `resources/read`
-or a download.
-
 Hand-written tools check their arguments against the schema before reading
 them, so a value outside a range is refused with its location, for example
-``at /page: violates `minimum` ``. The Rust types allow larger values, so some
+`at /page: 0 is less than the minimum of 1`. The Rust types allow larger values, so some
 maximums are also checked again in code.
 
 ## Rejected arguments
 
-- The error says where the problem is and what it is: the expected and received
-  type, a missing required field, how many fields are not in the schema, or
-  which schema rule failed.
-- It never quotes a submitted value, which could be a password or a whole
-  comment, or the name of an unexpected field. Keys the caller chose appear as
-  `*` in the location. The misnamed fields listed under
-  [input schemas](#input-schemas) are the exception: they come from the
-  server's own list, so the refusal names them.
-- An operation or tool name, filter value, or stored-result URI that matches
-  nothing is not repeated either. An unknown name gets the nearest registered
-  names instead, an unknown `catalog_search` domain gets the list of domains,
-  and an unknown or expired stored-result URI gets an explanation that stored
-  results expire. A name that did match, such as an operation called as if it
-  were a tool, is reported by its registered spelling.
+- Errors state where and what the problem is: the expected and received type, a
+  missing or unknown field name, or the schema rule and the value that broke
+  it. Values over 1,024 bytes are replaced with `value` to keep the cause
+  readable.
+- Errors repeat any unmatched operation or tool name, filter value, or
+  stored-result URI. Unknown names also include the nearest registered names,
+  and an unknown `catalog_search` domain includes the list of domains.
 - A string sent where an object or array is expected is rejected even if it
   contains valid JSON. The error says whether it does, so the caller can tell a
   value that was encoded twice from broken JSON.
@@ -304,8 +286,8 @@ model, while they only may show protocol errors (JSON-RPC error responses).
 - **Protocol errors:** an unknown tool name, including a catalog operation
   name called as a tool, which is refused with JSON-RPC code `-32602`
   (invalid params) as the MCP specification's example and the MCP SDKs use,
-  not `-32601` (method not found); a request that does not match the MCP call shape; a
-  busy server; and a fault in the server's own configuration that the caller
+  not `-32601` (method not found); a request that does not match the MCP call shape;
+  and a fault in the server's own configuration that the caller
   cannot fix, such as missing token-administration or file-upload settings.
 
 A rejected call, or a request to Gitea that got no usable response, is
@@ -363,10 +345,10 @@ override them:
   supported revisions. A missing or mismatched header is refused with `-32020`
   and HTTP 400, and missing request metadata with `-32602` and HTTP 400.
 - A method the server does not implement, such as `ping`, is refused with
-  `-32601` and HTTP 404. Every other JSON-RPC error, including an unknown tool
-  and exhausted execution capacity, has HTTP 200. Sessions keep HTTP 200 for
+  `-32601` and HTTP 404. Every other JSON-RPC error, including an unknown tool,
+  has HTTP 200. Sessions keep HTTP 200 for
   all JSON-RPC errors. HTTP refusals outside JSON-RPC are unchanged: a missing
-  bearer (401) and a full HTTP admission limit (503) are refused before the MCP
+  bearer (401) is refused before the MCP
   library, and the library refuses an unknown handshake session with 404.
 - `resources/read` of a missing stored result is refused with `-32602` instead
   of the older `-32002`.

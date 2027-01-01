@@ -1,12 +1,12 @@
 use axum::{
     body::Body,
-    http::{Request, StatusCode, header::AUTHORIZATION},
-    response::{IntoResponse, Response},
+    http::{Request, header::AUTHORIZATION},
+    response::Response,
 };
 use subtle::ConstantTimeEq;
 use tower::{Layer, Service};
 
-use crate::identity::{AuthentikAuthenticated, AuthentikVerifier};
+use crate::identity::{AuthentikAuthenticated, AuthentikVerifier, unauthorized};
 
 #[derive(Clone)]
 pub struct BearerLayer {
@@ -91,26 +91,35 @@ where
         if valid {
             return Either::Left(self.inner.call(request));
         }
-        let unauthorized = || {
-            Either::Right(Either::Left(std::future::ready(Ok(
-                StatusCode::UNAUTHORIZED.into_response(),
-            ))))
-        };
+        let refuse =
+            |reason| Either::Right(Either::Left(std::future::ready(Ok(unauthorized(reason)))));
         // A bearer that is not a static secret may be an Authentik token. It
         // replaces the gateway assertion, so a request carrying both is refused.
         let (Some(authentik), Some(token)) = (self.authentik.clone(), candidate) else {
-            return unauthorized();
+            return refuse(if candidate.is_some() {
+                "the bearer is not the configured one"
+            } else {
+                "the request has no `Authorization: Bearer` header"
+            });
         };
         if request.headers().contains_key("x-mcp-identity") {
-            return unauthorized();
+            return refuse(
+                "the bearer is not the configured one, and a signed token cannot be combined \
+                 with `X-MCP-Identity`",
+            );
         }
         let token = token.to_owned();
         // The ready service is used for this request; a fresh clone stays here.
         let clone = self.inner.clone();
         let mut inner = std::mem::replace(&mut self.inner, clone);
         Either::Right(Either::Right(Box::pin(async move {
-            let Some(owner) = authentik.verify(&token).await else {
-                return Ok(StatusCode::UNAUTHORIZED.into_response());
+            let owner = match authentik.verify(&token).await {
+                Ok(owner) => owner,
+                Err(reason) => {
+                    return Ok(unauthorized(&format!(
+                        "the bearer is neither the configured one nor a valid signed token: {reason}"
+                    )));
+                }
             };
             request.extensions_mut().insert(owner);
             request.extensions_mut().insert(AuthentikAuthenticated);

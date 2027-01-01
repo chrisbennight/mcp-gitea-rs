@@ -41,7 +41,7 @@ regression test. Run mutation testing for touched hand-written modules when
 The pinned OpenAPI document is the coverage source. Change the generator rather
 than editing its generated output, then run `python3 scripts/generate_api.py` and
 review the result. Preserve operation coverage, sensitivity classification,
-request/response bounds, and explicit outcomes after ambiguous network failures.
+and explicit outcomes after ambiguous network failures.
 
 Open a PR with the design goal, observable acceptance criteria, and relevant
 validation. Read the [architecture documents](docs/architecture/README.md) first

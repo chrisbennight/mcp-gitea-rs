@@ -329,7 +329,7 @@ impl GiteaMcp {
         Ok(match token {
             None => {
                 let (heading, lines) = summary();
-                Some(approval.request(tool, &binding, &heading, lines))
+                Some(approval.request(tool, &binding, &heading, &lines))
             }
             Some(token) => approval
                 .admit(tool, &binding, token)
@@ -385,8 +385,7 @@ fn field_lines(label: &str, name: &str, value: &Value, lines: &mut Vec<SummaryLi
 }
 
 /// Whether the field `name` at `label` holds a credential: a field named like
-/// one, a text field whose whole name looks like a credential by the rule used
-/// to redact Gitea's error messages (such as a webhook's free-form `bot_token`
+/// one, a text field whose whole name looks like a credential (such as a webhook's free-form `bot_token`
 /// setting), or the value of a secret that `repository_bootstrap` stores. A
 /// field named `data` is a credential only under `actions_secrets`, so Actions
 /// variables stay visible.
