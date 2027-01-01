@@ -14,14 +14,10 @@ keep it accurate.
 - Every operation in the pinned Gitea API definition in `openapi/` stays
   callable. Change `scripts/generate_api.py`, never `generated/` by hand.
 - No tool for raw HTTP, shell, or `tea` commands.
-- Never write the server's own credentials or a new token value to logs or
-  errors. Otherwise, logs and errors give the real cause, including Gitea's
-  status and message, without filtering or shortening.
+- The server's own credentials and new token values never appear in logs or
+  errors.
 - Check everything possible before calling Gitea. Send each change once and
   never retry an unknown outcome.
-- Limit only what uses memory, disk, or CPU, or what Gitea itself limits, and
-  cite the source in a comment. Make any other limit a setting with a default.
-- Carry out a change a person approved, and show the approver all of it.
 - Tests use local fakes or a throwaway Gitea container, never live services.
   A behavior change needs a test that fails without it.
 - CI publishes the image only from `main` in this repository, after a push or
