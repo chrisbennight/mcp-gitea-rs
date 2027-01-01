@@ -115,7 +115,10 @@ pub(crate) fn write_outcome(
 ) -> (&'static str, Option<u16>, Option<String>) {
     let reason = match &result {
         Ok(response) => (!response.data.is_null()).then(|| response.data.to_string()),
-        Err(error) => Some(error.to_string()),
+        Err(error) => {
+            crate::log_failure(error);
+            Some(error.to_string())
+        }
     };
     let (outcome, status) = classify_write(result);
     (outcome, status, reason)
@@ -167,6 +170,7 @@ pub(crate) fn revocation_outcome(
             ("revoked", Some(error.to_string()))
         }
         Err(error) => {
+            crate::log_failure(&error);
             let outcome = if token_may_exist(&error) {
                 "unknown"
             } else {

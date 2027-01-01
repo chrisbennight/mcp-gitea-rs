@@ -1291,6 +1291,7 @@ pub(super) fn refusal_detail(response: &OperationResponse, context: &str) -> Str
 /// a bootstrap that reports both as a bare failure gives its caller no way to
 /// tell a safe re-run from one that would act twice.
 pub(super) fn failure_detail(error: &ApiError) -> (Option<u16>, String) {
+    crate::log_failure(error);
     match error.call_outcome() {
         CallOutcome::Completed { status } => (Some(status), error.to_string()),
         CallOutcome::Unknown => (
@@ -2165,6 +2166,21 @@ mod tests {
             result.access_token.is_none(),
             "an existing token is adopted without minting a new value"
         );
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_token_reply_is_reported_and_logged_as_it_came() {
+        const REPLY: &str = r#"{"id":"2","name":"agent","sha1":"bootstrap-unreadable-reply"}"#;
+        let logs = crate::tests::process_logs();
+        let result = run_bootstrap(vec![
+            (REPO_GET, "200 OK", "{}"),
+            (TOKEN_GET, "200 OK", "[]"),
+            ("POST /api/v1/users/token-user/tokens HTTP/1.1", "201 Created", REPLY),
+        ], json!({"owner":"acme","owner_kind":"organization","repository":{"name":"widget"},"if_exists":"adopt","access_token":{"name":"agent","scopes":["read:user"]}})).await;
+        assert!(!result.complete);
+        let step = json!(result.steps.last().unwrap()).to_string();
+        assert!(step.contains("bootstrap-unreadable-reply"), "{step}");
+        assert!(logs.text().contains(REPLY));
     }
 
     #[tokio::test]

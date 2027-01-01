@@ -1010,6 +1010,7 @@ impl GiteaMcp {
                 return Err(McpError::invalid_params(message, None));
             }
             Err(error) => {
+                log_failure(&error);
                 let mut outcome = outcome_data(error.call_outcome());
                 outcome["safe_to_retry"] = Value::Bool(true);
                 return Ok(failure_result(
@@ -1767,6 +1768,13 @@ fn is_caller_rejection(error: &McpError) -> bool {
         || error.code == rmcp::model::ErrorCode::RESOURCE_NOT_FOUND
 }
 
+/// Log a failed call, unless `gitea-api` already logged Gitea's refusal.
+fn log_failure(error: &ApiError) {
+    if !matches!(error, ApiError::Upstream { .. }) {
+        tracing::warn!(target: "gitea_server::diagnostics", %error, "a Gitea call failed");
+    }
+}
+
 /// Report a failed Gitea call as a tool result, or as a protocol error when it
 /// is a fault in the server's own configuration that the caller cannot fix.
 ///
@@ -1778,9 +1786,7 @@ fn gitea_failure(
     error: &ApiError,
     identity: Option<(&OperationSpec, lanes::Lane)>,
 ) -> Result<CallToolResult, McpError> {
-    if !matches!(error, ApiError::Upstream { .. }) {
-        tracing::warn!(target: "gitea_server::diagnostics", %error, "a Gitea call failed");
-    }
+    log_failure(error);
     if error.is_server_fault() {
         let mut mapped = map_operation_error(error);
         if let Some((operation, lane)) = identity {
