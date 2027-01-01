@@ -16,9 +16,10 @@ use super::{SummaryLine, approval_unavailable};
 use crate::{ACCESS_TOKEN_REVOKE_TOOL, GiteaMcp, OUTCOME_META, lanes};
 
 /// Description of the `approval_token` argument wherever a tool accepts it.
-pub(crate) const TOKEN_ARGUMENT_DESCRIPTION: &str = "Single-use token from an approval_required \
-     refusal. After a person approves, send it with the same arguments; it admits exactly one \
-     attempt. Calls that do not need human approval refuse it.";
+pub(crate) const TOKEN_ARGUMENT_DESCRIPTION: &str = "Token from an approval_required refusal. After a person approves, send it with the same \
+     arguments. It allows one attempt, or, if the person approved a time period, any of your \
+     calls that need approval until the period ends. Calls that do not need human approval reject \
+     it.";
 
 /// Argument names whose values are credentials. The approval page shows that
 /// such a value is present and how long it is, never the value; the approval
@@ -58,12 +59,55 @@ pub(crate) fn conditional_reason(
     }
 }
 
+/// What a catalog call does and to what, for the top of its request.
+fn heading(operation: &OperationSpec, arguments: &Map<String, Value>) -> SummaryLine {
+    let action = match operation.operation_id.as_str() {
+        "repoEdit" => "Edit repository and make it public",
+        "orgEdit" => "Edit organization and make it public",
+        "adminEditUser" => "Edit user and make them a site administrator",
+        _ => &operation.summary,
+    };
+    let in_body = |path| arguments.get("body").and_then(|body| body.pointer(path));
+    let path_arguments = operation.path.split(['{', '}']).skip(1).step_by(2);
+    let target = path_arguments
+        .map(|name| (name, arguments.get(name)))
+        .chain([
+            ("new owner", in_body("/new_owner")),
+            ("url", in_body("/config/url")),
+        ])
+        .filter_map(|(name, value)| Some((name, target_text(value?))))
+        .fold(String::new(), |target, (name, value)| match name {
+            "owner" | "org" | "username" => target + &value,
+            "repo" => target + "/" + &value,
+            _ if target.is_empty() => format!("{name} {value}"),
+            _ => format!("{target}, {name} {value}"),
+        });
+    SummaryLine::new(action, target)
+}
+
+/// A value in a heading. Quotes keep other text from the caller apart from the
+/// heading's own words.
+fn target_text(value: &Value) -> String {
+    let plain = |text: &&str| {
+        !text.is_empty()
+            && text
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || ".:_-/".contains(c))
+    };
+    value
+        .as_str()
+        .filter(plain)
+        .map_or_else(|| value.to_string(), str::to_owned)
+}
+
 /// The approval flow, written once for every describe rule below.
 macro_rules! approval_flow {
     () => {
         "the call returns approval_required with an approvalUrl to show a person and an \
          approvalToken to keep; after approval, call again with the same arguments and \
-         approval_token. One approval admits one attempt, even if it fails. Without human \
+         approval_token. One approval allows one attempt, even if it fails. If the person \
+         approved a time period instead, the same token also works for your other calls on this \
+         server that need approval until the period ends or a person revokes it. Without human \
          approval configured the call returns approval_unavailable. Nothing is sent to Gitea \
          until then."
     };
@@ -136,7 +180,7 @@ impl GiteaMcp {
             })
         };
         let refusal = self.gate(lane.tool_name(), reason.is_some(), binding, token, || {
-            let mut lines = vec![SummaryLine::new("Action", &operation.summary)];
+            let mut lines = Vec::new();
             if operation.operation_id == "deleteCurrentToken" {
                 lines.push(SummaryLine::new(
                     "Warning",
@@ -158,7 +202,7 @@ impl GiteaMcp {
             for (name, value) in arguments {
                 argument_lines(name, value, &mut lines);
             }
-            lines
+            (heading(operation, arguments), lines)
         })?;
         // A refusal also says which operation it was for.
         Ok(refusal.map(|mut result| {
@@ -178,10 +222,6 @@ impl GiteaMcp {
         self.gate(ACCESS_TOKEN_REVOKE_TOOL, true, binding, token, || {
             let mut lines = vec![
                 SummaryLine::new(
-                    "Action",
-                    "Revoke one access token of the token-administration account",
-                ),
-                SummaryLine::new(
                     "Warning",
                     "Anything that uses this token stops working. If it is the token this \
                      server uses, the server stops working until an operator gives it a new \
@@ -195,7 +235,12 @@ impl GiteaMcp {
             if let Some(name) = name {
                 lines.push(SummaryLine::new("Token name", name));
             }
-            lines
+            let target = id.map_or_else(
+                || format!("name {}", target_text(&json!(name))),
+                |id| format!("id {id}"),
+            );
+            let action = "Revoke one access token of the token-administration account";
+            (SummaryLine::new(action, target), lines)
         })
     }
 
@@ -212,10 +257,6 @@ impl GiteaMcp {
         self.gate(crate::bootstrap::TOOL_NAME, needed, binding, token, || {
             let mut lines = vec![
                 SummaryLine::new(
-                    "Action",
-                    "Set up a repository, adopting it if it already exists",
-                ),
-                SummaryLine::new(
                     "Why approval is needed",
                     "This can make an existing repository public (if_exists adopt with \
                      settings.private false).",
@@ -225,7 +266,13 @@ impl GiteaMcp {
             for (name, value) in arguments.as_object().into_iter().flatten() {
                 argument_lines(name, value, &mut lines);
             }
-            lines
+            let target = format!(
+                "{}/{}",
+                target_text(&arguments["owner"]),
+                target_text(&arguments["repository"]["name"])
+            );
+            let action = "Set up a repository, adopting it if it already exists";
+            (SummaryLine::new(action, target), lines)
         })
     }
 
@@ -238,7 +285,7 @@ impl GiteaMcp {
         needed: bool,
         binding: impl FnOnce() -> Value,
         token: Option<&str>,
-        summary: impl FnOnce() -> Vec<SummaryLine>,
+        summary: impl FnOnce() -> (SummaryLine, Vec<SummaryLine>),
     ) -> Result<Option<CallToolResult>, McpError> {
         Ok(self
             .decide_gate(tool, needed, binding, token, summary)?
@@ -259,7 +306,7 @@ impl GiteaMcp {
         needed: bool,
         binding: impl FnOnce() -> Value,
         token: Option<&str>,
-        summary: impl FnOnce() -> Vec<SummaryLine>,
+        summary: impl FnOnce() -> (SummaryLine, Vec<SummaryLine>),
     ) -> Result<Option<CallToolResult>, McpError> {
         if !needed {
             if token.is_some() {
@@ -280,7 +327,10 @@ impl GiteaMcp {
             }),
         });
         Ok(match token {
-            None => Some(approval.request(tool, &binding, summary())),
+            None => {
+                let (heading, lines) = summary();
+                Some(approval.request(tool, &binding, &heading, lines))
+            }
             Some(token) => approval
                 .admit(tool, &binding, token)
                 .err()
@@ -292,7 +342,7 @@ impl GiteaMcp {
         SummaryLine::new(
             "Requested by",
             self.caller.as_ref().map_or_else(
-                || "unverified caller holding the shared bearer".to_owned(),
+                || "unverified caller with the shared bearer".to_owned(),
                 |caller| format!("{} at {}", caller.subject(), caller.issuer()),
             ),
         )

@@ -10,14 +10,14 @@
 <body>
   <main>
     <header><p class="eyebrow">Gitea MCP</p><h1>Human approval</h1>
-      <p>Approve or deny one exact Gitea call. Approving does not start the call; the client must retry, and the approval works for one attempt only, even if that attempt fails.</p>
-      <p class="muted">Values are shown in full. Anything other than plain printable ASCII appears as a \u{…} code, and a backslash appears twice.</p>
-      <p id="identity">Loading your approval context…</p>
+      <p>Approve one exact Gitea call, or approve for a set time every call from the same caller that needs approval, including calls that delete repositories. Approving does not run the request; the client must retry. Approve once covers one attempt only, even if it fails.</p>
+      <p class="muted">Values are shown in full, except credentials. Non-printable and non-ASCII characters appear as \u{…}, and backslashes are doubled.</p>
+      <p id="identity">Loading your approval details…</p>
     </header>
     <p id="notice" role="status" aria-live="polite"></p>
     <div class="section-heading"><h2>Requests</h2><button id="refresh" type="button">Refresh</button></div>
     <section id="requests" aria-label="Approval requests"></section>
-    <footer>Approval never replaces the client's normal authentication or Gitea permissions. Requests are kept in memory and are lost when the server restarts.</footer>
+    <footer>Approval never replaces client authentication or Gitea permissions. Revoking blocks the next call; it cannot undo or stop a call that is already running. Requests are stored in memory and are lost if the server restarts.</footer>
   </main>
 </body>
 </html>

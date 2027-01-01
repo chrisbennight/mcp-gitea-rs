@@ -152,11 +152,13 @@ pub fn tool() -> Tool {
         Cow::Borrowed(
             "Validate, create or adopt, and converge a repository; return outcomes and \
              compensation. A call that adopts an existing repository (if_exists adopt) and sets \
-             settings.private false could make it public, so it needs a named person's \
-             approval before anything is sent: the call returns approval_required with an \
-             approvalUrl to show a person and an approvalToken to keep; after approval, call \
-             again with the same arguments and approval_token. One approval admits one attempt, \
-             even if it fails. Creating a new public repository needs no approval.",
+             settings.private false could make it public, so it needs a named person's approval \
+             before anything is sent: the call returns approval_required with an approvalUrl to \
+             show a person and an approvalToken to keep; after approval, call again with the same \
+             arguments and approval_token. One approval allows one attempt, even if it fails. If \
+             the person approved a time period instead, the same token also works for your other \
+             calls on this server that need approval until the period ends or a person revokes \
+             it. Creating a new public repository needs no approval.",
         ),
         Arc::new(input_schema()),
     )

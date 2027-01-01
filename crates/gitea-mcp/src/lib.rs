@@ -2686,8 +2686,10 @@ fn access_token_revoke_tool() -> Tool {
             "Revoke an access token by exactly one explicit Gitea name or numeric ID. Every call \
              needs a named person's approval: the call returns approval_required with an \
              approvalUrl to show a person and an approvalToken to keep; after approval, call \
-             again with the same arguments and approval_token. One approval admits one attempt, \
-             even if it fails. Without human approval configured every call returns \
+             again with the same arguments and approval_token. One approval allows one attempt, \
+             even if it fails. If the person approved a time period instead, the same token also \
+             works for your other calls on this server that need approval until the period ends \
+             or a person revokes it. Without human approval configured every call returns \
              approval_unavailable and nothing is sent.",
         ),
         Arc::new(input_schema),
