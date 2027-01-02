@@ -25,18 +25,14 @@ const PROXY_BEARER: &str = "synthetic-approval-proxy-bearer-32-bytes";
 async fn rpc(
     client: &Client,
     endpoint: &str,
-    session: Option<&str>,
     message: Value,
 ) -> (reqwest::header::HeaderMap, Value) {
-    let mut request = client
+    let request = client
         .post(endpoint)
         .bearer_auth(BEARER)
         .header("accept", "application/json, text/event-stream")
         .header("mcp-protocol-version", "2025-11-25")
         .json(&message);
-    if let Some(session) = session {
-        request = request.header("mcp-session-id", session);
-    }
     let response = request.send().await.expect("loopback response");
     assert!(response.status().is_success());
     let headers = response.headers().clone();
@@ -178,20 +174,7 @@ async fn an_approved_call_is_sent_once_and_approval_secrets_stay_out_of_logs() {
         .build()
         .unwrap();
     let endpoint = format!("http://{address}/mcp");
-    let (headers, _) = rpc(&client, &endpoint, None, json!({"jsonrpc":"2.0", "id":1, "method":"initialize", "params":{
-        "protocolVersion":"2025-11-25", "capabilities":{}, "clientInfo":{"name":"approval-test","version":"1"}
-    }})).await;
-    let session = headers["mcp-session-id"].to_str().unwrap().to_owned();
-    let session = Some(session.as_str());
-    rpc(
-        &client,
-        &endpoint,
-        session,
-        json!({"jsonrpc":"2.0", "method":"notifications/initialized"}),
-    )
-    .await;
-
-    let (_, first) = rpc(&client, &endpoint, session, repo_delete(2, None)).await;
+    let (_, first) = rpc(&client, &endpoint, repo_delete(2, None)).await;
     let first = refusal(&first);
     assert_eq!(first["error"]["category"], "approvalRequired");
     let token = first["approval"]["approvalToken"]
@@ -206,10 +189,10 @@ async fn an_approved_call_is_sent_once_and_approval_secrets_stay_out_of_logs() {
 
     approve_on_page(&client, &address).await;
 
-    let (_, approved) = rpc(&client, &endpoint, session, repo_delete(3, Some(&token))).await;
+    let (_, approved) = rpc(&client, &endpoint, repo_delete(3, Some(&token))).await;
     assert_ne!(approved["result"]["isError"], true, "{approved}");
     assert_eq!(deletes.load(Ordering::SeqCst), 1);
-    let (_, replay) = rpc(&client, &endpoint, session, repo_delete(4, Some(&token))).await;
+    let (_, replay) = rpc(&client, &endpoint, repo_delete(4, Some(&token))).await;
     assert_eq!(refusal(&replay)["approval"]["reason"], "consumed");
     assert_eq!(deletes.load(Ordering::SeqCst), 1);
 

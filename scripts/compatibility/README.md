@@ -31,12 +31,11 @@ to this fixture.
 
 The fixture checks PAT-only startup and rejection of unauthenticated MCP
 requests. Each client then runs twice: once with the `initialize` handshake
-(protocol 2025-11-25, in a session) and once on protocol 2026-07-28 (no
-session). Each run checks tool input schemas, catalog discovery, authenticated
+(protocol 2025-11-25) and once on protocol 2026-07-28. Each run checks tool input schemas, catalog discovery, authenticated
 upstream reads, large-result contents, and retrieval of a stored result from a
-second client sharing the operator bearer. The Python check also verifies that a
-terminated session subsequently gets 404, and that the 2026-07-28 run never
-receives a session ID.
+second client sharing the operator bearer. The Python check also verifies that
+neither run receives a session ID, and that a request carrying the ID of an
+ended session is answered.
 It does not claim exhaustive protocol conformance, GUI-client integration,
 OAuth support, browser transport support, or generic file-upload support.
 

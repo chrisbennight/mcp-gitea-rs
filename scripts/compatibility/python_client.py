@@ -55,15 +55,15 @@ async def main():
                         await other.initialize()
                         retained_again = await other.read_resource(uri)
                         assert retained_again.contents[0].text == "fixture log line\n" * 8192
-                print("Python SDK: initialize, tool schemas, discovery, upstream read, retained resources, cross-session retrieval PASS; protocol=" + initialized.protocol_version)
-        assert session_ids
+                print("Python SDK: initialize, tool schemas, discovery, upstream read, retained resources, retrieval from a second client PASS; protocol=" + initialized.protocol_version)
+        assert not session_ids
         ended = await http.post(os.environ["MCP_TEST_URL"],
-            headers={"Mcp-Session-Id": session_ids[0],
+            headers={"Mcp-Session-Id": "ended",
                      "Mcp-Protocol-Version": initialized.protocol_version,
                      "Accept": "application/json, text/event-stream"},
             json={"jsonrpc": "2.0", "id": 99, "method": "ping"})
-        assert ended.status_code == 404
-        print("Terminated session rejected with HTTP 404 PASS")
+        assert ended.status_code == 200
+        print("No session ID issued, and a request with an ended one answered PASS")
 
 
 async def sessionless():
