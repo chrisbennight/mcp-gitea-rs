@@ -321,9 +321,8 @@ same `/mcp` endpoint. The newest version is set explicitly, so an SDK upgrade
 cannot start serving a later one before it has been tested. A request for an
 unsupported version is refused with the list of supported ones.
 
-- **2024-11-05 through 2025-11-25** open with an `initialize` handshake and are
-  served in a session.
-- **2026-07-28** has no handshake and no sessions. Each request carries its
+- **2024-11-05 through 2025-11-25** open with an `initialize` handshake.
+- **2026-07-28** has no handshake. Each request carries its
   protocol version and client capabilities in `_meta`, and the
   `MCP-Protocol-Version`, `Mcp-Method` and, for `tools/call` and
   `resources/read`, `Mcp-Name` headers. `server/discover` describes the
@@ -331,7 +330,9 @@ unsupported version is refused with the list of supported ones.
   requests carry `Mcp-Method` but no `Mcp-Name`, so a gateway cannot route
   them by name.
 
-Nothing the server keeps between requests depends on a session. Stored results,
+The server keeps no MCP sessions. It issues no session ID and ignores one that a
+client sends, so a client is never refused because a session expired. To cancel
+a call, the client closes the request. Stored results,
 and the download grants issued for them, belong to the authenticated caller. An
 upload grant is bound to its own single-use credential and reference, as
 described in [secret uploads](security.md#secret-uploads) and
@@ -345,10 +346,9 @@ override them:
   and HTTP 400, and missing request metadata with `-32602` and HTTP 400.
 - A method the server does not implement, such as `ping`, is refused with
   `-32601` and HTTP 404. Every other JSON-RPC error, including an unknown tool,
-  has HTTP 200. Sessions keep HTTP 200 for
+  has HTTP 200. Earlier versions keep HTTP 200 for
   all JSON-RPC errors. HTTP refusals outside JSON-RPC are unchanged: a missing
-  bearer (401) is refused before the MCP
-  library, and the library refuses an unknown handshake session with 404.
+  bearer (401) is refused before the MCP library.
 - `resources/read` of a missing stored result is refused with `-32602` instead
   of the older `-32002`.
 - List and read results carry the cache hints `ttlMs: 0` and

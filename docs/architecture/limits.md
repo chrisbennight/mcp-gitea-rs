@@ -7,12 +7,12 @@ and free execution slots at admission. These events omit arguments and results.
 
 - HTTP requests and MCP tool calls have separate process-wide limits, because a
   streamed HTTP response can start before its tool call finishes. Tool
-  calls and resource reads use the tool-call limit, with or without an MCP
-  session.
+  calls and resource reads use the tool-call limit.
 - A tool call keeps its slot until the Gitea call and its result are complete,
   even if the client cancels.
 - When a limit is full, new requests, calls, and file transfers wait for a
-  slot. Waiting calls the client cancels are never sent to Gitea.
+  slot. A waiting call is never sent to Gitea if the client
+  cancels it by closing the request.
 - Reading a request body has its own time limit. Connection counts and slow
   clients are left to a reverse proxy.
 - The MCP transport uses the operator's configured request size limit.
@@ -48,7 +48,7 @@ the sensitivity flag of the original result.
   configured, a client can instead ask `files/authorizeDownload`, or `prepare_download` when listed, for a
   short-lived download: a URL plus a credential header that must be sent with
   it. A large file then does not pass through the model.
-- Stored results belong to the authenticated caller, not to the MCP session.
+- Stored results belong to the authenticated caller.
   They last until they expire, are evicted, or the process restarts. By default
   every caller is the one operator identity and shares stored results. Callers
   are kept apart only when identity verification is configured. With the

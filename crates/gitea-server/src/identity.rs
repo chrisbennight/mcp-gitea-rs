@@ -749,11 +749,10 @@ mod tests {
             &self,
             identity: &str,
             bearer: &str,
-            session: Option<&str>,
             method: &str,
             params: Value,
         ) -> (reqwest::header::HeaderMap, Value) {
-            let mut request = self
+            let request = self
                 .client
                 .post(&self.endpoint)
                 .bearer_auth(bearer)
@@ -761,9 +760,6 @@ mod tests {
                 .header("accept", "application/json, text/event-stream")
                 .header("mcp-protocol-version", "2025-11-25")
                 .json(&json!({"jsonrpc":"2.0", "id":1, "method":method, "params":params}));
-            if let Some(session) = session {
-                request = request.header("mcp-session-id", session);
-            }
             let response = request.send().await.unwrap();
             assert!(response.status().is_success());
             let headers = response.headers().clone();
@@ -838,25 +834,6 @@ mod tests {
                     .unwrap()
             });
             (status, headers, value)
-        }
-
-        async fn initialize(&self, identity: &str, bearer: &str) -> String {
-            let (headers, _) = self.call(identity, bearer, None, "initialize", json!({"protocolVersion":"2025-11-25", "capabilities":{}, "clientInfo":{"name":"fixture", "version":"1"}})).await;
-            let session = headers["mcp-session-id"].to_str().unwrap().to_string();
-            let response = self
-                .client
-                .post(&self.endpoint)
-                .bearer_auth(bearer)
-                .header("x-mcp-identity", identity)
-                .header("mcp-session-id", &session)
-                .header("accept", "application/json, text/event-stream")
-                .header("mcp-protocol-version", "2025-11-25")
-                .json(&json!({"jsonrpc":"2.0", "method":"notifications/initialized"}))
-                .send()
-                .await
-                .unwrap();
-            assert!(response.status().is_success());
-            session
         }
     }
 
@@ -953,7 +930,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retained_reads_selection_listing_and_downloads_follow_identity_across_sessions() {
+    async fn retained_reads_selection_listing_and_downloads_follow_identity_across_requests() {
         let fixture = fixture().await;
         let rpc = &fixture.rpc;
         for bad in [&["unverified"][..], &["é"], &["", ""]] {
@@ -967,28 +944,14 @@ mod tests {
             );
         }
         let alice = token("alice", json!({}));
-        let first = rpc.initialize(&alice, BEARER).await;
-        let (_, result) = rpc.call(&alice, BEARER, Some(&first), "tools/call", json!({"name":"api_read", "arguments":{"operation_id":"downloadActionsRunJobLogs", "arguments":{"owner":"fixture", "repo":"fixture", "job_id":1}}})).await;
+        let (_, result) = rpc.call(&alice, BEARER, "tools/call", json!({"name":"api_read", "arguments":{"operation_id":"downloadActionsRunJobLogs", "arguments":{"owner":"fixture", "repo":"fixture", "job_id":1}}})).await;
         let uri = result["result"]["structuredContent"]["payload"]["resource_uri"]
             .as_str()
             .unwrap();
-        assert!(
-            rpc.client
-                .delete(&rpc.endpoint)
-                .bearer_auth(BEARER)
-                .header("x-mcp-identity", &alice)
-                .header("mcp-session-id", &first)
-                .send()
-                .await
-                .unwrap()
-                .status()
-                .is_success()
-        );
         let reissued = token(
             "alice",
             json!({"exp":SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs()+180}),
         );
-        let second = rpc.initialize(&reissued, PREVIOUS).await;
         for (identity, owns) in [
             (&reissued, true),
             (&token("bob", json!({})), false),
@@ -997,8 +960,6 @@ mod tests {
                 false,
             ),
         ] {
-            // The current request identity wins even when a caller presents an
-            // existing transport session identifier belonging to another user.
             for (method, params) in [
                 ("resources/read", json!({"uri":uri})),
                 (
@@ -1007,9 +968,7 @@ mod tests {
                 ),
                 ("files/authorizeDownload", json!({"uri":uri})),
             ] {
-                let (_, reply) = rpc
-                    .call(identity, PREVIOUS, Some(&second), method, params)
-                    .await;
+                let (_, reply) = rpc.call(identity, PREVIOUS, method, params).await;
                 // A tool call reports another owner's result as missing with a
                 // tool result marked as an error; other methods with a
                 // protocol error.
@@ -1024,13 +983,7 @@ mod tests {
                 }
             }
             let (_, listed) = rpc
-                .call(
-                    identity,
-                    PREVIOUS,
-                    Some(&second),
-                    "resources/list",
-                    json!({}),
-                )
+                .call(identity, PREVIOUS, "resources/list", json!({}))
                 .await;
             assert_eq!(listed.to_string().contains(uri), owns);
         }
@@ -1129,28 +1082,14 @@ mod tests {
             upload["result"]["upload"]["headers"].is_object(),
             "{upload}"
         );
-        // The same result is visible to the same identity in a session, where
-        // a missing resource keeps the older code.
-        let session = rpc.initialize(&alice, BEARER).await;
+        // The same result is visible to the same identity on an older protocol
+        // version, where a missing resource keeps the older code.
         let (_, read) = rpc
-            .call(
-                &alice,
-                BEARER,
-                Some(&session),
-                "resources/read",
-                json!({"uri":uri}),
-            )
+            .call(&alice, BEARER, "resources/read", json!({"uri":uri}))
             .await;
         assert!(read["result"]["contents"].is_array(), "{read}");
-        let session = rpc.initialize(&bob, BEARER).await;
         let (_, read) = rpc
-            .call(
-                &bob,
-                BEARER,
-                Some(&session),
-                "resources/read",
-                json!({"uri":uri}),
-            )
+            .call(&bob, BEARER, "resources/read", json!({"uri":uri}))
             .await;
         assert_eq!(read["error"]["code"], -32002, "{read}");
     }

@@ -56,7 +56,7 @@ current value; update clients, then remove the previous value. Never reuse a
 Gitea credential as the ingress bearer.
 
 Without identity verification settings, both rotation bearers authenticate the
-same operator and share retained results across MCP sessions. An unverified
+same operator and share retained results. An unverified
 `X-MCP-Identity` header cannot select a different owner. For gateway deployments,
 configure all three identity variables. An MCP request with the ingress bearer can then carry a
 signed `X-MCP-Identity` assertion: Ed25519, audience `gitea`, the configured issuer
@@ -65,8 +65,8 @@ clock allowance. Invalid
 assertions are rejected. A request with the ingress bearer and no assertion is
 accepted, and all such requests count as the same operator.
 The signed original issuer (or gateway issuer when omitted) and subject identify
-the retained-result owner; session IDs,
-bearer rotation, and assertion renewal do not change ownership. The gateway
+the retained-result owner;
+bearer rotation and assertion renewal do not change ownership. The gateway
 continues to own policy and permission enforcement for upstream operations.
 
 A gateway that exchanges each caller's token at Authentik (OAuth 2.0 token
@@ -123,11 +123,10 @@ does not replace bearer authentication or the Host allowlist, and does not add
 CORS support. Native clients can omit Origin.
 
 The HTTP admission limit bounds body buffering through response construction;
-an independent execution limit is shared across all MCP sessions and sessionless
-requests and held while
+an independent execution limit is shared across all MCP requests and held while
 tools and workflows run and construct their results. Resource reads use the same
 execution capacity. A request or call above a limit waits for a free slot, and a
-waiting call that the client cancels is never sent. A stalled MCP body receives HTTP 408 on its own
+waiting call is never sent if the client cancels it by closing the request. A stalled MCP body receives HTTP 408 on its own
 deadline. These bounds do not limit the lifetime of an idle SSE connection or
 the client's download speed; keep connection limits at the reverse proxy.
 Cancelling a submitted upstream call does not imply that its mutation was

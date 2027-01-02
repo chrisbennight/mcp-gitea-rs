@@ -125,6 +125,9 @@ pub fn router(
         move || Ok(mcp.new_session()),
         Arc::new(LocalSessionManager::default()),
         StreamableHttpServerConfig::default()
+            // Nothing here depends on an MCP session, and an expired one fails
+            // the client's next call.
+            .with_legacy_session_mode(false)
             .with_cancellation_token(cancellation.child_token())
             .with_allowed_hosts(settings.allowed_hosts.clone())
             // The ingress layer already enforces the operator's limit; the
@@ -1123,7 +1126,7 @@ mod tests {
         let app = test_app(&settings);
         let mut body = serde_json::to_vec(&serde_json::json!({"jsonrpc":"2.0", "id":1, "method":"initialize", "params":{"protocolVersion":"2025-11-25", "capabilities":{}, "clientInfo":{"name":"runtime-test", "version":"1"}}})).unwrap();
         body.resize(BODY_BYTES, b' ');
-        let mut request = rpc_request(&serde_json::json!({}), None);
+        let mut request = rpc_request(&serde_json::json!({}));
         *request.body_mut() = Body::from(body);
         let response = app.oneshot(request).await.expect("response");
         assert_eq!(response.status(), StatusCode::OK);
@@ -1255,10 +1258,10 @@ mod tests {
         for version in &SUPPORTED_VERSIONS[..4] {
             let initialize = serde_json::json!({"jsonrpc":"2.0", "id":1, "method":"initialize", "params":{"protocolVersion":version, "capabilities":{}, "clientInfo":{"name":"runtime-test", "version":"1"}}});
             // Clients send no protocol version header with `initialize`.
-            let mut request = rpc_request(&initialize, None);
+            let mut request = rpc_request(&initialize);
             request.headers_mut().remove("mcp-protocol-version");
             let response = app.clone().oneshot(request).await.unwrap();
-            assert!(response.headers().contains_key("mcp-session-id"));
+            assert!(!response.headers().contains_key("mcp-session-id"));
             assert_eq!(
                 rpc_json(response).await["result"]["protocolVersion"],
                 *version
@@ -1283,8 +1286,8 @@ mod tests {
         assert!(capabilities.contains_key("tools") && capabilities.contains_key("resources"));
         assert!(!capabilities.contains_key("logging"), "{discovered}");
 
-        // List results carry the cache hints the revision requires, and only
-        // on the sessionless path.
+        // List results carry the cache hints only on the revision that
+        // requires them.
         let list = serde_json::json!({"jsonrpc":"2.0", "id":2, "method":"tools/list", "params":{}});
         let response = app
             .clone()
@@ -1296,11 +1299,7 @@ mod tests {
         assert_eq!(listed["ttlMs"], 0);
         assert_eq!(listed["cacheScope"], "private");
         assert!(listed["tools"].as_array().unwrap().len() > 1);
-        let session = initialize_session(&app).await;
-        let response = app
-            .oneshot(rpc_request(&list, Some(&session)))
-            .await
-            .unwrap();
+        let response = app.oneshot(rpc_request(&list)).await.unwrap();
         let listed = rpc_json(response).await["result"].clone();
         assert!(listed.get("ttlMs").is_none() && listed["tools"].is_array());
     }
@@ -1340,32 +1339,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn requests_without_any_protocol_version_need_a_session() {
-        // With no version in the header or the body, a request is taken to
-        // be from a handshake client and needs a session.
-        let settings = test_settings(None);
-        let app = test_app(&settings);
+    async fn handshake_calls_work_without_a_session_or_with_one_that_has_ended() {
+        let app = test_app(&test_settings(None));
         let call = serde_json::json!({"jsonrpc":"2.0", "id":1, "method":"tools/call", "params":{"name":"catalog_search", "arguments":{"query":"repository"}}});
-        let mut request = rpc_request(&call, None);
-        request.headers_mut().remove("mcp-protocol-version");
-        let response = app.oneshot(request).await.unwrap();
-        assert!(response.status().is_client_error());
-        assert!(!response.headers().contains_key("mcp-session-id"));
+        for session in [None, Some("ended")] {
+            for version in [None, Some("2025-11-25")] {
+                let mut request = rpc_request(&call);
+                if let Some(session) = session {
+                    request
+                        .headers_mut()
+                        .insert("mcp-session-id", session.parse().unwrap());
+                }
+                if version.is_none() {
+                    request.headers_mut().remove("mcp-protocol-version");
+                }
+                let response = app.clone().oneshot(request).await.unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                assert!(!response.headers().contains_key("mcp-session-id"));
+                let body = rpc_json(response).await;
+                assert_eq!(body["result"]["isError"], false, "{body}");
+            }
+        }
     }
 
     #[tokio::test]
     async fn rejected_arguments_are_a_tool_result_and_unknown_tools_a_protocol_error() {
         let settings = test_settings(None);
         let app = test_app(&settings);
-        let session = initialize_session(&app).await;
 
         let rejected = serde_json::json!({"jsonrpc":"2.0", "id":2, "method":"tools/call",
             "params":{"name":"server_version", "arguments":{"unexpected":true}}});
-        let response = app
-            .clone()
-            .oneshot(rpc_request(&rejected, Some(&session)))
-            .await
-            .unwrap();
+        let response = app.clone().oneshot(rpc_request(&rejected)).await.unwrap();
         let body = rpc_json(response).await;
         assert!(body.get("error").is_none(), "{body}");
         assert_eq!(body["result"]["isError"], true, "{body}");
@@ -1377,11 +1381,7 @@ mod tests {
 
         let unknown = serde_json::json!({"jsonrpc":"2.0", "id":3, "method":"tools/call",
             "params":{"name":"no.such.tool", "arguments":{}}});
-        let response = app
-            .clone()
-            .oneshot(rpc_request(&unknown, Some(&session)))
-            .await
-            .unwrap();
+        let response = app.clone().oneshot(rpc_request(&unknown)).await.unwrap();
         let body = rpc_json(response).await;
         assert!(body.get("result").is_none(), "{body}");
         assert_eq!(body["error"]["code"], -32602, "{body}");
@@ -1391,11 +1391,7 @@ mod tests {
         // a protocol error, not a tool result.
         let malformed = serde_json::json!({"jsonrpc":"2.0", "id":4, "method":"tools/call",
             "params":{"name":"server_version", "arguments":"not-an-object"}});
-        let response = app
-            .clone()
-            .oneshot(rpc_request(&malformed, Some(&session)))
-            .await
-            .unwrap();
+        let response = app.clone().oneshot(rpc_request(&malformed)).await.unwrap();
         let body = rpc_json(response).await;
         assert!(body.get("result").is_none(), "{body}");
         assert!(body["error"]["code"].is_i64(), "{body}");
@@ -1605,7 +1601,7 @@ mod tests {
         );
     }
 
-    fn rpc_request(value: &serde_json::Value, session: Option<&str>) -> Request<Body> {
+    fn rpc_request(value: &serde_json::Value) -> Request<Body> {
         let mut request = authenticated_request();
         for (name, value) in [
             ("content-type", "application/json"),
@@ -1613,11 +1609,6 @@ mod tests {
             ("mcp-protocol-version", "2025-11-25"),
         ] {
             request.headers_mut().insert(name, value.parse().unwrap());
-        }
-        if let Some(session) = session {
-            request
-                .headers_mut()
-                .insert("mcp-session-id", session.parse().unwrap());
         }
         *request.body_mut() = Body::from(serde_json::to_vec(value).unwrap());
         request
@@ -1640,7 +1631,7 @@ mod tests {
     }
 
     fn sessionless_request_from_body(value: &serde_json::Value) -> Request<Body> {
-        let mut request = rpc_request(value, None);
+        let mut request = rpc_request(value);
         request
             .headers_mut()
             .insert("mcp-protocol-version", "2026-07-28".parse().unwrap());
@@ -1680,26 +1671,6 @@ mod tests {
             .expect("SSE response")
     }
 
-    async fn initialize_session(app: &Router) -> String {
-        let response = app.clone().oneshot(rpc_request(&serde_json::json!({"jsonrpc":"2.0", "id":1, "method":"initialize", "params":{"protocolVersion":"2025-11-25", "capabilities":{}, "clientInfo":{"name":"runtime-test", "version":"1"}}}), None)).await.unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let session = response.headers()["mcp-session-id"]
-            .to_str()
-            .unwrap()
-            .to_owned();
-        let _ = rpc_json(response).await;
-        let response = app
-            .clone()
-            .oneshot(rpc_request(
-                &serde_json::json!({"jsonrpc":"2.0", "method":"notifications/initialized"}),
-                Some(&session),
-            ))
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::ACCEPTED);
-        session
-    }
-
     #[tokio::test]
     async fn a_call_above_the_limit_waits_and_a_cancelled_one_is_never_sent() {
         let probe = Arc::new(ConcurrencyProbe {
@@ -1723,31 +1694,17 @@ mod tests {
             axum::serve(listener, upstream).await.unwrap();
         });
         let app = test_app(&settings);
-        let session = initialize_session(&app).await;
-        let other = initialize_session(&app).await;
         let version = serde_json::json!({"jsonrpc":"2.0", "id":2, "method":"tools/call", "params":{"name":"server_version", "arguments":{}}});
-        let first = app
-            .clone()
-            .oneshot(rpc_request(&version, Some(&session)))
-            .await
-            .unwrap();
+        let first = app.clone().oneshot(rpc_request(&version)).await.unwrap();
         // The HTTP response is already available, while the tool is still active.
         tokio::time::timeout(Duration::from_secs(2), probe.entered_notify.notified())
             .await
             .expect("upstream work started");
         let mut cancelled = version.clone();
         cancelled["id"] = serde_json::json!(10);
-        let cancelled = app
-            .clone()
-            .oneshot(rpc_request(&cancelled, Some(&session)))
-            .await
-            .unwrap();
-        let waiting = app
-            .clone()
-            .oneshot(rpc_request(&version, Some(&other)))
-            .await
-            .unwrap();
-        app.clone().oneshot(rpc_request(&serde_json::json!({"jsonrpc":"2.0", "method":"notifications/cancelled", "params":{"requestId":10}}), Some(&session))).await.unwrap();
+        let cancelled = app.clone().oneshot(rpc_request(&cancelled)).await.unwrap();
+        let waiting = app.clone().oneshot(rpc_request(&version)).await.unwrap();
+        // A client cancels by closing the response.
         drop(cancelled);
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(probe.entered.load(Ordering::SeqCst), 1);

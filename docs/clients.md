@@ -1,7 +1,7 @@
 # MCP client compatibility
 
-Use a client that supports Streamable HTTP, a custom Authorization header, and
-either MCP session headers or MCP protocol 2026-07-28, which has no sessions.
+Use a client that supports Streamable HTTP and a custom Authorization header.
+The server issues no MCP session ID and ignores one that a client sends.
 The server accepts protocol versions 2024-11-05 through 2026-07-28; see
 [MCP protocol versions](architecture/api.md#mcp-protocol-versions). Configure the `/mcp` endpoint and keep the ingress bearer in
 the client's local secret configuration. Stdio and the older separate `/sse`
@@ -13,24 +13,16 @@ before an image is published:
 
 | Client | Protocol | Result |
 | --- | --- | --- |
-| Python MCP SDK 2.2.0, explicit initialization handshake | 2025-11-25, in a session | Tool schemas, catalog discovery, upstream reads, and stored-result retrieval from a second session passed |
-| Python MCP SDK 2.2.0, default `Client` (probes with `server/discover`) | 2026-07-28, no session | Same checks passed; no session ID was issued |
-| TypeScript MCP client 2.4.0 (`@modelcontextprotocol/client`), `mode: 'legacy'` | 2025-11-25, in a session | Same checks passed |
-| TypeScript MCP client 2.4.0, pinned to 2026-07-28 | 2026-07-28, no session | Same checks passed |
+| Python MCP SDK 2.2.0, explicit initialization handshake | 2025-11-25 | Tool schemas, catalog discovery, upstream reads, and stored-result retrieval from a second client passed |
+| Python MCP SDK 2.2.0, default `Client` (probes with `server/discover`) | 2026-07-28 | Same checks passed |
+| TypeScript MCP client 2.4.0 (`@modelcontextprotocol/client`), `mode: 'legacy'` | 2025-11-25 | Same checks passed |
+| TypeScript MCP client 2.4.0, pinned to 2026-07-28 | 2026-07-28 | Same checks passed |
 
-The checks share one operator bearer, so they show retrieval across sessions and
+The checks share one operator bearer, so they show retrieval across clients and
 requests, not isolation between callers; identity ownership has its own server
 tests. They use a local Gitea fake for controlled responses; the separate token
 and bootstrap integration tests exercise disposable Gitea. These results do not
 establish compatibility with every application built on those SDKs.
-
-The Python SDK logs `Session termination failed: 202` because this server's
-pinned Rust transport returns HTTP 202 to DELETE. The compatibility check
-separately verifies that the terminated session receives 404 on its next
-request. The warning does not indicate a failed tool call. The
-[2025-11-25 session-management specification](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports#session-management)
-requires rejection of terminated sessions and does not prescribe a success
-status for DELETE. Recheck this behavior when upgrading either SDK.
 
 Run the [reproducible Docker checks](../scripts/compatibility/README.md) before
 claiming support for a different client version. Official client sources are
@@ -47,7 +39,7 @@ Preserve the returned data locally if it must survive the
 conversation. `resources/list` is a discovery view, not durable storage.
 
 The default server keeps a result for at most 15 minutes from insertion. Reading
-it does not renew that lifetime. Closing an MCP session does not delete results.
+it does not renew that lifetime. Disconnecting does not delete results.
 A result can disappear earlier through eviction or a process restart. By default each object is limited to 16 MiB, with a shared
 64 MiB budget across identities ([settings](configuration.md)); a full store may refuse to retain a new payload.
 Always inspect `payload.retained` before attempting retrieval. These are bounds,

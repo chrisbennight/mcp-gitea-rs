@@ -6,8 +6,8 @@ const transport = () => new StreamableHTTPClientTransport(new URL(process.env.MC
   requestInit: { headers: { Authorization: `Bearer ${process.env.MCP_TEST_BEARER}` } },
 });
 
-// `legacy` opens with the initialize handshake and a session; a pin to
-// 2026-07-28 sends every request on its own, with no session.
+// `legacy` opens with the initialize handshake; a pin to
+// 2026-07-28 sends every request on its own.
 async function check(label, versionNegotiation, era) {
   const connect = async name => {
     const client = new Client({ name, version: '1.0.0' }, { versionNegotiation });
