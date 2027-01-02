@@ -293,7 +293,7 @@ async fn gitea_refusals_reach_the_caller_with_the_reason_and_are_not_retried() {
         matches_output_schema(&result);
         let structured = result.structured_content.expect("structured");
         assert_eq!(structured["status"], json!(status));
-        assert_eq!(structured["data"], json!({"message": reason}));
+        assert_eq!(structured["data"], json!({"message": reason, "url": ""}));
         only_request(&fake);
     }
 }

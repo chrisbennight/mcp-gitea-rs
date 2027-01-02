@@ -64,14 +64,13 @@ impl PackageStaging {
 
     fn prepare_directory(&self) -> Result<(), String> {
         create_directory(&self.directory)
-            .map_err(|error| format!("cannot create the directory ({})", error.kind()))?;
+            .map_err(|error| format!("cannot create the directory ({error})"))?;
         let entries = fs::read_dir(&self.directory)
-            .map_err(|error| format!("cannot list the directory ({})", error.kind()))?;
+            .map_err(|error| format!("cannot list the directory ({error})"))?;
         // A leftover file that stays would use disk the limits do not count,
         // so failing to list or delete one stops startup.
         for entry in entries {
-            let entry =
-                entry.map_err(|error| format!("cannot list the directory ({})", error.kind()))?;
+            let entry = entry.map_err(|error| format!("cannot list the directory ({error})"))?;
             let name = entry.file_name();
             let Some(name) = name.to_str() else {
                 continue;
@@ -82,16 +81,12 @@ impl PackageStaging {
         }
         let probe = self.directory.join(format!(
             "{PROBE_PREFIX}{}{FILE_SUFFIX}",
-            random_token().map_err(|_| "secure randomness is unavailable".to_owned())?
+            random_token().map_err(|error| error.to_string())?
         ));
         create_private_file(&probe)
-            .map_err(|error| format!("the directory is not writable ({})", error.kind()))?;
-        fs::remove_file(&probe).map_err(|error| {
-            format!(
-                "a file in the directory cannot be deleted ({})",
-                error.kind()
-            )
-        })?;
+            .map_err(|error| format!("the directory is not writable ({error})"))?;
+        fs::remove_file(&probe)
+            .map_err(|error| format!("a file in the directory cannot be deleted ({error})"))?;
         Ok(())
     }
 
@@ -152,8 +147,7 @@ fn create_private_file(path: &Path) -> io::Result<fs::File> {
 }
 
 /// Delete a staged file and report whether it is gone. A file that is
-/// already gone is fine; any other failure is logged without the file's name,
-/// because the name contains the upload reference, and startup deletes what
+/// already gone is fine; any other failure is logged, and startup deletes what
 /// is left.
 fn remove_staged_file(path: &Path) -> bool {
     match fs::remove_file(path) {
@@ -163,6 +157,7 @@ fn remove_staged_file(path: &Path) -> bool {
             tracing::warn!(
                 target: "gitea_server::diagnostics",
                 %error,
+                path = %path.display(),
                 "could not delete a staged package file"
             );
             false
@@ -305,7 +300,7 @@ impl Packages {
         ttl: Duration,
     ) -> Result<(String, String, String), FileError> {
         if size > self.config.max_file_bytes {
-            return Err(FileError::TooLarge);
+            return Err(FileError::TooLarge(self.config.max_file_bytes));
         }
         let upload_id = random_token()?;
         let staged_id = random_token()?;
@@ -920,7 +915,7 @@ mod tests {
         };
         assert!(matches!(
             plane.authorize_upload(request(1024 * 1024 + 1)),
-            Err(FileError::TooLarge)
+            Err(FileError::TooLarge(_))
         ));
         let first = plane.authorize_upload(request(1024 * 1024)).unwrap();
         assert!(matches!(

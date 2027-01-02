@@ -93,10 +93,10 @@ impl IdentityVerifier {
     /// Build a verifier for the configured gateway's Ed25519 assertions.
     ///
     /// # Errors
-    /// Returns a fixed diagnostic for invalid configuration or client setup.
-    pub fn new(jwks_url: &str, issuer: String, actor: String) -> Result<Self, &'static str> {
+    /// Returns the reason for invalid configuration or client setup.
+    pub fn new(jwks_url: &str, issuer: String, actor: String) -> Result<Self, String> {
         if ResourceOwner::verified(&issuer, &actor).is_none() {
-            return Err("invalid identity issuer, actor, or JWKS URL");
+            return Err(invalid_setting("the issuer or the actor"));
         }
         Ok(Self {
             keys: KeySource::new(jwks_url)?,
@@ -135,13 +135,13 @@ impl AuthentikVerifier {
     /// Build a verifier for RS256 tokens from one Authentik provider.
     ///
     /// # Errors
-    /// Returns a fixed diagnostic for invalid configuration or client setup.
+    /// Returns the reason for invalid configuration or client setup.
     pub fn new(
         jwks_url: &str,
         issuer: String,
         audience: String,
         actor: String,
-    ) -> Result<Self, &'static str> {
+    ) -> Result<Self, String> {
         let bounded = |value: &str| {
             !value.is_empty() && value.len() <= 512 && !value.chars().any(char::is_control)
         };
@@ -149,7 +149,7 @@ impl AuthentikVerifier {
             .iter()
             .all(|value| bounded(value))
         {
-            return Err("invalid Authentik issuer, audience, actor, or JWKS URL");
+            return Err(invalid_setting("the issuer, the audience or the actor"));
         }
         Ok(Self {
             keys: KeySource::new(jwks_url)?,
@@ -200,8 +200,8 @@ impl AuthentikVerifier {
 }
 
 impl KeySource {
-    fn new(jwks_url: &str) -> Result<Self, &'static str> {
-        let jwks_url = url::Url::parse(jwks_url).map_err(|_| "invalid identity JWKS URL")?;
+    fn new(jwks_url: &str) -> Result<Self, String> {
+        let jwks_url = url::Url::parse(jwks_url).map_err(|error| format!("JWKS URL: {error}"))?;
         let private_http = match jwks_url.host() {
             Some(url::Host::Ipv4(ip)) => ip.is_loopback() || ip.is_private(),
             Some(url::Host::Ipv6(ip)) => ip.is_loopback() || ip.is_unique_local(),
@@ -214,14 +214,14 @@ impl KeySource {
             || jwks_url.query().is_some()
             || jwks_url.fragment().is_some()
         {
-            return Err("invalid identity issuer, actor, or JWKS URL");
+            return Err("the JWKS URL must use HTTPS, or HTTP to a private address or a host name without a dot, and have no user name, password, query or fragment".to_owned());
         }
         let client = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(5))
             .build()
-            .map_err(|_| "could not initialize identity verifier")?;
+            .map_err(|error| format!("the JWKS client could not start: {error}"))?;
         Ok(Self {
             jwks_url,
             client,
@@ -279,6 +279,10 @@ impl KeySource {
         let response = self.client.get(self.jwks_url.clone()).send().await?;
         Ok(response.error_for_status()?.json().await?)
     }
+}
+
+fn invalid_setting(name: &str) -> String {
+    format!("{name} is empty, longer than 512 bytes or has control characters")
 }
 
 const INVALID_OWNER: &str = "the issuer or `sub` is empty, too long or has control characters";

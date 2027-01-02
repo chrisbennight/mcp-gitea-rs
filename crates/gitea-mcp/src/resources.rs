@@ -127,7 +127,7 @@ impl From<Vec<u8>> for RetainedBody {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StoreError {
     /// A fresh opaque reference could not be generated.
-    EntropyUnavailable,
+    EntropyUnavailable(getrandom::Error),
     /// The payload exceeds what the store will ever hold, so no amount of
     /// eviction would make room. Reported rather than silently truncated.
     ObjectTooLarge { bytes: usize, limit: usize },
@@ -387,7 +387,7 @@ impl ResourceStore {
         }
 
         let mut reference = [0u8; 32];
-        getrandom::fill(&mut reference).map_err(|_| StoreError::EntropyUnavailable)?;
+        getrandom::fill(&mut reference).map_err(StoreError::EntropyUnavailable)?;
         let reference =
             base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, reference);
         let mut state = self.lock();

@@ -84,7 +84,7 @@ pub enum ApprovalError {
     AlreadyDecided,
     NotActive,
     InvalidDuration,
-    Entropy,
+    Entropy(getrandom::Error),
 }
 
 impl ApprovalError {
@@ -101,7 +101,7 @@ impl ApprovalError {
             Self::AlreadyDecided => "alreadyDecided",
             Self::NotActive => "notActive",
             Self::InvalidDuration => "invalidDuration",
-            Self::Entropy => "entropyUnavailable",
+            Self::Entropy(_) => "entropyUnavailable",
         }
     }
 }
@@ -132,8 +132,11 @@ impl fmt::Display for ApprovalError {
             Self::AlreadyDecided => "this request is no longer waiting for a decision",
             Self::NotActive => "this approval is no longer active",
             Self::InvalidDuration => "choose a time period between 1 second and 24 hours",
-            Self::Entropy => {
-                "the operating system could not generate an approval token; nothing was sent to Gitea"
+            Self::Entropy(error) => {
+                return write!(
+                    formatter,
+                    "the operating system could not generate an approval token: {error}; nothing was sent to Gitea"
+                );
             }
         })
     }
@@ -167,12 +170,6 @@ impl ApprovalToken {
 
     fn digest(&self) -> [u8; 32] {
         Sha256::digest(self.0.as_bytes()).into()
-    }
-}
-
-impl fmt::Debug for ApprovalToken {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("ApprovalToken([REDACTED])")
     }
 }
 
@@ -501,7 +498,7 @@ impl ApprovalStore {
 
 fn random_id() -> Result<String, ApprovalError> {
     let mut bytes = Zeroizing::new([0_u8; TOKEN_BYTES]);
-    getrandom::fill(bytes.as_mut()).map_err(|_| ApprovalError::Entropy)?;
+    getrandom::fill(bytes.as_mut()).map_err(ApprovalError::Entropy)?;
     Ok(URL_SAFE_NO_PAD.encode(bytes.as_ref()))
 }
 

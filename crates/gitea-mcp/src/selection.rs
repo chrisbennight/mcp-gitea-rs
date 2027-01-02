@@ -40,7 +40,7 @@ pub struct Arguments {
     pub fields: Option<Vec<String>>,
 }
 
-fn invalid(message: &'static str) -> McpError {
+fn invalid(message: impl Into<std::borrow::Cow<'static, str>>) -> McpError {
     McpError::invalid_params(message, None)
 }
 
@@ -123,7 +123,9 @@ impl Arguments {
         };
         if !valid {
             return Err(invalid(
-                "selection arguments do not apply to the selected mode",
+                "selection arguments do not apply to the selected mode: text takes only offset and \
+                 limit, search also needs text and takes context_lines, and json also takes \
+                 pointer and fields",
             ));
         }
         Ok(())
@@ -160,8 +162,11 @@ pub fn select(
             })?,
         )
     } else {
-        let text = std::str::from_utf8(&resource.body)
-            .map_err(|_| invalid("text selection requires UTF-8; download binary payloads"))?;
+        let text = std::str::from_utf8(&resource.body).map_err(|error| {
+            invalid(format!(
+                "text selection requires UTF-8; download binary payloads: {error}"
+            ))
+        })?;
         if !text.is_char_boundary(arguments.offset) {
             return Err(invalid(
                 "offset must be a UTF-8 byte boundary within the payload",
@@ -265,7 +270,12 @@ fn json_selection(
 ) -> Result<Value, McpError> {
     let selected = value
         .pointer_mut(args.pointer.as_deref().unwrap_or(""))
-        .ok_or_else(|| invalid("JSON pointer does not identify a value"))?;
+        .ok_or_else(|| {
+            invalid(format!(
+                "JSON pointer {:?} does not identify a value",
+                args.pointer.as_deref().unwrap_or("")
+            ))
+        })?;
     let mut remaining = ceiling;
     let fields: Option<std::collections::HashSet<_>> =
         args.fields.as_ref().map(|fields| fields.iter().collect());

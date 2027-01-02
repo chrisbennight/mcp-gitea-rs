@@ -23,14 +23,17 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let filter = EnvFilter::try_new(&settings.log_level).unwrap_or_else(|_| EnvFilter::new("info"));
+    let (filter, invalid_level) = match EnvFilter::try_new(&settings.log_level) {
+        Ok(filter) => (filter, None),
+        Err(error) => (EnvFilter::new("info"), Some(error)),
+    };
     tracing_subscriber::registry()
         .with(filter)
-        .with(tracing_subscriber::filter::filter_fn(
-            gitea_server::logging::safe_metadata,
-        ))
         .with(tracing_subscriber::fmt::layer().json())
         .init();
+    if let Some(error) = invalid_level {
+        tracing::warn!(target: "gitea_server::diagnostics", %error, "GITEA_MCP_LOG_LEVEL is invalid; logging at info");
+    }
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

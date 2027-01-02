@@ -2,8 +2,8 @@
 //! store it straight into repository Actions secrets.
 //!
 //! The server does not return, log, or retain the token value. Only a reply
-//! from Gitea that does not confirm the creation is passed on as it came. This
-//! is what lets an automated caller give a workflow its own narrowly scoped
+//! from Gitea that does not confirm the creation is passed on and logged as it
+//! came. This is what lets an automated caller give a workflow its own narrowly scoped
 //! identity without the value passing through a model, a transcript, or a file
 //! the caller has to upload.
 
@@ -109,13 +109,16 @@ fn definitely_refused(status: u16) -> bool {
 }
 
 /// Classify one secret write as `stored`, `refused`, or `unknown`, with the
-/// HTTP status when one arrived and the reason for a failure.
+/// HTTP status when one arrived and Gitea's reply or the reason for a failure.
 pub(crate) fn write_outcome(
     result: Result<gitea_api::OperationResponse, gitea_api::ApiError>,
 ) -> (&'static str, Option<u16>, Option<String>) {
     let reason = match &result {
-        Ok(response) => response.data["message"].as_str().map(str::to_owned),
-        Err(error) => Some(error.to_string()),
+        Ok(response) => (!response.data.is_null()).then(|| response.data.to_string()),
+        Err(error) => {
+            crate::log_failure(error);
+            Some(error.to_string())
+        }
     };
     let (outcome, status) = classify_write(result);
     (outcome, status, reason)
@@ -156,10 +159,14 @@ pub(crate) fn revocation_outcome(
     result: Result<(), gitea_api::ApiError>,
 ) -> (&'static str, Option<String>) {
     match result {
+        Ok(()) => ("revoked", None),
         // A 404 means the token is already gone, which is what revocation
         // was for.
-        Ok(()) | Err(gitea_api::ApiError::Upstream { status: 404, .. }) => ("revoked", None),
+        Err(error @ gitea_api::ApiError::Upstream { status: 404, .. }) => {
+            ("revoked", Some(error.to_string()))
+        }
         Err(error) => {
+            crate::log_failure(&error);
             let outcome = if token_may_exist(&error) {
                 "unknown"
             } else {
@@ -181,7 +188,7 @@ pub(crate) struct SecretOutcome {
     /// not have been written).
     pub(crate) outcome: &'static str,
     pub(crate) status: Option<u16>,
-    /// Gitea's own message, or what went wrong before one arrived.
+    /// Gitea's own reply, or what went wrong before one arrived.
     pub(crate) reason: Option<String>,
 }
 
@@ -284,7 +291,7 @@ fn output_schema() -> Map<String, Value> {
                         "name": {"type": "string"},
                         "outcome": {"type": "string", "enum": ["stored", "refused", "unknown"]},
                         "status": {"type": ["integer", "null"]},
-                        "reason": {"type": ["string", "null"], "description": "Why the write failed."}
+                        "reason": {"type": ["string", "null"], "description": "What Gitea replied, or why the write failed."}
                     },
                     "required": ["owner", "repo", "name", "outcome", "status", "reason"],
                     "additionalProperties": false
@@ -295,7 +302,7 @@ fn output_schema() -> Map<String, Value> {
                 "enum": ["not_needed", "revoked", "failed", "unknown"],
                 "description": "Cleanup of a token no secret received: not_needed when any secret may hold it, otherwise revoked, failed (the token still exists), or unknown."
             },
-            "revocation_reason": {"type": ["string", "null"], "description": "Why the cleanup failed."}
+            "revocation_reason": {"type": ["string", "null"], "description": "Why the cleanup failed, or that the token was already gone."}
         }),
         &[
             "username",
@@ -376,6 +383,22 @@ mod tests {
         assert_eq!(classify_write(response(202, true)), ("unknown", Some(202)));
         assert_eq!(classify_write(response(404, false)), ("refused", Some(404)));
         assert_eq!(classify_write(response(502, false)), ("unknown", Some(502)));
+    }
+
+    #[test]
+    fn a_refused_secret_write_reports_the_whole_error() {
+        let error = json!({"message": "no access", "url": "https://gitea.example/swagger"});
+        let (outcome, _, reason) = write_outcome(Ok(gitea_api::OperationResponse {
+            operation_id: "updateRepoSecret".to_owned(),
+            status: 403,
+            success: false,
+            content_type: None,
+            headers: Map::new(),
+            pagination: None,
+            data: error.clone(),
+        }));
+        assert_eq!(outcome, "refused");
+        assert_eq!(reason, Some(error.to_string()));
     }
 
     #[test]

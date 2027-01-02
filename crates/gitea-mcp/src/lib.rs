@@ -405,14 +405,16 @@ impl GiteaMcp {
         meta: Option<&MetaObject>,
         declared: Option<&str>,
     ) -> Result<CallToolResult, McpError> {
-        let encode_failed = || McpError::internal_error("failed to encode Gitea result", None);
+        let encode_failed = |error: String| {
+            McpError::internal_error(format!("failed to encode Gitea result: {error}"), None)
+        };
         let ceiling = self.policy.context_ceiling_bytes;
         // A payload already larger than the ceiling cannot fit inside the
         // envelope. Smaller ones still need the exact check including headers,
         // escaping, metadata and the second copy in the MCP text block.
         if encoded_len_within(&response.data, ceiling).is_some() {
             let mut inline = CallToolResult::structured(
-                serde_json::to_value(response).map_err(|_| encode_failed())?,
+                serde_json::to_value(response).map_err(|error| encode_failed(error.to_string()))?,
             );
             inline.is_error = Some(false);
             inline.meta = meta.cloned();
@@ -421,7 +423,7 @@ impl GiteaMcp {
             }
         }
 
-        let (payload, media_type) = payload_bytes(response, declared).ok_or_else(encode_failed)?;
+        let (payload, media_type) = payload_bytes(response, declared).map_err(encode_failed)?;
         Ok(self.store_response(response, meta, payload, &media_type))
     }
 
@@ -438,6 +440,14 @@ impl GiteaMcp {
         let stored = self
             .store
             .insert(&response.operation_id, media_type, sensitive, payload);
+        if stored.is_err() && !response.data.is_null() {
+            // Nothing else holds this reply, so it is returned whole. Only a
+            // binary body, whose data is null, is reported as not kept.
+            let mut inline = CallToolResult::structured(json!(response));
+            inline.is_error = Some(false);
+            inline.meta = meta.cloned();
+            return inline;
+        }
 
         let retention = self.retention(stored.as_ref(), payload_bytes_len);
 
@@ -504,8 +514,8 @@ impl GiteaMcp {
                         "retaining it needs {required} bytes of shared resource storage and \
                          {available} are free"
                     ),
-                    resources::StoreError::EntropyUnavailable => {
-                        "could not create a retained-result reference".to_string()
+                    resources::StoreError::EntropyUnavailable(error) => {
+                        format!("could not create a retained-result reference: {error}")
                     }
                 };
                 json!({
@@ -742,7 +752,7 @@ impl GiteaMcp {
             let result = self.client.version().await;
             let result = match result {
                 Ok(version) => version,
-                Err(error) => return upstream_failure(&error),
+                Err(error) => return gitea_failure(&error, None),
             };
             return self.bound_value(
                 SERVER_VERSION_TOOL,
@@ -942,19 +952,11 @@ impl GiteaMcp {
             .client
             .execute_repository_secret(operation, operation_arguments, secret)
             .await;
-        let mut response = match response {
-            Ok(response) => response,
-            Err(error) => {
-                let identity = (operation, lanes::lane_of(operation));
-                return gitea_failure(&error, Some(identity));
-            }
-        };
-        // A stored secret is reported by its status only. A refusal keeps
-        // Gitea's message.
-        if response.success {
-            response.data = Value::Null;
-        }
         let identity = (operation, lanes::lane_of(operation));
+        let response = match response {
+            Ok(response) => response,
+            Err(error) => return gitea_failure(&error, Some(identity)),
+        };
         self.operation_result(response, None, false, None, Some(identity))
     }
 
@@ -1008,6 +1010,7 @@ impl GiteaMcp {
                 return Err(McpError::invalid_params(message, None));
             }
             Err(error) => {
+                log_failure(&error);
                 let mut outcome = outcome_data(error.call_outcome());
                 outcome["safe_to_retry"] = Value::Bool(true);
                 return Ok(failure_result(
@@ -1023,7 +1026,10 @@ impl GiteaMcp {
         audit.event = "refused_target";
         if !account.login.eq_ignore_ascii_case(&arguments.username) {
             return Err(McpError::invalid_params(
-                "Gitea returned a different account than the one named; no token was created",
+                format!(
+                    "Gitea returned the account {:?}, not {:?}; no token was created",
+                    account.login, arguments.username
+                ),
                 None,
             ));
         }
@@ -1105,12 +1111,7 @@ impl GiteaMcp {
         if !token_to_secrets::token_may_exist(error) {
             return upstream_failure(error);
         }
-        // Gitea's reply can hold the new token, so the log only names its status.
-        let cause = match error {
-            ApiError::Upstream { status, .. } => format!("Gitea returned HTTP {status}"),
-            _ => error.to_string(),
-        };
-        tracing::warn!(target: "gitea_server::diagnostics", cause, token_name = arguments.name,
+        tracing::warn!(target: "gitea_server::diagnostics", %error, token_name = arguments.name,
             username = arguments.username, "a token may have been created");
         // Whatever the status says, whether a token exists is unknown, so the
         // outcome is reported as unknown rather than settled. The recovery
@@ -1128,7 +1129,7 @@ impl GiteaMcp {
             ),
             Some(meta),
         );
-        if quotes_unexpected_success(error) {
+        if quotes_a_success(error) {
             mark_sensitive(&mut result);
         }
         Ok(result)
@@ -1242,6 +1243,7 @@ impl GiteaMcp {
         if error.is_server_fault() || outcome != CallOutcome::Unknown {
             return gitea_failure(error, None);
         }
+        log_failure(error);
         let fields = Map::from_iter([(OUTCOME_META.to_string(), outcome_data(outcome))]);
         Ok(failure_result(
             &error.to_string(),
@@ -1282,7 +1284,11 @@ impl GiteaMcp {
         };
         // A refusal keeps Gitea's reason.
         if response.success {
-            response.data = merged;
+            // Gitea's reply normally has no body; one that has is kept.
+            let reply = std::mem::replace(&mut response.data, merged);
+            if !reply.is_null() {
+                response.data["reply"] = reply;
+            }
         }
         self.operation_result(response, None, false, None, Some(identity))
     }
@@ -1763,6 +1769,13 @@ fn is_caller_rejection(error: &McpError) -> bool {
         || error.code == rmcp::model::ErrorCode::RESOURCE_NOT_FOUND
 }
 
+/// Log a failed call, unless `gitea-api` already logged Gitea's refusal.
+fn log_failure(error: &ApiError) {
+    if !matches!(error, ApiError::Upstream { .. }) {
+        tracing::warn!(target: "gitea_server::diagnostics", %error, "a Gitea call failed");
+    }
+}
+
 /// Report a failed Gitea call as a tool result, or as a protocol error when it
 /// is a fault in the server's own configuration that the caller cannot fix.
 ///
@@ -1774,9 +1787,7 @@ fn gitea_failure(
     error: &ApiError,
     identity: Option<(&OperationSpec, lanes::Lane)>,
 ) -> Result<CallToolResult, McpError> {
-    if !matches!(error, ApiError::Upstream { .. }) {
-        tracing::warn!(target: "gitea_server::diagnostics", %error, "a Gitea call failed");
-    }
+    log_failure(error);
     if error.is_server_fault() {
         let mut mapped = map_operation_error(error);
         if let Some((operation, lane)) = identity {
@@ -1794,11 +1805,15 @@ fn gitea_failure(
         Some((operation, lane)) => lanes::identity_meta(operation, lane, Some(MetaObject(fields))),
         None => MetaObject(fields),
     };
-    Ok(failure_result(
+    let mut result = failure_result(
         &error.to_string(),
         &format!("; {}", retry_guidance(outcome)),
         Some(meta),
-    ))
+    );
+    if identity.is_some_and(|(operation, _)| operation.secret_result) && quotes_a_success(error) {
+        mark_sensitive(&mut result);
+    }
+    Ok(result)
 }
 
 /// Report a failed generated operation with what is known about its outcome.
@@ -1854,19 +1869,19 @@ fn outcome_data(outcome: CallOutcome) -> Value {
 /// [`GiteaMcp::invoke_tool`] also delivers as a tool result.
 fn upstream_failure(error: &ApiError) -> Result<CallToolResult, McpError> {
     if let ApiError::InvalidAccessTokenInput(message) = error {
-        return Err(McpError::invalid_params((*message).to_string(), None));
+        return Err(McpError::invalid_params(message.clone(), None));
     }
     let mut result = gitea_failure(error, None)?;
-    if quotes_unexpected_success(error) {
+    if quotes_a_success(error) {
         mark_sensitive(&mut result);
     }
     Ok(result)
 }
 
-/// Whether an error carries the reply of a token call that Gitea answered with
-/// an unexpected success status. That reply can hold a new token.
-fn quotes_unexpected_success(error: &ApiError) -> bool {
-    matches!(error, ApiError::Upstream { status, .. } if (200..300).contains(status))
+/// Whether an error can carry a reply that Gitea sent with a success status.
+/// After a call that returns a credential, that reply can hold it.
+fn quotes_a_success(error: &ApiError) -> bool {
+    matches!(error.call_outcome(), CallOutcome::Completed { status } if (200..300).contains(&status))
 }
 
 fn mark_sensitive(result: &mut CallToolResult) {
@@ -1885,7 +1900,7 @@ fn mark_sensitive(result: &mut CallToolResult) {
 fn payload_bytes(
     response: &gitea_api::OperationResponse,
     declared: Option<&str>,
-) -> Option<(Vec<u8>, String)> {
+) -> Result<(Vec<u8>, String), String> {
     // `execute_operation` decodes by the response header when present and falls
     // back to the operation's declared `produces`. Classifying here without that
     // fallback would read a headerless JSON body as binary.
@@ -1899,7 +1914,7 @@ fn payload_bytes(
         // Labelled with the same effective type used to decode it. Reading the
         // header alone would file a headerless text/html response as text/plain,
         // discarding the declared type that decoding had already relied on.
-        Value::String(text) if !declares_json(effective) => Some((
+        Value::String(text) if !declares_json(effective) => Ok((
             text.as_bytes().to_vec(),
             if effective.is_empty() {
                 "text/plain".to_owned()
@@ -1925,17 +1940,19 @@ fn payload_bytes(
                 && fields.get("encoding").and_then(Value::as_str) == Some("base64")
                 && fields.contains_key("content") =>
         {
-            let encoded = fields.get("content").and_then(Value::as_str)?;
-            Some((
-                BASE64_STANDARD.decode(encoded).ok()?,
+            let encoded = fields["content"].as_str().unwrap_or_default();
+            Ok((
+                BASE64_STANDARD
+                    .decode(encoded)
+                    .map_err(|error| error.to_string())?,
                 response
                     .content_type
                     .clone()
                     .unwrap_or_else(|| "application/octet-stream".to_owned()),
             ))
         }
-        other => Some((
-            serde_json::to_vec(other).ok()?,
+        other => Ok((
+            serde_json::to_vec(other).map_err(|error| error.to_string())?,
             "application/json".to_string(),
         )),
     }
@@ -3017,7 +3034,7 @@ fn validate_arguments(
 fn operation_validator(
     operation: &'static OperationSpec,
 ) -> Result<&'static jsonschema::Validator, McpError> {
-    type CachedValidator = OnceLock<Result<jsonschema::Validator, ()>>;
+    type CachedValidator = OnceLock<Result<jsonschema::Validator, String>>;
     static VALIDATORS: LazyLock<std::collections::HashMap<&str, CachedValidator>> =
         LazyLock::new(|| {
             operation_catalog()
@@ -3026,15 +3043,24 @@ fn operation_validator(
                 .map(|operation| (operation.operation_id.as_str(), OnceLock::new()))
                 .collect()
         });
-    let invalid = || McpError::internal_error("generated operation schema is invalid", None);
+    let invalid = |cause: &str| {
+        McpError::internal_error(
+            format!(
+                "the generated schema of {} is invalid: {cause}",
+                operation.operation_id
+            ),
+            None,
+        )
+    };
     let slot = VALIDATORS
         .get(operation.operation_id.as_str())
-        .ok_or_else(invalid)?;
+        .ok_or_else(|| invalid("the operation is not in the catalog"))?;
     slot.get_or_init(|| {
-        compile_schema(&Value::Object(operation.input_schema.clone())).map_err(|_| ())
+        compile_schema(&Value::Object(operation.input_schema.clone()))
+            .map_err(|error| error.to_string())
     })
     .as_ref()
-    .map_err(|()| invalid())
+    .map_err(|cause| invalid(cause))
 }
 
 impl ServerHandler for GiteaMcp {
@@ -3181,7 +3207,9 @@ fn file_authorization_error(error: &files::FileError) -> McpError {
         files::FileError::TooManyOutstanding
         | files::FileError::StorageFull
         | files::FileError::MemoryFull(_)
-        | files::FileError::EntropyUnavailable => McpError::internal_error(error.to_string(), data),
+        | files::FileError::EntropyUnavailable(_) => {
+            McpError::internal_error(error.to_string(), data)
+        }
         _ => McpError::invalid_params(error.to_string(), data),
     }
 }
@@ -4005,7 +4033,7 @@ mod tests {
         let (upstream_url, upstream) = loopback_json_with_request_body(
             "PUT /api/v1/repos/alice/demo/actions/secrets/CI_SECRET HTTP/1.1\r\n",
             r#"{"data":"fixture-value-never-production"}"#,
-            r#"{"data":"fixture-value-never-production"}"#,
+            "stored, but not as JSON",
         )
         .await;
         let client = Arc::new(
@@ -4039,12 +4067,7 @@ mod tests {
 
         let structured = result.structured_content.expect("structured");
         assert_eq!(structured["operation_id"], json!("updateRepoSecret"));
-        assert_eq!(structured["data"], Value::Null);
-        assert!(
-            !structured
-                .to_string()
-                .contains("fixture-value-never-production")
-        );
+        assert_eq!(structured["data"], json!("stored, but not as JSON"));
         assert!(matches!(
             files.take_secret(&authorized.file.uri),
             Err(files::FileError::Unavailable)
@@ -4789,6 +4812,22 @@ mod tests {
         );
         assert_eq!(meta.0[OUTCOME_META]["safe_to_retry"], json!(false));
         assert_eq!(meta.0["org.cacahuate/risk"], json!("mutation"));
+    }
+
+    #[test]
+    fn an_unusable_reply_to_a_secret_operation_is_returned_and_marked_sensitive() {
+        let operation = exposed_operation_by_id("userCreateOAuth2Application").expect("spec");
+        let error = ApiError::UnusableResponse {
+            cause: "EOF while parsing".to_owned(),
+            reply: r#"{"client_secret":"truncated-reply""#.to_owned(),
+        }
+        .delivered_with(201);
+        let result = gitea_failure(&error, Some((operation, lanes::lane_of(operation))))
+            .expect("a failed call is a tool result");
+        let meta = result.meta.clone().expect("failure metadata");
+        assert_eq!(meta.0[SENSITIVE_RESULT_META], json!(true));
+        let text = rejection_text(Ok(result), "an unusable reply");
+        assert!(text.contains("truncated-reply"), "{text}");
     }
 
     #[test]
@@ -6248,48 +6287,51 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_unconfirmed_creation_returns_the_reply_without_logging_it() {
-        const REPLY: &str = r#"{"id":31,"name":"release-tags","sha1":"unconfirmed-token-value","scopes":["write:repository"]}"#;
-        let logs = process_logs();
-        let (url, upstream) = loopback_script(vec![
+    async fn an_unconfirmed_creation_returns_and_logs_the_reply_as_it_came() {
+        for (status, reply) in [
             (
-                "GET /api/v1/users/release-bot HTTP/1.1",
-                true,
                 "200 OK",
-                ELIGIBLE_ACCOUNT,
+                r#"{"id":31,"name":"release-tags","sha1":"reply-with-status-200","scopes":["write:repository"]}"#,
             ),
             (
-                "POST /api/v1/users/release-bot/tokens HTTP/1.1",
-                true,
-                "200 OK",
-                REPLY,
+                "201 Created",
+                r#"{"id":"31","name":"release-tags","sha1":"reply-with-status-201"}"#,
             ),
-        ])
-        .await;
-        let delegated = token_to_secrets_server(&url)
-            .invoke_tool(token_to_secrets_request(
-                json!(["write:repository"]),
-                json!([{"owner": "owner", "repo": "one", "name": "RELEASE_TOKEN"}]),
-            ))
-            .await
-            .expect("tool result");
-        upstream.await.expect("upstream task");
-        let own = upstream_failure(&ApiError::Upstream {
-            status: 200,
-            message: REPLY.to_string(),
-        })
-        .expect("tool result");
+        ] {
+            let logs = process_logs();
+            let (url, upstream) = loopback_script(vec![
+                (
+                    "GET /api/v1/users/release-bot HTTP/1.1",
+                    true,
+                    "200 OK",
+                    ELIGIBLE_ACCOUNT,
+                ),
+                (
+                    "POST /api/v1/users/release-bot/tokens HTTP/1.1",
+                    true,
+                    status,
+                    reply,
+                ),
+            ])
+            .await;
+            let result = token_to_secrets_server(&url)
+                .invoke_tool(token_to_secrets_request(
+                    json!(["write:repository"]),
+                    json!([{"owner": "owner", "repo": "one", "name": "RELEASE_TOKEN"}]),
+                ))
+                .await
+                .expect("tool result");
+            upstream.await.expect("upstream task");
 
-        for result in [delegated, own] {
             assert_eq!(result.is_error, Some(true));
             let text = &result.content[0].as_text().expect("text").text;
-            assert!(text.contains(REPLY), "{text}");
+            assert!(text.contains(reply), "{text}");
             let meta = result.meta.expect("metadata");
             assert_eq!(meta.0[SENSITIVE_RESULT_META], json!(true));
+            let output = logs.text();
+            assert!(output.contains("a token may have been created"), "{output}");
+            assert!(output.contains(reply), "{output}");
         }
-        let output = logs.text();
-        assert!(output.contains("a token may have been created"), "{output}");
-        assert!(!output.contains("unconfirmed-token-value"), "{output}");
     }
 
     #[tokio::test]
@@ -6687,7 +6729,7 @@ mod tests {
         // the request, not an answer from Gitea. It is refused as an argument
         // error, which `invoke_tool` delivers as a tool result.
         let error = upstream_failure(&ApiError::InvalidAccessTokenInput(
-            "token identifier must be positive",
+            "token identifier must be positive, not 0".to_string(),
         ))
         .expect_err("bad input is an argument error");
         assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
@@ -7425,8 +7467,10 @@ mod tests {
         // The second identity's call still succeeds — the upstream read happened
         // — but the shared account is full, so its body is not kept.
         let refused = second
-            .bound_response(
-                &response(json!("b".repeat(65536)), "text/plain"),
+            .operation_result(
+                response(Value::Null, "application/octet-stream"),
+                Some(vec![0; 65536]),
+                false,
                 None,
                 None,
             )
@@ -7502,8 +7546,10 @@ mod tests {
         };
         let mcp = bounded_mcp(policy);
         let result = mcp
-            .bound_response(
-                &response(json!("x".repeat(65536)), "text/plain"),
+            .operation_result(
+                response(Value::Null, "application/octet-stream"),
+                Some(vec![0; 65536]),
+                false,
                 None,
                 None,
             )
@@ -7528,6 +7574,13 @@ mod tests {
                 .any(|block| matches!(block, rmcp::model::ContentBlock::ResourceLink(_))),
             "no link when nothing was retained"
         );
+
+        let text = json!("x".repeat(65536));
+        let whole = mcp
+            .bound_response(&response(text.clone(), "text/plain"), None, None)
+            .expect("a completed call must not become an error");
+        assert_eq!(whole.is_error, Some(false));
+        assert_eq!(whole.structured_content.expect("structured")["data"], text);
     }
 
     #[test]
@@ -7541,8 +7594,10 @@ mod tests {
             },
         };
         let structured = bounded_mcp(policy)
-            .bound_response(
-                &response(json!("x".repeat(65536)), "text/plain"),
+            .operation_result(
+                response(Value::Null, "application/octet-stream"),
+                Some(vec![0; 65536]),
+                false,
                 None,
                 None,
             )
@@ -7649,8 +7704,10 @@ mod tests {
             },
         };
         let detail = bounded_mcp(policy)
-            .bound_response(
-                &response(json!("x".repeat(65536)), "text/plain"),
+            .operation_result(
+                response(Value::Null, "application/octet-stream"),
+                Some(vec![0; 65536]),
+                false,
                 None,
                 None,
             )
@@ -7683,8 +7740,10 @@ mod tests {
             )
             .expect("bounded");
         let exhausted = second
-            .bound_response(
-                &response(json!("b".repeat(65536)), "text/plain"),
+            .operation_result(
+                response(Value::Null, "application/octet-stream"),
+                Some(vec![0; 65536]),
+                false,
                 None,
                 None,
             )

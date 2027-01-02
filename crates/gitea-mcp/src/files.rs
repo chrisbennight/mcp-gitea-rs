@@ -107,22 +107,24 @@ pub enum FileError {
     Expired,
     #[error("too many file transfers are outstanding")]
     TooManyOutstanding,
-    #[error("the declared file exceeds the upload limit")]
-    TooLarge,
+    #[error("the file exceeds the upload limit of {0} bytes")]
+    TooLarge(u64),
     #[error("the uploaded size does not match the declaration")]
     SizeMismatch,
     #[error("the uploaded digest does not match the declaration")]
     DigestMismatch,
-    #[error("only SHA-256 file digests are supported")]
-    UnsupportedDigest,
-    #[error("file metadata exceeds its limit")]
+    #[error("the declared file digest cannot be used: {0}")]
+    UnsupportedDigest(String),
+    #[error(
+        "a file name or media type is limited to 255 characters, and a result URI to 512 bytes"
+    )]
     InvalidMetadata,
-    #[error("secure randomness is unavailable")]
-    EntropyUnavailable,
+    #[error("secure randomness is unavailable: {0}")]
+    EntropyUnavailable(getrandom::Error),
     #[error("the uploaded file is unavailable or already consumed")]
     Unavailable,
-    #[error("the staged secret must be non-empty UTF-8 text")]
-    InvalidSecret,
+    #[error("the staged secret must be non-empty UTF-8 text: {0}")]
+    InvalidSecret(String),
     #[error(
         "the retained payload is unavailable; do not repeat the original operation to recover it"
     )]
@@ -151,14 +153,14 @@ impl FileError {
         match self {
             Self::Unauthorized | Self::Expired => "gitea_file_unauthorized",
             Self::TooManyOutstanding => "gitea_file_too_many_outstanding",
-            Self::TooLarge => "gitea_file_too_large",
+            Self::TooLarge(_) => "gitea_file_too_large",
             Self::SizeMismatch => "gitea_file_size_mismatch",
             Self::DigestMismatch => "gitea_file_digest_mismatch",
-            Self::UnsupportedDigest => "gitea_file_unsupported_digest",
+            Self::UnsupportedDigest(_) => "gitea_file_unsupported_digest",
             Self::InvalidMetadata => "gitea_file_invalid_metadata",
-            Self::EntropyUnavailable => "gitea_file_entropy_unavailable",
+            Self::EntropyUnavailable(_) => "gitea_file_entropy_unavailable",
             Self::Unavailable => "gitea_file_unavailable",
-            Self::InvalidSecret => "gitea_file_invalid_secret",
+            Self::InvalidSecret(_) => "gitea_file_invalid_secret",
             Self::MissingResult => "gitea_result_unavailable",
             Self::StorageFull | Self::MemoryFull(_) => "gitea_file_storage_full",
             Self::StorageFailed(_) => "gitea_file_storage_failed",
@@ -285,7 +287,7 @@ impl FilePlane {
             .size
             .map(usize::try_from)
             .transpose()
-            .map_err(|_| FileError::TooLarge)?;
+            .map_err(|_| FileError::TooLarge(MAX_SECRET_BYTES as u64))?;
         let mut tickets = lock(&self.tickets);
         let upload_id = random_token()?;
         let staged_id = random_token()?;
@@ -415,7 +417,7 @@ impl FilePlane {
         }
         let ticket = tickets.remove(id).ok_or(FileError::Unauthorized)?;
         if bytes.len() > ticket.ceiling || bytes.len() > MAX_SECRET_BYTES {
-            return Err(FileError::TooLarge);
+            return Err(FileError::TooLarge(ticket.ceiling as u64));
         }
         if ticket.size.is_some_and(|size| size != bytes.len() as u64) {
             return Err(FileError::SizeMismatch);
@@ -486,13 +488,14 @@ impl FilePlane {
         let value = match String::from_utf8(bytes) {
             Ok(value) => Zeroizing::new(value),
             Err(error) => {
+                let cause = error.utf8_error().to_string();
                 let mut bytes = error.into_bytes();
                 bytes.zeroize();
-                return Err(FileError::InvalidSecret);
+                return Err(FileError::InvalidSecret(cause));
             }
         };
         if value.is_empty() {
-            return Err(FileError::InvalidSecret);
+            return Err(FileError::InvalidSecret("it is empty".to_owned()));
         }
         Ok(value)
     }
@@ -578,7 +581,7 @@ pub fn validate_public_origin(origin: &str) -> Result<String, String> {
 
 fn random_token() -> Result<String, FileError> {
     let mut bytes = [0_u8; TOKEN_BYTES];
-    getrandom::fill(&mut bytes).map_err(|_| FileError::EntropyUnavailable)?;
+    getrandom::fill(&mut bytes).map_err(FileError::EntropyUnavailable)?;
     Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes))
 }
 
@@ -594,16 +597,22 @@ fn sha256(bytes: &[u8]) -> [u8; 32] {
 
 fn decode_digest(digest: &FileDigest) -> Result<[u8; 32], FileError> {
     if !digest.algorithm.eq_ignore_ascii_case("sha-256") {
-        return Err(FileError::UnsupportedDigest);
+        return Err(FileError::UnsupportedDigest(format!(
+            "the algorithm is {:?}, not sha-256",
+            digest.algorithm
+        )));
     }
     if digest.value.len() != ENCODED_TOKEN_CHARACTERS {
-        return Err(FileError::DigestMismatch);
+        return Err(FileError::UnsupportedDigest(format!(
+            "the value has {} characters, not the {ENCODED_TOKEN_CHARACTERS} of unpadded base64url",
+            digest.value.len()
+        )));
     }
-    base64::engine::general_purpose::URL_SAFE_NO_PAD
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(&digest.value)
-        .map_err(|_| FileError::DigestMismatch)?
-        .try_into()
-        .map_err(|_| FileError::DigestMismatch)
+        .map_err(|error| FileError::UnsupportedDigest(error.to_string()))?;
+    <[u8; 32]>::try_from(bytes.as_slice())
+        .map_err(|error| FileError::UnsupportedDigest(error.to_string()))
 }
 
 #[cfg(test)]
@@ -688,7 +697,7 @@ mod tests {
                 ..AuthorizeUploadParams::default()
             })
             .expect_err("an oversized digest is not decoded");
-        assert!(matches!(error, FileError::DigestMismatch));
+        assert!(matches!(error, FileError::UnsupportedDigest(_)));
     }
 
     #[test]

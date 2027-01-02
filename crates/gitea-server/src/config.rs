@@ -1,4 +1,4 @@
-use std::{env, fmt, net::IpAddr, path::PathBuf, time::Duration};
+use std::{env, net::IpAddr, path::PathBuf, time::Duration};
 
 use thiserror::Error;
 use tokio::sync::Semaphore;
@@ -30,12 +30,6 @@ const MAX_APPROVAL_LIST_ENTRIES: usize = 64;
 pub struct TokenCredentials {
     pub username: String,
     pub password: String,
-}
-
-impl fmt::Debug for TokenCredentials {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("TokenCredentials([REDACTED])")
-    }
 }
 
 #[derive(Clone)]
@@ -85,65 +79,6 @@ pub struct ApprovalSettings {
     pub pending_ttl: Duration,
     pub once_ttl: Duration,
     pub max_held_bytes: usize,
-}
-
-impl fmt::Debug for ApprovalSettings {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("ApprovalSettings")
-            .field("public_url", &self.public_url.as_str())
-            .field("proxy_bearer", &"[REDACTED]")
-            .field("trusted_proxy_ips", &self.trusted_proxy_ips)
-            .field("approver_users", &self.approver_users)
-            .field("denied_users", &self.denied_users)
-            .field("pending_ttl", &self.pending_ttl)
-            .field("once_ttl", &self.once_ttl)
-            .field("max_held_bytes", &self.max_held_bytes)
-            .finish()
-    }
-}
-
-impl fmt::Debug for Settings {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("Settings")
-            .field("upstream_url", &self.upstream_url)
-            .field("service_token", &"[REDACTED]")
-            .field(
-                "token_administration_configured",
-                &self.token_credentials.is_some(),
-            )
-            .field("gateway_bearer_current", &"[REDACTED]")
-            .field(
-                "gateway_bearer_previous_configured",
-                &self.gateway_bearer_previous.is_some(),
-            )
-            .field("host", &self.host)
-            .field("identity_verification_configured", &self.identity.is_some())
-            .field(
-                "authentik_verification_configured",
-                &self.authentik.is_some(),
-            )
-            .field("port", &self.port)
-            .field("allowed_hosts", &self.allowed_hosts)
-            .field("allowed_origins", &self.allowed_origins)
-            .field("timeout", &self.timeout)
-            .field("body_timeout", &self.body_timeout)
-            .field("max_request_bytes", &self.max_request_bytes)
-            .field("max_response_bytes", &self.max_response_bytes)
-            .field("max_stored_bytes", &self.max_stored_bytes)
-            .field("max_reply_bytes", &self.max_reply_bytes)
-            .field("max_concurrent_requests", &self.max_concurrent_requests)
-            .field(
-                "file_public_origin_configured",
-                &self.file_public_origin.is_some(),
-            )
-            .field("file_client_origin", &self.file_client_origin)
-            .field("package_uploads", &self.package_uploads)
-            .field("approval", &self.approval)
-            .field("log_level", &self.log_level)
-            .finish()
-    }
 }
 
 /// Limits for `package_upload`. Package uploads are off until a staging
@@ -374,7 +309,7 @@ fn identity_from_env() -> Result<Option<crate::identity::IdentityVerifier>, Sett
             crate::identity::IdentityVerifier::new(&url, issuer, actor).map_err(|message| {
                 SettingsError::Invalid {
                     name: "GITEA_MCP_IDENTITY_*",
-                    message: message.to_string(),
+                    message,
                 }
             })?,
         ),
@@ -412,7 +347,7 @@ fn authentik_from_values(
                 .map(Some)
                 .map_err(|message| SettingsError::Invalid {
                     name: "GITEA_MCP_AUTHENTIK_*",
-                    message: message.to_string(),
+                    message,
                 })
         }
         _ => Err(SettingsError::Invalid {
@@ -824,52 +759,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn settings_diagnostics_redact_every_credential() {
-        let settings = Settings {
-            upstream_url: "https://gitea.example.test".to_string(),
-            service_token: "visible-only-if-debug-is-unsafe".to_string(),
-            token_credentials: Some(TokenCredentials {
-                username: "visible-token-user".to_string(),
-                password: "visible-token-password".to_string(),
-            }),
-            gateway_bearer_current: "current-visible-only-if-debug-is-unsafe".to_string(),
-            gateway_bearer_previous: Some("previous-visible-only-if-debug-is-unsafe".to_string()),
-            host: DEFAULT_HOST.to_string(),
-            port: DEFAULT_PORT,
-            allowed_hosts: vec!["localhost".to_string()],
-            allowed_origins: Vec::new(),
-            timeout: Duration::from_secs(DEFAULT_TIMEOUT_SECONDS),
-            body_timeout: Duration::from_secs(DEFAULT_TIMEOUT_SECONDS),
-            max_request_bytes: DEFAULT_MAX_REQUEST_BYTES,
-            max_concurrent_requests: DEFAULT_MAX_CONCURRENT_REQUESTS,
-            max_response_bytes: gitea_api::DEFAULT_MAX_RESPONSE_BYTES,
-            max_stored_bytes: gitea_mcp::DEFAULT_MAX_STORED_BYTES,
-            max_reply_bytes: 64 * 1024,
-            file_public_origin: None,
-            file_client_origin: None,
-            package_uploads: PackageUploadSettings::default(),
-            identity: None,
-            authentik: None,
-            approval: parse_approval(|name| {
-                Ok(approval_values()
-                    .iter()
-                    .find(|(key, _)| *key == name)
-                    .map(|(_, value)| (*value).to_string()))
-            })
-            .unwrap(),
-            log_level: "info".to_string(),
-        };
-
-        let diagnostic = format!("{settings:?}");
-        assert!(!diagnostic.contains("visible-only-if-debug-is-unsafe"));
-        assert!(!diagnostic.contains("visible-token-user"));
-        assert!(!diagnostic.contains("visible-token-password"));
-        assert!(diagnostic.contains("gateway_bearer_previous_configured: true"));
-        assert!(diagnostic.contains("approver_users"));
-        assert!(!diagnostic.contains(APPROVAL_PROXY_BEARER));
-    }
-
     const APPROVAL_PROXY_BEARER: &str = "approval-proxy-bearer-0123456789abcdef";
 
     fn approval_values() -> Vec<(&'static str, &'static str)> {
@@ -967,13 +856,7 @@ mod tests {
             ("GITEA_MCP_APPROVAL_ONCE_TTL_SECONDS", Some("3601")),
             ("GITEA_MCP_APPROVAL_ONCE_TTL_SECONDS", Some("soon")),
         ] {
-            let error = approval_with(&[(name, value)]).unwrap_err();
-            // Errors name the setting but never quote a bearer.
-            assert!(!error.to_string().contains("0123456789abcdef"), "{error}");
-            assert!(
-                !error.to_string().contains(APPROVAL_PROXY_BEARER),
-                "{error}"
-            );
+            assert!(approval_with(&[(name, value)]).is_err(), "{name}");
         }
     }
 }

@@ -33,7 +33,7 @@ async function decide(id, decision, controls) {
     if (!response.ok) { const { error } = await response.json().catch(() => ({})); message(`Could not save your decision: ${error ?? `HTTP ${response.status}`}. Refresh to check the current status and your sign-in.`, true); return; }
     message(decision.decision === 'deny' ? 'Request denied.' : decision.decision === 'revoke' ? 'Approval revoked. New calls that use it are blocked.' : 'Approval saved. Return to the client and retry. No changes were made.');
     await load();
-  } catch { message('Could not reach the approval service. Refresh to check the current status.', true); }
+  } catch (error) { message(`Could not reach the approval service: ${error.message}. Refresh to check the current status.`, true); }
   finally { busy = false; controls.querySelectorAll('button').forEach(item => { item.disabled = false; }); }
 }
 function render(request) {
@@ -84,14 +84,14 @@ function inUse() {
 }
 async function load(automatic = false) {
   const response = await fetch('/approval/api', { credentials: 'same-origin', cache: 'no-store' });
-  if (!response.ok) throw new Error('Approval context unavailable');
+  if (!response.ok) { const { error } = await response.json().catch(() => ({})); throw new Error(error ?? `HTTP ${response.status}`); }
   const latest = await response.json();
   if (automatic && inUse()) return;
   context = latest;
   document.querySelector('#identity').textContent = `Signed in as ${context.approver}`;
   requests.replaceChildren(...(context.requests.length ? context.requests.map(render) : [node('p', 'No requests.', 'muted')]));
 }
-function refresh(automatic = false) { return load(automatic).catch(() => message('Could not load approvals. Check your sign-in and refresh.', true)); }
+function refresh(automatic = false) { return load(automatic).catch(error => message(`Could not load approvals: ${error.message}. Check your sign-in and refresh.`, true)); }
 document.querySelector('#refresh').addEventListener('click', () => refresh());
 refresh();
 setInterval(() => { if (!inUse()) refresh(true); }, 10000);
