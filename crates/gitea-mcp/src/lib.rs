@@ -227,11 +227,10 @@ impl GiteaMcp {
         Self::with_large_content_policy(client, token_client, LargeContentPolicy::default())
     }
 
-    /// The handler for one transport session, or for one request under
-    /// protocol 2026-07-28, which has no sessions. Under that revision this
-    /// runs on every request, so it must only clone shared handles; anything
-    /// that must outlive a request belongs to the authenticated caller.
-    /// Retained payloads survive session closure until expiry or eviction.
+    /// The handler for one request. This runs on every request, so it must only
+    /// clone shared handles; anything that must outlive a request belongs to
+    /// the authenticated caller. Retained payloads last until expiry or
+    /// eviction.
     #[must_use]
     pub fn new_session(&self) -> Self {
         self.clone()
@@ -3081,9 +3080,8 @@ impl ServerHandler for GiteaMcp {
 
     /// Every protocol version up to and including 2026-07-28.
     ///
-    /// Versions through 2025-11-25 open with `initialize` and are served in a
-    /// session. 2026-07-28 drops the handshake: each request carries its own
-    /// protocol metadata and is served without a session. The ceiling is
+    /// Versions through 2025-11-25 open with `initialize`. 2026-07-28 drops the
+    /// handshake: each request carries its own protocol metadata. The ceiling is
     /// explicit so that an SDK upgrade cannot start serving a newer revision
     /// before the server and its client compatibility are verified against it.
     fn supported_protocol_versions(&self) -> std::borrow::Cow<'static, [ProtocolVersion]> {
